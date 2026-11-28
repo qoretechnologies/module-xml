@@ -611,6 +611,20 @@ qore_xml_fix_libxml2_qnames("{self.source}" "${{CMAKE_CURRENT_BINARY_DIR}}/libxm
         self.assertIn('LIBXML_DOTTED_VERSION "2.15.4"',
                       (build / "_deps/qore_xml_libxml2-build/libxml/xmlversion.h").read_text())
 
+    def test_disconnected_configure_downloads_nothing(self):
+        # FetchContent's disconnected mode is kept without a source override: no download is attempted, and an
+        # archive kept in the build tree that does not have the pinned hash is removed rather than used
+        build = self.root / "disconnected"
+        (build / "_deps").mkdir(parents=True)
+        archive = build / "_deps/libxml2-2.15.4.tar.xz"
+        archive.write_bytes(b"not the pinned archive")
+        output = self.configure("disconnected", "-DQORE_XML_LIBXML2_PROVIDER=BUNDLED",
+                                "-DFETCHCONTENT_FULLY_DISCONNECTED=ON", success=False)
+        self.assertIn("does not have the pinned SHA256; removing it", output)
+        self.assertNotIn("download attempt", output)
+        self.assertFalse(archive.exists())
+        self.assertFalse(archive.with_name(archive.name + ".part").exists())
+
     def test_unexpected_uri_sources_are_rejected(self):
         import shutil
         for filename in ("uri.c", "tree.c"):
