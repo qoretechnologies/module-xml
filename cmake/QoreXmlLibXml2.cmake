@@ -40,10 +40,41 @@ else()
     endif()
     # Latest stable release verified on 2026-09-08. Never resolve a floating tag
     # during configure: the same source checkout must fetch the same archive.
+    set(_qore_xml_libxml2_url
+        "https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz")
+    set(_qore_xml_libxml2_sha256 "98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821")
+    # Download the archive here, with a few attempts, so that one transient network error does not fail the
+    # configure (FetchContent tries each URL once); a mirror with the same archive could be added to the list.
+    # The archive is checked against the hash on every attempt and again by FetchContent.
+    set(_qore_xml_libxml2_archive "${CMAKE_BINARY_DIR}/_deps/libxml2-2.15.4.tar.xz")
+    if(NOT EXISTS "${_qore_xml_libxml2_archive}")
+        set(_qore_xml_libxml2_downloaded FALSE)
+        foreach(_qore_xml_libxml2_attempt RANGE 1 4)
+            file(DOWNLOAD "${_qore_xml_libxml2_url}" "${_qore_xml_libxml2_archive}.part"
+                EXPECTED_HASH SHA256=${_qore_xml_libxml2_sha256}
+                TLS_VERIFY ON
+                INACTIVITY_TIMEOUT 60
+                STATUS _qore_xml_libxml2_status)
+            list(GET _qore_xml_libxml2_status 0 _qore_xml_libxml2_code)
+            if(_qore_xml_libxml2_code EQUAL 0)
+                file(RENAME "${_qore_xml_libxml2_archive}.part" "${_qore_xml_libxml2_archive}")
+                set(_qore_xml_libxml2_downloaded TRUE)
+                break()
+            endif()
+            list(GET _qore_xml_libxml2_status 1 _qore_xml_libxml2_error)
+            message(STATUS "XML module: download attempt ${_qore_xml_libxml2_attempt} of ${_qore_xml_libxml2_url} "
+                "failed: ${_qore_xml_libxml2_error}")
+            file(REMOVE "${_qore_xml_libxml2_archive}.part")
+        endforeach()
+        if(NOT _qore_xml_libxml2_downloaded)
+            message(FATAL_ERROR "XML module: could not download ${_qore_xml_libxml2_url}; "
+                "install a system libxml2 with the required fixes or pass "
+                "-DFETCHCONTENT_SOURCE_DIR_QORE_XML_LIBXML2=<extracted libxml2 2.15.4 source>")
+        endif()
+    endif()
     FetchContent_Declare(qore_xml_libxml2
-        URL https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz
-        URL_HASH SHA256=98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821
-        TLS_VERIFY TRUE)
+        URL "${_qore_xml_libxml2_archive}"
+        URL_HASH SHA256=${_qore_xml_libxml2_sha256})
 
     include("${_qore_xml_libxml2_cmake_dir}/QoreXmlLibXml2CatalogFix.cmake")
     include("${_qore_xml_libxml2_cmake_dir}/QoreXmlLibXml2QNameFix.cmake")
