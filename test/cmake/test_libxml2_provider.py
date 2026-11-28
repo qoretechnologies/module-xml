@@ -598,6 +598,19 @@ qore_xml_fix_libxml2_qnames("{self.source}" "${{CMAKE_CURRENT_BINARY_DIR}}/libxm
         self.assertRegex(report, r"\n    .*libxml/xmlreader\.h")
         self.assertNotIn("namespace identity probe output:", output)
 
+    def test_source_override_downloads_nothing(self):
+        # the image builds give the source that they fetched from their package registry: the configure must not
+        # download the archive, which an outage of its server would fail
+        build = self.root / "override-offline"
+        output = self.configure("override-offline", "-DQORE_XML_LIBXML2_PROVIDER=BUNDLED",
+                                f"-DFETCHCONTENT_SOURCE_DIR_QORE_XML_LIBXML2={self.source}",
+                                "-DFETCHCONTENT_FULLY_DISCONNECTED=ON")
+        self.assertNotIn("download attempt", output)
+        self.assertFalse((build / "_deps/libxml2-2.15.4.tar.xz").exists())
+        self.assertFalse((build / "_deps/libxml2-2.15.4.tar.xz.part").exists())
+        self.assertIn('LIBXML_DOTTED_VERSION "2.15.4"',
+                      (build / "_deps/qore_xml_libxml2-build/libxml/xmlversion.h").read_text())
+
     def test_unexpected_uri_sources_are_rejected(self):
         import shutil
         for filename in ("uri.c", "tree.c"):
