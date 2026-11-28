@@ -29,13 +29,17 @@ else()
     message(STATUS "XML module: system libxml2 ${LIBXML2_VERSION_STRING} failed namespace identity probe "
         "(compile=${_qore_xml_namespace_compiled}, run=${_qore_xml_namespace_run}); see "
         "${CMAKE_CURRENT_BINARY_DIR}/namespace-probe.log")
-    # show which checks failed in the configure output, since the log is often not reachable (e.g. in a container
-    # build): the summary lines of the probe, or that it did not compile
+    # Show why in the configure output, as CI keeps that and not the build tree: the compiler's output when the probe
+    # does not build, or the per-check results when it ran and failed.
     if(_qore_xml_namespace_compiled)
-        string(REGEX MATCHALL "[^\n]*=FAIL[^\n]*" _qore_xml_namespace_failed "${_qore_xml_namespace_output}")
-        list(JOIN _qore_xml_namespace_failed "\n" _qore_xml_namespace_failed)
-        message(STATUS "XML module: failed probe checks:\n${_qore_xml_namespace_failed}")
+        set(_qore_xml_namespace_failure "${_qore_xml_namespace_output}")
+        set(_qore_xml_namespace_failure_kind "output")
     else()
-        message(STATUS "XML module: the namespace identity probe did not compile; see the log above")
+        set(_qore_xml_namespace_failure "${_qore_xml_namespace_compile_output}")
+        set(_qore_xml_namespace_failure_kind "compile output")
     endif()
+    string(STRIP "${_qore_xml_namespace_failure}" _qore_xml_namespace_failure)
+    string(REPLACE "\n" "\n    " _qore_xml_namespace_failure "${_qore_xml_namespace_failure}")
+    message(STATUS "XML module: namespace identity probe ${_qore_xml_namespace_failure_kind}:\n"
+        "    ${_qore_xml_namespace_failure}")
 endif()

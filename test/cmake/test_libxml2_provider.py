@@ -571,12 +571,59 @@ qore_xml_fix_libxml2_qnames("{self.source}" "${{CMAKE_CURRENT_BINARY_DIR}}/libxm
         self.assertEqual(1, len(libraries))
         options = [f"-DLIBXML2_LIBRARY={libraries[0]}", f"-DLIBXML2_INCLUDE_DIR={self.fixed_include}",
                    f"-DFETCHCONTENT_SOURCE_DIR_QORE_XML_LIBXML2={self.source}"]
-        self.configure("uri-broken-auto", "-DQORE_XML_LIBXML2_PROVIDER=AUTO", *options)
+        output = self.configure("uri-broken-auto", "-DQORE_XML_LIBXML2_PROVIDER=AUTO", *options)
         probe = (self.root / "uri-broken-auto/system-libxml2/namespace-probe.log").read_text()
         self.assertIn("qname_values=PASS", probe)
         self.assertIn("qname_unions=PASS", probe)
         self.assertIn("uri_identity=FAIL", probe)
-        self.configure("uri-broken-system", "-DQORE_XML_LIBXML2_PROVIDER=SYSTEM", *options, success=False)
+        # the configure output shows the result of each check, as CI logs keep only that
+        self.assertIn("failed namespace identity probe (compile=TRUE, run=1)", output)
+        report = output[output.index("-- XML module: namespace identity probe output:\n"):]
+        self.assertRegex(report, r"\n    [1-9][0-9]* URI/XML Base checks; [1-9][0-9]* failures\n")
+        self.assertRegex(report, r"\n    libxml2 headers=2\.12\.10 runtime=21504 .*qname_unions=PASS uri_identity=FAIL ")
+        self.assertRegex(report, r"\n    name_edition=(PASS|FAIL)\n")
+        system = self.configure("uri-broken-system", "-DQORE_XML_LIBXML2_PROVIDER=SYSTEM", *options, success=False)
+        self.assertIn("-- XML module: namespace identity probe output:\n", system)
+        self.assertIn(" uri_identity=FAIL ", system)
+
+    def test_probe_compile_failure_is_shown(self):
+        include = self.root / "headers-missing/include"
+        (include / "libxml").mkdir(parents=True)
+        (include / "libxml/xmlversion.h").write_text('#define LIBXML_DOTTED_VERSION "2.15.4"\n')
+        options = [self.fixed_options[0], f"-DLIBXML2_INCLUDE_DIR={include}"]
+        output = self.configure("headers-missing-system", "-DQORE_XML_LIBXML2_PROVIDER=SYSTEM", *options,
+                                success=False)
+        self.assertIn("failed namespace identity probe (compile=FALSE, run=)", output)
+        report = output[output.index("-- XML module: namespace identity probe compile output:\n"):]
+        self.assertRegex(report, r"\n    .*libxml/xmlreader\.h")
+        self.assertNotIn("namespace identity probe output:", output)
+
+    def test_source_override_downloads_nothing(self):
+        # the image builds give the source that they fetched from their package registry: the configure must not
+        # download the archive, which an outage of its server would fail
+        build = self.root / "override-offline"
+        output = self.configure("override-offline", "-DQORE_XML_LIBXML2_PROVIDER=BUNDLED",
+                                f"-DFETCHCONTENT_SOURCE_DIR_QORE_XML_LIBXML2={self.source}",
+                                "-DFETCHCONTENT_FULLY_DISCONNECTED=ON")
+        self.assertNotIn("download attempt", output)
+        self.assertFalse((build / "_deps/libxml2-2.15.4.tar.xz").exists())
+        self.assertFalse((build / "_deps/libxml2-2.15.4.tar.xz.part").exists())
+        self.assertIn('LIBXML_DOTTED_VERSION "2.15.4"',
+                      (build / "_deps/qore_xml_libxml2-build/libxml/xmlversion.h").read_text())
+
+    def test_disconnected_configure_downloads_nothing(self):
+        # FetchContent's disconnected mode is kept without a source override: no download is attempted, and an
+        # archive kept in the build tree that does not have the pinned hash is removed rather than used
+        build = self.root / "disconnected"
+        (build / "_deps").mkdir(parents=True)
+        archive = build / "_deps/libxml2-2.15.4.tar.xz"
+        archive.write_bytes(b"not the pinned archive")
+        output = self.configure("disconnected", "-DQORE_XML_LIBXML2_PROVIDER=BUNDLED",
+                                "-DFETCHCONTENT_FULLY_DISCONNECTED=ON", success=False)
+        self.assertIn("does not have the pinned SHA256; removing it", output)
+        self.assertNotIn("download attempt", output)
+        self.assertFalse(archive.exists())
+        self.assertFalse(archive.with_name(archive.name + ".part").exists())
 
     def test_unexpected_uri_sources_are_rejected(self):
         import shutil

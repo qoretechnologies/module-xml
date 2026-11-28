@@ -47,7 +47,21 @@ else()
     # configure (FetchContent tries each URL once); a mirror with the same archive could be added to the list.
     # The archive is checked against the hash on every attempt and again by FetchContent.
     set(_qore_xml_libxml2_archive "${CMAKE_BINARY_DIR}/_deps/libxml2-2.15.4.tar.xz")
-    if(NOT EXISTS "${_qore_xml_libxml2_archive}")
+    # An archive kept from an earlier configure is used only if it has the pinned hash; another one (from a copy put
+    # there by hand, for example) is removed, so that it is downloaded again rather than failing every configure.
+    if(EXISTS "${_qore_xml_libxml2_archive}")
+        file(SHA256 "${_qore_xml_libxml2_archive}" _qore_xml_libxml2_kept_sha256)
+        if(NOT _qore_xml_libxml2_kept_sha256 STREQUAL _qore_xml_libxml2_sha256)
+            message(STATUS "XML module: ${_qore_xml_libxml2_archive} does not have the pinned SHA256; removing it")
+            file(REMOVE "${_qore_xml_libxml2_archive}")
+        endif()
+    endif()
+    # Nothing is downloaded with a source override (FETCHCONTENT_SOURCE_DIR_QORE_XML_LIBXML2, as the image builds give
+    # the copy they fetched from their package registry), which is used instead of the archive, so that an outage of
+    # the archive's server does not fail a build that does not need it, nor in FetchContent's disconnected mode
+    # (FETCHCONTENT_FULLY_DISCONNECTED), in which FetchContent reports what is missing.
+    if(NOT FETCHCONTENT_SOURCE_DIR_QORE_XML_LIBXML2 AND NOT FETCHCONTENT_FULLY_DISCONNECTED
+            AND NOT EXISTS "${_qore_xml_libxml2_archive}")
         set(_qore_xml_libxml2_downloaded FALSE)
         foreach(_qore_xml_libxml2_attempt RANGE 1 4)
             file(DOWNLOAD "${_qore_xml_libxml2_url}" "${_qore_xml_libxml2_archive}.part"
