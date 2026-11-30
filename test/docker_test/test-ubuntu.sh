@@ -96,6 +96,7 @@ fi
 ${MODULE_SRC_DIR}/test/docker_test/test-run-qtests.sh
 # the tree-already-tested check of develop pipelines (about 4 s)
 ${MODULE_SRC_DIR}/test/docker_test/test-tree-already-tested.sh
+python3 "$MODULE_SRC_DIR/test/test_connection_option_labels.py"
 # the valgrind paths of partial pipelines cover what the valgrind tests load and read (about 1 s)
 python3 -W error ${MODULE_SRC_DIR}/test/docker_test/test-change-rules.py
 
