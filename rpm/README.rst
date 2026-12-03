@@ -53,3 +53,14 @@ seventeen module metadata entries are retained. The hardlink utility is a build
 dependency even when documentation is disabled. The RPM check phase exercises
 the actual install command against the complete metadata payload and verifies
 content, permission, scope, idempotence and empty-directory behavior.
+
+The options helper is ordinary C++ and is compiled directly from
+``src/MakeXmlOpts.cpp``. The check phase reads its actual DWARF line table and
+requires locations in the original source directory. No empty QPP metadata is
+created for this helper; debugsource packages carry the original C++ file.
+
+The legacy Autotools build uses current Autoconf and Libtool probes and retains
+both single and separate compilation units. Directory checks accept the trailing
+separator returned by the installed Qore executable while still warning about a
+different installation directory. The RPM tests exercise both comparisons with
+real directories, spaces, shell metacharacters and mismatched paths.

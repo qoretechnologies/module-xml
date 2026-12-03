@@ -30,6 +30,7 @@ BuildRequires: patch
 BuildRequires: qore-uuid-module
 %if %{with tests}
 BuildRequires: python3
+BuildRequires: binutils
 BuildRequires: litmus >= 0.18
 BuildRequires: qore-process-module >= 2.1.0
 BuildRequires: qore-misc-tools >= 3.0.0~
@@ -103,6 +104,9 @@ hardlink -t -O %{buildroot}%{_docdir}/%{name}-doc
 . %{_rpmconfigdir}/qore/module-env.sh
 python3 -B -W error debian/tests/test_aot_metadata.py
 python3 -B -W error rpm/test-metadata.py --metadata-dir %{buildroot}%{_datadir}/qore/metadata/xml -v
+python3 -B -W error test/cmake/test_autotools_module_paths.py -v
+python3 -B -W error test/cmake/test_native_source_debug.py \
+  --object-file build/CMakeFiles/xml.dir/src/MakeXmlOpts.cpp.o -v
 python3 -B -W error test/cmake/test_libxml2_occurrence_flow.py \
   build/_deps/qore_xml_libxml2-build/qore-name-edition-fix/xmlschemas.c -v
 cmake --build build --parallel %{_smp_build_ncpus} --target \
@@ -135,6 +139,8 @@ qore-data-provider-i18n --no-color --check-source-tree --require-standard-locale
 %endif
 %changelog
 * Thu Dec 03 2026 David Nichols <david@qore.org> - 2.3.0-2
+- Compile the native XML options helper directly to retain its original debugger source.
+- Update Autotools probes and avoid false directory mismatches from trailing separators.
 - Share identical compiler metadata files while preserving contents and permissions.
 - Verify the actual metadata install command, including package scope and negative cases.
 
