@@ -66,6 +66,8 @@ EXTRA_DIST = COPYING.LGPL COPYING.MIT AUTHORS README \
     cmake/QoreXmlLibXml2AnyUriFix.cmake cmake/libxml2-anyuri-probe.h \
     cmake/QoreXmlLibXml2OccurrenceFlowFix.cmake \
     test/cmake/test_libxml2_occurrence_flow.py \
+    test/cmake/test_native_source_debug.py \
+    test/cmake/test_autotools_module_paths.py \
     cmake/QoreXmlLibXml2NameEditionFix.cmake cmake/libxml2-name-edition-probe.h \
     cmake/QoreXmlLibXml2UriFix.cmake cmake/QoreXmlLibXml2EntityFix.cmake \
     cmake/QoreXmlLibXml2OccursFix.cmake cmake/libxml2-occurs.inc \
@@ -127,7 +129,7 @@ EXTRA_DIST = COPYING.LGPL COPYING.MIT AUTHORS README \
 	src/QC_InputStreamSaxIterator.qpp \
 	src/ql_xml.qpp \
 	src/qc_option.qpp \
-	src/MakeXmlOpts.qpp \
+	src/MakeXmlOpts.cpp \
     src/QC_AbstractXmlIoInputCallback.qpp \
 	test/ \
 	examples/ \

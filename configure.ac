@@ -1,18 +1,17 @@
 # Process this file with autoconf to produce a configure script.
+# Copyright (C) 2026 Qore Technologies, s.r.o.
 
 # AC_PREREQ(2.59)
 AC_INIT([qore-xml-module], [2.3.0],
         [David Nichols <david@qore.org>],
         [qore-xml-module])
 AM_INIT_AUTOMAKE([no-dist-gzip dist-bzip2])
-AC_CONFIG_HEADER([config.h])
+AC_CONFIG_HEADERS([config.h])
 
 AC_LANG(C++)
 AC_PROG_CXX
 AC_PROG_CC
-AC_DISABLE_STATIC
-AC_LIBTOOL_DLOPEN
-AM_PROG_LIBTOOL
+LT_INIT([disable-static dlopen])
 AC_PROG_INSTALL
 
 AC_C_BIGENDIAN
@@ -146,7 +145,7 @@ case "${host_os}" in
 		   fi
 		fi
 		;;
-     *)         AC_WARN(Unknown platform ${host_os})
+     *)         AC_MSG_WARN([Unknown platform ${host_os}])
                 ;;
 esac
 if test -z "$MODULE_SUFFIX" ; then
@@ -720,7 +719,7 @@ else
    else
       libdir="$prefix/lib${LIBSUFFIX}/qore-modules"
       qlibdir=`qore --module-dir`
-      if test "$libdir" != "$qlibdir"; then
+      if test "${libdir%/}" != "${qlibdir%/}"; then
          AC_MSG_WARN([warning, installed qore's module dir is $qlibdir, this module will be installed in $libdir])
       fi
       if test -z "${datarootdir}"; then
@@ -733,7 +732,7 @@ else
          userlibdir="${datarootdir}/qore-modules"
       fi
       qlibdir=`qore --user-module-dir`
-      if test "$userlibdir" != "$qlibdir"; then
+      if test "${userlibdir%/}" != "${qlibdir%/}"; then
          AC_MSG_WARN([warning, installed qore's user module dir is $qlibdir, this module will be installed in $userlibdir])
       fi
    fi
@@ -940,7 +939,7 @@ AC_TYPE_SIZE_T
 AC_CHECK_MEMBERS([struct stat.st_blksize])
 AC_STRUCT_ST_BLOCKS
 AC_CHECK_MEMBERS([struct stat.st_rdev])
-AC_HEADER_TIME
+AC_CHECK_HEADERS_ONCE([sys/time.h])
 AC_STRUCT_TM
 AC_C_VOLATILE
 
