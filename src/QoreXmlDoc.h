@@ -4,7 +4,7 @@
 
  Qore Programming Language
 
- Copyright 2003 - 2010 David Nichols
+ Copyright 2003 - 2026 Qore Technologies, s.r.o.
 
  This library is free software; you can redistribute it and/or
  modify it under the terms of the GNU Lesser General Public
@@ -117,6 +117,32 @@ private:
       ptr = htmlReadMemory(buf, size, 0, encoding, QORE_HTML_PARSER_OPTIONS);
    }
 
+   // parses XML text in the encoding of the string
+   DLLLOCAL void init(const QoreString& xml) {
+      const char* buf = xml.getBuffer();
+      size_t size = xml.strlen();
+      const QoreEncoding* enc = xml.getEncoding();
+      // Qore reads text in the generic "UTF-16" encoding as big-endian unless it begins with a byte order mark,
+      // while libxml2 reads it as little-endian unless it begins with one; libxml2 is given the byte order of the
+      // text as Qore defines it, after its byte order mark (qore#8672)
+      if (enc == QCS_UTF16) {
+         enc = QCS_UTF16BE;
+         if (size >= 2) {
+            unsigned char b0 = static_cast<unsigned char>(buf[0]);
+            unsigned char b1 = static_cast<unsigned char>(buf[1]);
+            if (b0 == 0xfe && b1 == 0xff) {
+               buf += 2;
+               size -= 2;
+            } else if (b0 == 0xff && b1 == 0xfe) {
+               enc = QCS_UTF16LE;
+               buf += 2;
+               size -= 2;
+            }
+         }
+      }
+      init(buf, static_cast<int>(size), enc->getCode());
+   }
+
 protected:
    xmlDocPtr ptr;
 
@@ -125,10 +151,10 @@ public:
       init(buf, size);
    }
    DLLLOCAL QoreXmlDoc(const QoreString &xml) {
-      init(xml.getBuffer(), xml.strlen(), xml.getEncoding()->getCode());
+      init(xml);
    }
    DLLLOCAL QoreXmlDoc(const QoreString *xml) {
-      init(xml->getBuffer(), xml->strlen(), xml->getEncoding()->getCode());
+      init(*xml);
    }
    // HTML constructor — tag-dispatched to avoid colliding with the XML overloads
    DLLLOCAL QoreXmlDoc(const QoreString& html, QoreXmlDocHtmlTag,
