@@ -42,6 +42,20 @@ MakeXmlOpts MakeXmlOpts::createFromFlags(int flags, const QoreEncoding* ccs) {
 }
 
 
+bool MakeXmlOpts::isXmlEncName(const char* name, size_t len) {
+    if (!len || !((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z'))) {
+        return false;
+    }
+    for (size_t i = 1; i < len; ++i) {
+        char c = name[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_'
+            || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
 MakeXmlOpts MakeXmlOpts::createFromHash(const QoreHashNode *hash) {
     MakeXmlOpts opts;
 
@@ -53,8 +67,14 @@ MakeXmlOpts MakeXmlOpts::createFromHash(const QoreHashNode *hash) {
     // encoding
     QoreStringNode *encoding = nullptr;
     parseValue(encoding, hash, "encoding", NT_STRING);
-    if (encoding)
+    if (encoding) {
+        // the name is written into the XML declaration; refuse anything outside the XML EncName production, such as
+        // an iconv "//" suffix, before an encoding is created for it
+        if (!isXmlEncName(encoding->c_str(), encoding->size())) {
+            throw InvalidHash("encoding");
+        }
         opts.m_encoding = QEM.findCreate(encoding);
+    }
     // formatWithWhitespaces
     parseValue(opts.m_formatWithWhitespaces, hash, "formatWithWhitespaces", NT_BOOLEAN);
     // useNumericRefs

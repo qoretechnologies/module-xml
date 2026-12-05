@@ -4,7 +4,7 @@
 
     Qore Programming Language
 
-    Copyright (C) 2017 - 2022 Qore Technologies, s.r.o.
+    Copyright (C) 2017 - 2026 Qore Technologies, s.r.o.
 
     This library is free software; you can redistribute it and/or
     modify it under the terms of the GNU Lesser General Public
@@ -89,6 +89,18 @@ public:
      *         are skipped).
      */
     static MakeXmlOpts createFromHash(const QoreHashNode *hash);
+
+    /**
+     * Returns true if @p name is an XML encoding name: XML 1.0 (Fifth Edition) production [81]
+     * EncName ::= [A-Za-z] ([A-Za-z0-9._] | '-')*
+     *
+     * Every XML declaration this module writes takes its encoding name from this rule, so a name that could change
+     * the declaration or the markup after it (quotes, '?>', spaces, NUL characters, an iconv '//' suffix) is never
+     * written.
+     * @param name The encoding name
+     * @param len The length of @p name in bytes; embedded NUL characters are part of the name and are refused
+     */
+    static bool isXmlEncName(const char* name, size_t len);
 
 private:
     /**
