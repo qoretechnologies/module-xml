@@ -42,6 +42,21 @@ MakeXmlOpts MakeXmlOpts::createFromFlags(int flags, const QoreEncoding* ccs) {
 }
 
 
+// Returns true if @p version is an XML version number: XML 1.0 (Fifth Edition) production [26]
+// VersionNum ::= '1.' [0-9]+, which includes "1.1" (XML 1.1 allows only that value); the value is written into the
+// XML declaration as it is
+static bool is_xml_version_num(const std::string& version) {
+    if (version.size() < 3 || version[0] != '1' || version[1] != '.') {
+        return false;
+    }
+    for (size_t i = 2; i < version.size(); ++i) {
+        if (version[i] < '0' || version[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
 MakeXmlOpts MakeXmlOpts::createFromHash(const QoreHashNode *hash) {
     MakeXmlOpts opts;
 
@@ -50,6 +65,9 @@ MakeXmlOpts MakeXmlOpts::createFromHash(const QoreHashNode *hash) {
 
     // docVersion
     parseValue(opts.m_docVersion , hash, "docVersion", NT_STRING);
+    if (!is_xml_version_num(opts.m_docVersion)) {
+        throw InvalidHash("docVersion");
+    }
     // encoding
     QoreStringNode *encoding = nullptr;
     parseValue(encoding, hash, "encoding", NT_STRING);
@@ -73,6 +91,8 @@ void MakeXmlOpts::parseValue<std::string>(
         bool mandatory) {
     QoreStringNode *value = nullptr;
     parseValue(value, hash, key, valueType);
-    if (value)
-        output = value->c_str();
+    if (value) {
+        // keep the whole value, so that one with an embedded NUL character is not shortened
+        output.assign(value->c_str(), value->size());
+    }
 }
