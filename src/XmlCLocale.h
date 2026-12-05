@@ -1,6 +1,6 @@
 /* -*- mode: c++; indent-tabs-mode: nil -*- */
 /*
-    XmlCNumericLocale.h
+    XmlCLocale.h
 
     Qore Programming Language
 
@@ -21,9 +21,9 @@
     Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
-#ifndef _QORE_XMLCNUMERICLOCALE_H
+#ifndef _QORE_XMLCLOCALE_H
 
-#define _QORE_XMLCNUMERICLOCALE_H
+#define _QORE_XMLCLOCALE_H
 
 #ifndef _WIN32
 #include <locale.h>
@@ -41,12 +41,17 @@
     locale of a thread (uselocale()) takes the place of the process locale for that thread only, so the process and
     its other threads are not changed, and the previous locale of the thread is restored when the object is deleted.
 
-    The C locale is made once and kept for the life of the process.  If it cannot be made, or the platform has no
-    locale of a thread, the object does nothing (as the code was before) and does not throw.
+    The whole C locale is set (LC_ALL_MASK), not only LC_NUMERIC: a locale that changes LC_NUMERIC alone would have to
+    be made from a copy of the thread's current locale (duplocale() and newlocale()) at every use, while the C locale
+    is made once and kept for the life of the process.  The code in the scope uses no other category of the locale:
+    libxml2 handles the characters of a document itself, without the C library's character classification.
+
+    The class is compiled out on Windows (_WIN32), where the object does nothing.  Elsewhere, if the C locale cannot be
+    made, the object does nothing either (as the code was before) and does not throw.
 */
-class XmlCNumericLocale {
+class XmlCLocale {
 public:
-    DLLLOCAL XmlCNumericLocale() noexcept {
+    DLLLOCAL XmlCLocale() noexcept {
 #ifndef _WIN32
         locale_t c = getC();
         if (c) {
@@ -56,7 +61,7 @@ public:
 #endif
     }
 
-    DLLLOCAL ~XmlCNumericLocale() {
+    DLLLOCAL ~XmlCLocale() {
 #ifndef _WIN32
         if (active) {
             uselocale(previous);
@@ -64,8 +69,8 @@ public:
 #endif
     }
 
-    XmlCNumericLocale(const XmlCNumericLocale&) = delete;
-    XmlCNumericLocale& operator=(const XmlCNumericLocale&) = delete;
+    XmlCLocale(const XmlCLocale&) = delete;
+    XmlCLocale& operator=(const XmlCLocale&) = delete;
 
     //! returns true if the thread runs with the C locale
     DLLLOCAL bool isActive() const noexcept {

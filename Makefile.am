@@ -6,7 +6,7 @@ SUBDIRS = src
 
 noinst_HEADERS = src/QC_XmlDoc.h \
 	src/XsdFloat.h \
-	src/XmlCNumericLocale.h \
+	src/XmlCLocale.h \
 	src/QC_XmlNode.h \
 	src/QC_XmlReader.h \
 	src/QC_XmlRpcClient.h \
