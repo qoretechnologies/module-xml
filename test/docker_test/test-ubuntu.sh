@@ -55,6 +55,10 @@ if [ "${MODE}" = "qtest" ]; then
     # the litmus WebDAV compliance suite; the test fails instead of skipping without it here (Alpine has no package)
     apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y install --no-install-recommends litmus
     export QORE_XML_REQUIRE_LITMUS=1
+    # xml-numeric-locale.qtest builds a preloaded library with cc and a locale with a decimal comma with localedef,
+    # which this image has: the check of the floats in that locale fails instead of skipping here (qore#8649); musl
+    # (Alpine) has no such locale, so it skips there
+    export QORE_XML_REQUIRE_NUMERIC_LOCALE=1
 fi
 
 if [ "${MODE}" = "python-verify" ]; then

@@ -6,120 +6,248 @@
 
 %requires QUnit
 %requires xml
+%requires FsUtil
 
 %exec-class XmlNumericLocaleTest
 
-#! The XML and XML-RPC text of floats does not depend on the numeric locale of the process (qore#8421)
+#! The XML and XML-RPC text of floats does not depend on the numeric locale of the process (qore#8421, qore#8649)
 /** An embedding application or a native extension can call setlocale(LC_NUMERIC, ...) and so change the decimal
-    point of the C library's printf(); the test sets a locale whose decimal point is a comma in its own process with
-    the debug builtin dbg_set_numeric_locale() of a debug build of the Qore library and checks that the XML written is
-    that of the C locale and is read back as the same values.
+    point of the C library's printf().  The test checks the exact text of the floats written in its own process (the
+    C locale, as Qore does not set a locale), and then in a child qore process whose numeric locale has a decimal
+    comma: a small shared library that the test compiles (the "shim") is preloaded into the child and calls
+    setlocale(LC_NUMERIC, ...) before main(), as an embedding application would.  The child prints the text it writes
+    and the values it reads back, which must be those of the C locale.
+
+    The locale with the decimal comma is made by the test with localedef from a definition of LC_NUMERIC alone, so
+    that it does not depend on the locales installed (the CI images have none); without localedef (macOS) an installed
+    locale with a decimal comma is used.  The C library of Alpine (musl) has no locale with a decimal comma, so the
+    case skips there, as it does without a C compiler; with QORE_XML_REQUIRE_NUMERIC_LOCALE set (the Ubuntu CI job)
+    it fails instead, so that the check cannot skip unnoticed.
 */
 class XmlNumericLocaleTest inherits QUnit::Test {
     public {
-        #! locales whose decimal point is a comma, by the names of glibc and macOS
-        const Locales = (
-            "de_DE.UTF-8", "de_DE.utf8", "de_DE", "fr_FR.UTF-8", "fr_FR.utf8", "fr_FR", "de_AT.UTF-8", "de_AT.utf8",
-            "it_IT.UTF-8", "it_IT.utf8", "es_ES.UTF-8", "es_ES.utf8", "nl_NL.UTF-8", "nl_NL.utf8", "ru_RU.UTF-8",
-            "ru_RU.utf8",
+        #! floats with a decimal point, an exponent or neither, the infinities, NaN and the zeros
+        const Floats = (1.25, -0.5, 0.1, 1e300, 1.5e-10, 2.0, -123456.789, @inf@, -@inf@, @nan@, -0.0, 0.0);
+
+        #! the exact text of each of Floats in XML-RPC (%.20g in the C locale)
+        const XmlRpcText = (
+            "1.25", "-0.5", "0.10000000000000000555", "1.0000000000000000525e+300", "1.49999999999999999e-10", "2",
+            "-123456.78900000000431", "inf", "-inf", "nan", "-0", "0",
         );
 
-        #! floats whose text has a decimal point, an exponent or neither
-        const Floats = (1.25, -0.5, 0.1, 1e300, 1.5e-10, 2.0, -123456.789);
+        #! the exact text of each of Floats in make_xml() (%.9g in the C locale)
+        const XmlText = ("1.25", "-0.5", "0.1", "1e+300", "1.5e-10", "2", "-123456.789", "inf", "-inf", "nan", "-0",
+            "0");
+
+        #! the environment variable that makes the script print the results as the child process
+        const ChildVar = "QORE_XML_NUMERIC_LOCALE_CHILD";
+
+        #! the environment variable with the locales that the shim tries, separated by ':'
+        const LocaleVar = "QORE_XML_TEST_NUMERIC_LOCALE";
+
+        #! the environment variable that the shim sets to the decimal point of the locale it set
+        const DecimalPointVar = "QORE_XML_TEST_DECIMAL_POINT";
+
+        #! the name of the locale that the test makes with localedef
+        const CommaLocale = "qore-xml-decimal-comma";
+
+        #! installed locales whose decimal point is a comma, by the names of glibc and macOS, without localedef
+        const InstalledLocales = (
+            "de_DE.UTF-8", "de_DE.utf8", "de_DE", "fr_FR.UTF-8", "fr_FR.utf8", "fr_FR", "it_IT.UTF-8", "es_ES.UTF-8",
+            "nl_NL.UTF-8", "ru_RU.UTF-8",
+        );
+
+        #! the shim preloaded into the child: sets the numeric locale before main(), as an embedding application can
+        const ShimSource = "#include <locale.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* sets the first locale of " + LocaleVar + " (separated by ':') whose decimal point is a comma as the numeric
+   locale of the process, and its decimal point in " + DecimalPointVar + " */
+__attribute__((constructor)) static void qore_xml_test_numeric_locale(void) {
+    const char* names = getenv(\"" + LocaleVar + "\");
+    if (!names) {
+        return;
+    }
+    char buf[1024];
+    strncpy(buf, names, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = 0;
+    for (char* name = strtok(buf, \":\"); name; name = strtok(NULL, \":\")) {
+        if (setlocale(LC_NUMERIC, name) && !strcmp(localeconv()->decimal_point, \",\")) {
+            setenv(\"" + DecimalPointVar + "\", localeconv()->decimal_point, 1);
+            return;
+        }
+    }
+    setlocale(LC_NUMERIC, \"C\");
+}
+";
+
+        #! the definition of a locale with a decimal comma: LC_NUMERIC only, for localedef
+        const LocaleSource = "comment_char %
+escape_char /
+LC_NUMERIC
+decimal_point \"<U002C>\"
+thousands_sep \"\"
+grouping -1
+END LC_NUMERIC
+";
     }
 
     private {
-        #! the locale with a decimal comma, if one is available
-        *string locale;
-        #! why the test is skipped, if it is
-        *string skip_reason;
+        #! the environment that preloads the shim into the child and makes the locales available to it
+        string preload_env;
     }
 
     constructor() : QUnit::Test("XML numeric locale", "1.0") {
-        addTestCase("make_xml", \makeXml());
-        addTestCase("XML-RPC", \xmlRpc());
+        if (ENV{ChildVar}) {
+            XmlNumericLocaleTest::printResults();
+            return;
+        }
+        addTestCase("C locale", \cLocale());
+        addTestCase("decimal comma locale", \commaLocale());
         set_return_value(main());
     }
 
-    globalSetUp() {
-        try {
-            foreach string name in (Locales) {
-                # debug-builtin-guard: NO-FUNCTION without debug builtins is caught below; every case then skips
-                *hash<auto> h = call_function("dbg_set_numeric_locale", name);
-                if (h && h.decimal_point == ",") {
-                    locale = h.locale;
-                    break;
-                }
-            }
-            # debug-builtin-guard: NO-FUNCTION without debug builtins is caught below; every case then skips
-            call_function("dbg_set_numeric_locale", "C");
-        } catch (hash<ExceptionInfo> ex) {
-            if (ex.err != "NO-FUNCTION") {
-                rethrow;
-            }
-            skip_reason = "the Qore library has no dbg_set_numeric_locale() (a debug build of Qore 3.0 has it)";
-            return;
-        }
-        if (!locale) {
-            skip_reason = "no locale with a decimal comma is installed";
-        }
-    }
-
-    globalTearDown() {
-        if (locale) {
-            # debug-builtin-guard: each test case skips when no locale was set (globalSetUp())
-            call_function("dbg_set_numeric_locale", "C");
-        }
-    }
-
-    #! returns the results of the code in the C locale and in the locale with a decimal comma
-    private list<auto> both(code c) {
-        auto in_c = c();
-        # debug-builtin-guard: each test case skips when no locale was set (globalSetUp())
-        hash<auto> h = call_function("dbg_set_numeric_locale", locale);
-        # debug-builtin-guard: each test case skips when no locale was set (globalSetUp())
-        on_exit call_function("dbg_set_numeric_locale", "C");
-        assertEq(",", h.decimal_point, "the locale " + locale + " is set");
-        return (in_c, c());
-    }
-
-    #! asserts that the code gives the same result in both locales, and returns it
-    private auto same(code c, string label) {
-        list<auto> l = both(c);
-        assertEq(l[0], l[1], label);
-        return l[0];
-    }
-
-    makeXml() {
-        if (skip_reason) {
-            testSkip(skip_reason);
-        }
-        assertEq("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<x>1.25</x>\n",
-            same(string sub () { return make_xml({"x": 1.25}); }, "make_xml() of 1.25"));
+    #! the exact text of the floats in this process, whose numeric locale is "C"
+    cLocale() {
+        hash<string, string> r = XmlNumericLocaleTest::results();
         foreach float f in (Floats) {
-            string xml = same(string sub () { return make_xml({"r": {"x": f, "a": {"^attributes^": {"v": f}}}}); },
-                sprintf("make_xml() of %y", f));
-            assertEq(-1, xml.find(","), "make_xml() has no comma: " + xml);
-            hash<auto> h = parse_xml(xml);
-            assertEq(f, h.r.x.toFloat(), sprintf("element text of %y", f));
-            assertEq(f, h.r.a."^attributes^".v.toFloat(), sprintf("attribute of %y", f));
+            int i = $#;
+            assertEq(XmlRpcText[i], r{"xmlrpc-call " + i}, sprintf("make_xmlrpc_call() of %y", f));
+            assertEq(XmlRpcText[i], r{"xmlrpc-response " + i}, sprintf("make_xmlrpc_response() of %y", f));
+            assertEq(XmlText[i], r{"xml-element " + i}, sprintf("make_xml() element of %y", f));
+            # an attribute value has the same text as an element value (qore#8651)
+            assertEq(XmlText[i], r{"xml-attribute " + i}, sprintf("make_xml() attribute of %y", f));
+            assertEq(sprintf("%y", f), r{"xmlrpc-parse " + i}, sprintf("parse_xmlrpc_call() of %y", f));
         }
     }
 
-    xmlRpc() {
-        if (skip_reason) {
-            testSkip(skip_reason);
+    #! the same text in a child process whose numeric locale has a decimal comma
+    commaLocale() {
+        TmpDir dir("qore-xml-numeric-locale-");
+        *string why = prepare(dir.path);
+        if (why) {
+            if (ENV.QORE_XML_REQUIRE_NUMERIC_LOCALE) {
+                fail(why + " (QORE_XML_REQUIRE_NUMERIC_LOCALE is set)");
+            }
+            testSkip(why);
         }
+        hash<string, string> r = runChild();
+        assertEq(",", r."decimal-point", "the child's numeric locale has a decimal comma");
+        hash<string, string> c = XmlNumericLocaleTest::results();
+        foreach string key in (keys c) {
+            assertEq(c{key}, r{key}, key + " with a decimal comma");
+        }
+        assertEq(elements c + 1, elements r, "the child's results");
+    }
+
+    #! compiles the shim and makes the locale in the directory; returns why it cannot, if it cannot
+    private *string prepare(string path) {
+        string cc = ENV.CC ?? "cc";
+        bool darwin = PlatformOS == "Darwin";
+        XmlNumericLocaleTest::writeFile(path + "/shim.c", ShimSource);
+        string shim = path + (darwin ? "/shim.dylib" : "/shim.so");
+        hash<auto> h = XmlNumericLocaleTest::run(sprintf("%s %s -o %s %s/shim.c", cc,
+            darwin ? "-dynamiclib" : "-shared -fPIC", shim, path));
+        if (h.rc) {
+            return sprintf("the C compiler %y cannot build the shim: %s", cc, h.out);
+        }
+        # a locale with a decimal comma made by localedef, else the installed ones
+        if (!XmlNumericLocaleTest::run("command -v localedef").rc) {
+            XmlNumericLocaleTest::writeFile(path + "/comma", LocaleSource);
+            # a charmap of the ASCII characters: the CI images have no charmaps
+            string charmap = "<code_set_name> QORE-XML-ASCII\n<comment_char> %\n<escape_char> /\n<mb_cur_min> 1\n"
+                "<mb_cur_max> 1\nCHARMAP\n";
+            for (int i = 0; i < 128; ++i) {
+                charmap += sprintf("<U%04X> /x%02x\n", i, i);
+            }
+            XmlNumericLocaleTest::writeFile(path + "/ascii", charmap + "END CHARMAP\n");
+            mkdir(path + "/locale");
+            # -c: the definition has LC_NUMERIC only, for which localedef warns
+            h = XmlNumericLocaleTest::run(sprintf("localedef -c -i %s/comma -f %s/ascii %s/locale/%s", path, path,
+                path, CommaLocale));
+            if (!is_dir(path + "/locale/" + CommaLocale)) {
+                return sprintf("localedef cannot make a locale with a decimal comma: %s", h.out);
+            }
+            preload_env = sprintf("LOCPATH=%s/locale %s=%s:%s", path, LocaleVar, CommaLocale,
+                InstalledLocales.join(":"));
+        } else {
+            preload_env = sprintf("%s=%s", LocaleVar, InstalledLocales.join(":"));
+        }
+        preload_env += sprintf(" %s=%s", darwin ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD", shim);
+        # whether the shim sets a locale with a decimal comma: musl has none
+        h = XmlNumericLocaleTest::run(childCommand());
+        if (h.rc || h.out !~ /\nR:decimal-point=,\n/) {
+            return sprintf("the C library sets no locale with a decimal comma (child: %s)", h.out);
+        }
+        return NOTHING;
+    }
+
+    #! runs the child with the shim and returns its results
+    private hash<string, string> runChild() {
+        hash<auto> h = XmlNumericLocaleTest::run(childCommand());
+        assertEq(0, h.rc, "the child's exit status: " + h.out);
+        hash<string, string> r = {};
+        foreach string line in (h.out.split("\n")) {
+            *list<*string> l = (line =~ x/^R:([^=]+)=(.*)$/);
+            if (l) {
+                r{l[0]} = l[1];
+            }
+        }
+        return r;
+    }
+
+    #! the command line of the child: this script with the qore of this process, the shim and the locales
+    private string childCommand() {
+        string qore_bin = ENV.QORE_BIN ?? ENV.QORE_BINARY ?? QORE_ARGV[0] ?? "qore";
+        return sprintf("%s %s=1 %s %s", preload_env, ChildVar, qore_bin, get_script_path());
+    }
+
+    #! runs a shell command and returns its exit status and output (stdout and stderr)
+    private static hash<auto> run(string cmd) {
+        int rc;
+        string out = backquote(cmd + " 2>&1", \rc);
+        return {"rc": rc, "out": out};
+    }
+
+    #! writes a file
+    private static writeFile(string path, string data) {
+        File f();
+        f.open2(path, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(data);
+    }
+
+    #! prints the results as the child, one "R:<key>=<value>" line each
+    private static printResults() {
+        printf("\n");
+        foreach hash<auto> i in (XmlNumericLocaleTest::results().pairIterator()) {
+            printf("R:%s=%s\n", i.key, i.value);
+        }
+        *string dp = ENV{DecimalPointVar};
+        if (dp) {
+            printf("R:decimal-point=%s\n", dp);
+        }
+    }
+
+    #! returns the text of each float written by the module and the value read back, by kind and index
+    static hash<string, string> results() {
+        hash<string, string> r = {};
         foreach float f in (Floats) {
-            string xml = same(string sub () { return make_xmlrpc_call("show", f); },
-                sprintf("make_xmlrpc_call() of %y", f));
-            assertEq(-1, xml.find(","), "make_xmlrpc_call() has no comma: " + xml);
-            assertRegex("<double>[-0-9.e+]+</double>", xml, "the double of " + f);
-            list<auto> l = both(auto sub () { return parse_xmlrpc_call(xml).params[0]; });
-            assertEq(f, l[0], sprintf("parse_xmlrpc_call() of %y in the C locale", f));
-            assertEq(f, l[1], sprintf("parse_xmlrpc_call() of %y in the other locale", f));
-            assertEq(NT_FLOAT, l[1].typeCode(), sprintf("parse_xmlrpc_call() of %y type", f));
-            same(string sub () { return make_xmlrpc_response(f); }, sprintf("make_xmlrpc_response() of %y", f));
+            int i = $#;
+            r{"xmlrpc-call " + i} = XmlNumericLocaleTest::double(make_xmlrpc_call("show", f));
+            r{"xmlrpc-response " + i} = XmlNumericLocaleTest::double(make_xmlrpc_response(f));
+            string xml = make_xml({"r": {"x": f, "a": {"^attributes^": {"v": f}}}});
+            r{"xml-element " + i} = (xml =~ x/<x>([^<]*)<\/x>/)[0] ?? xml;
+            r{"xml-attribute " + i} = (xml =~ x/ v="([^"]*)"/)[0] ?? xml;
+            # read back in the same locale: the value, with its sign and kind (%y shows -0.0, @inf@ and @nan@)
+            auto v = parse_xmlrpc_call(make_xmlrpc_call("show", f)).params[0];
+            r{"xmlrpc-parse " + i} = v.typeCode() == NT_FLOAT ? sprintf("%y", v) : sprintf("not a float: %y", v);
         }
+        return r;
+    }
+
+    #! returns the text of the only <double> element of an XML-RPC document
+    private static string double(string xml) {
+        return (xml =~ x/<double>([^<]*)<\/double>/)[0] ?? xml;
     }
 }

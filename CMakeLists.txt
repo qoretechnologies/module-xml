@@ -10,6 +10,12 @@ find_package(Qore 3.0 REQUIRED)
 # Import installed public indexes referenced by XML user-module documentation.
 list(APPEND QORE_DOXYGEN_MODULES HttpClientIo HttpUtil HttpServer HttpServerUtil DataProvider ConnectionProvider Mime Util Logger)
 option(QORE_XML_STRICT_DOCS "Fail XML documentation builds on warnings" OFF)
+# writes floats with the module's own fallback (std::to_chars()) also with a Qore library that has
+# q_concat_float_g(), so that CI tests the code used with older libraries (qore#8649)
+option(QORE_XML_FLOAT_FALLBACK "Write floats with the fallback for Qore libraries without q_concat_float_g()" OFF)
+if (QORE_XML_FLOAT_FALLBACK)
+  add_definitions(-DQORE_XML_FLOAT_FALLBACK)
+endif()
 
 if (DEFINED ENV{LIBXML2_LIBRARY})
   set(LIBXML2_LIBRARY $ENV{LIBXML2_LIBRARY})
