@@ -1045,17 +1045,29 @@ class XmlTest inherits QUnit::Test {
     # asserts that an XML document begins with the byte order mark given, followed by its declaration in the
     # big-endian byte order that Qore writes the encoding in, and that it gives back the data given when it is parsed
     # as a string and when libxml2 reads its bytes with no encoding given
-    private checkBomDocument(string xml, binary bom, hash<auto> data, string label) {
+    private checkBomDocument(string xml, binary bom, hash<auto> data, string label, bool detect = True) {
         binary bytes = binary(xml);
-        binary decl = binary(convert_encoding("<?xml version=\"1.0\" encoding=\"" + xml.encoding() + "\"?>",
-            xml.encoding()));
+        # the bytes of a character in the stateful UTF-7 depend on the character after it: only "<?xml" is compared
+        binary decl = binary(convert_encoding(xml.encoding() == "UTF-7" ? "<?xml"
+            : "<?xml version=\"1.0\" encoding=\"" + xml.encoding() + "\"?>", xml.encoding()));
         assertEq(bom + decl, bytes.substr(0, bom.size() + decl.size()), label + ": byte order mark and declaration");
         assertEq(data, parse_xml(xml), label + ": parse_xml()");
         assertEq(data, (new XmlDoc(xml)).toQore(), label + ": XmlDoc from the string");
-        # libxml2 detects the encoding from the bytes, except UTF-32 with a byte order mark, which it reads when it is
-        # given the encoding that the document declares
-        *hash<auto> opts = bom.size() == 4 ? {"encoding": xml.encoding()} : NOTHING;
+        # libxml2 detects the encoding from the bytes, except UTF-32 with a byte order mark and UTF-7, which it reads
+        # when it is given the encoding that the document declares
+        *hash<auto> opts = detect ? NOTHING : {"encoding": xml.encoding()};
         assertEq(data, (new XmlReader(new BinaryInputStream(bytes), opts)).toQore(), label + ": libxml2 from the bytes");
+    }
+
+    # returns True if Qore can convert text to the encoding (ex: glibc's "UNICODE", which other iconv implementations
+    # do not have)
+    private static bool supported(string enc) {
+        try {
+            convert_encoding("<", enc);
+            return True;
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
     }
 
     # qore#8672: a document in an encoding whose name does not give a byte order (XML 1.0 section 4.3.3)
@@ -1065,8 +1077,13 @@ class XmlTest inherits QUnit::Test {
                 {"encoding": "UTF-16", "code": "UTF-16", "bom": <feff>},
                 {"encoding": "utf-16", "code": "UTF-16", "bom": <feff>},
                 {"encoding": "UTF16", "code": "UTF-16", "bom": <feff>},
-                {"encoding": "UTF-32", "code": "UTF-32", "bom": <0000feff>}) {
+                {"encoding": "UTF-32", "code": "UTF-32", "bom": <0000feff>, "detect": False},
+                # glibc's generic UTF-16, which libxml2 cannot read by its name
+                {"encoding": "UNICODE", "code": "UNICODE", "bom": <feff>}) {
             string enc = row.encoding;
+            if (!supported(enc)) {
+                continue;
+            }
             hash<string, code> makers = {
                 "make_xml()": string sub () { return make_xml(data, NOTHING, enc); },
                 "make_xml() formatted": string sub () { return make_xml(data, XGF_ADD_FORMATTING, enc); },
@@ -1083,7 +1100,7 @@ class XmlTest inherits QUnit::Test {
                 string label = sprintf("%s %s", enc, i.key);
                 string xml = i.value();
                 assertEq(row.code, xml.encoding(), label);
-                checkBomDocument(xml, row.bom, data, label);
+                checkBomDocument(xml, row.bom, data, label, row.detect ?? True);
             }
             # XmlDoc parses the document that it creates from a hash
             XmlDoc doc(data, {"encoding": enc});
@@ -1102,11 +1119,19 @@ class XmlTest inherits QUnit::Test {
     # mark, and the default output is unchanged
     outputNoByteOrderMarkTestCase() {
         hash<auto> data = {"a": {"b": "é", "c": "x"}};
-        foreach string enc in ("UTF-8", "ISO-8859-1", "UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE") {
+        # the probe for a byte order mark leaves the encodings that are not ASCII-compatible alone when their byte order
+        # is fixed: native-endian (glibc's "UCS-2", "WCHAR_T"), big-endian ("UCS-4"), or single-byte or stateful
+        # ("IBM037", "UTF-7"), where Qore supports them
+        foreach string enc in ("UTF-8", "ISO-8859-1", "UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE", "UCS-2",
+                "WCHAR_T", "UCS-4", "IBM037", "UTF-7") {
+            if (!supported(enc)) {
+                continue;
+            }
             foreach string xml in (make_xml(data, NOTHING, enc), make_xml(data, {"encoding": enc}),
                     makeFormattedXMLString(data, enc)) {
                 assertEq(enc, xml.encoding());
-                checkBomDocument(xml, binary(), data, enc);
+                # libxml2 cannot detect UTF-7 from the bytes
+                checkBomDocument(xml, binary(), data, enc, enc != "UTF-7");
             }
             XmlDoc doc(data, {"encoding": enc});
             assertEq(data, doc.toQore(), enc + " XmlDoc from a hash");
@@ -1117,15 +1142,31 @@ class XmlTest inherits QUnit::Test {
         checkBomDocument(xml, binary(), data, "default");
     }
 
-    # qore#8672: generic UTF-16 text is big-endian unless it begins with a byte order mark, as Qore defines it, and
-    # XmlDoc parses it in that byte order
+    # qore#8672: text in an encoding that is not ASCII-compatible is parsed as Qore reads it; the generic UTF-16,
+    # UTF-32 and "UNICODE" encodings are big-endian unless the text begins with a byte order mark
     xmlDocGenericUtf16TestCase() {
-        string decl = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>";
-        foreach string text in (decl + "<a>é中</a>", "﻿" + decl + "<a>é中</a>", "<a>é中</a>") {
-            string xml = convert_encoding(text, "UTF-16");
-            assertEq("UTF-16", xml.encoding());
-            assertEq({"a": "é中"}, (new XmlDoc(xml)).toQore(), sprintf("%y", text));
-            assertEq({"a": "é中"}, parse_xml(xml), sprintf("%y", text));
+        hash<auto> expected = {"a": "é中"};
+        # a "UTF-16" string beginning with a little-endian byte order mark
+        string le = force_encoding(binary_to_string(<fffe> + binary(convert_encoding(
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?><a>é中</a>", "UTF-16LE")), "ISO-8859-1"), "UTF-16");
+        assertEq("UTF-16", le.encoding());
+        assertEq(<fffe3c00>, binary(le).substr(0, 4));
+        assertEq(expected, (new XmlDoc(le)).toQore(), "UTF-16 with a little-endian byte order mark");
+
+        foreach string enc in ("UTF-16", "UTF-32", "UNICODE") {
+            if (!supported(enc)) {
+                continue;
+            }
+            string decl = "<?xml version=\"1.0\" encoding=\"" + enc + "\"?>";
+            foreach string text in (decl + "<a>é中</a>", "\ufeff" + decl + "<a>é中</a>", "<a>é中</a>") {
+                string xml = convert_encoding(text, enc);
+                assertEq(enc, xml.encoding());
+                string label = sprintf("%s %y", enc, text);
+                assertEq(expected, (new XmlDoc(xml)).toQore(), label);
+                assertEq(expected, parse_xml(xml), label);
+            }
+            # XmlDoc parses the document that it creates from a hash
+            assertEq(expected, (new XmlDoc(expected, {"encoding": enc})).toQore(), enc + " XmlDoc from a hash");
         }
     }
 

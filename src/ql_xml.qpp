@@ -38,6 +38,11 @@
 
 #include <string.h>
 
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+
 // QORE_XML_FLOAT_FALLBACK builds the fallback for a Qore library without q_concat_float_g() with any library, so that
 // CI tests it (qore#8649)
 #if defined(QORE_HAS_CONCAT_FLOAT_G) && !defined(QORE_XML_FLOAT_FALLBACK)
@@ -936,13 +941,7 @@ static bool hash_ok(const QoreHashNode* h, ExceptionSink* xsink) {
    mark in either byte order; the encoding is recognized by reading "<" after a byte order mark in the byte order that
    Qore does not write: a fixed byte order reads other characters or refuses the text
 */
-static bool xml_encoding_takes_byte_order_from_bom(const QoreEncoding* enc) {
-    if (enc == QCS_UTF16) {
-        return true;
-    }
-    if (enc->isAsciiCompat() || enc == QCS_UTF16BE || enc == QCS_UTF16LE) {
-        return false;
-    }
+static bool xml_probe_byte_order_from_bom(const QoreEncoding* enc) {
     // a conversion error only means that the encoding does not read the text; it is not an error of the caller
     ExceptionSink probe_xsink;
     QoreString sample("\xef\xbb\xbf<", 4, QCS_UTF8);
@@ -971,6 +970,48 @@ static bool xml_encoding_takes_byte_order_from_bom(const QoreEncoding* enc) {
         return false;
     }
     return read->size() == 1 && read->getBuffer()[0] == '<';
+}
+
+namespace {
+// the probe results of the encodings probed, which are not probed again for each document
+/* an encoding is never deleted while the module runs (QoreEncodingManager deletes them only in its destructor, when
+   the library is shut down), so the pointer identifies the encoding
+*/
+class XmlBomEncodingCache {
+public:
+    DLLLOCAL bool get(const QoreEncoding* enc) {
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            auto i = results.find(enc);
+            if (i != results.end()) {
+                return i->second;
+            }
+        }
+        // the probe runs without the lock; two threads probing the same encoding store the same result
+        bool rv = xml_probe_byte_order_from_bom(enc);
+        std::lock_guard<std::mutex> guard(lock);
+        results.emplace(enc, rv);
+        return rv;
+    }
+
+private:
+    std::mutex lock;
+    std::map<const QoreEncoding*, bool> results;
+};
+
+XmlBomEncodingCache xml_bom_encoding_cache;
+}
+
+// returns true if text in the encoding takes its byte order from a byte order mark in either byte order (see
+// xml_probe_byte_order_from_bom())
+static bool xml_encoding_takes_byte_order_from_bom(const QoreEncoding* enc) {
+    if (enc == QCS_UTF16) {
+        return true;
+    }
+    if (enc->isAsciiCompat() || enc == QCS_UTF16BE || enc == QCS_UTF16LE) {
+        return false;
+    }
+    return xml_bom_encoding_cache.get(enc);
 }
 
 // returns a new buffer for an XML document in the output encoding given (qore#8672)
@@ -2755,6 +2796,7 @@ hash parseXMLAsDataWithRelaxNG(string[doc] xml, string[doc] relaxng, *string[doc
     @return a %Qore hash structure corresponding to the input
 
     @throw PARSE-XML-EXCEPTION error parsing the XML string
+    @throw ENCODING-CONVERSION-ERROR the string is in an encoding that is not ASCII-compatible (ex: UTF-16) and could not be converted to UTF-8 for parsing
     @throw DTD-SYNTAX-ERROR invalid DTD string
     @throw DTD-VALIDATION-ERROR the DTD did not pass validation
 
@@ -2766,7 +2808,10 @@ hash parseXMLAsDataWithRelaxNG(string[doc] xml, string[doc] relaxng, *string[doc
     @since xml 1.4
 */
 hash parse_xml_with_dtd(string xml, string dtd, *int parse_flags, *string encoding) [flags=RET_VALUE_ONLY,NAMED_ARGS] {
-    SimpleRefHolder<QoreXmlDocData> xd(new QoreXmlDocData(xml));
+    SimpleRefHolder<QoreXmlDocData> xd(new QoreXmlDocData(xml, xsink));
+    if (*xsink) {
+        return QoreValue();
+    }
     if (!xd->isValid()) {
        xsink->raiseException("PARSE-XML-EXCEPTION", "error parsing XML string in parse_xml_with_dtd()");
        return QoreValue();

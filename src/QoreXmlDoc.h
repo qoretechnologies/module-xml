@@ -118,14 +118,27 @@ private:
    }
 
    // parses XML text in the encoding of the string
-   DLLLOCAL void init(const QoreString& xml) {
-      const char* buf = xml.getBuffer();
-      size_t size = xml.strlen();
+   /* libxml2 is given the encoding of the text as Qore reads it, which overrides the one that the XML declaration
+      names (qore#8672):
+      - text in an ASCII-compatible encoding is parsed in its encoding
+      - text in the generic "UTF-16" encoding is big-endian unless it begins with a byte order mark, which gives its
+        byte order, while libxml2 reads "UTF-16" as little-endian: it is parsed with the explicit-endian name, after
+        its byte order mark
+      - text in any other encoding that is not ASCII-compatible (ex: UTF-32, glibc's "UNICODE", EBCDIC) is converted
+        to UTF-8 by Qore and parsed as UTF-8, as XmlReader parses it: libxml2 cannot read "UTF-32" without a byte
+        order mark, and cannot read "UNICODE" at all
+
+      raises an exception and leaves no document if the text cannot be converted
+   */
+   DLLLOCAL void init(const QoreString& xml, ExceptionSink* xsink) {
       const QoreEncoding* enc = xml.getEncoding();
-      // Qore reads text in the generic "UTF-16" encoding as big-endian unless it begins with a byte order mark,
-      // while libxml2 reads it as little-endian unless it begins with one; libxml2 is given the byte order of the
-      // text as Qore defines it, after its byte order mark (qore#8672)
+      if (enc->isAsciiCompat()) {
+         init(xml.getBuffer(), static_cast<int>(xml.size()), enc->getCode());
+         return;
+      }
       if (enc == QCS_UTF16) {
+         const char* buf = xml.getBuffer();
+         size_t size = xml.size();
          enc = QCS_UTF16BE;
          if (size >= 2) {
             unsigned char b0 = static_cast<unsigned char>(buf[0]);
@@ -139,8 +152,15 @@ private:
                size -= 2;
             }
          }
+         init(buf, static_cast<int>(size), enc->getCode());
+         return;
       }
-      init(buf, static_cast<int>(size), enc->getCode());
+      ptr = nullptr;
+      TempEncodingHelper utf8(xml, QCS_UTF8, xsink);
+      if (!utf8) {
+         return;
+      }
+      init(utf8->getBuffer(), static_cast<int>(utf8->size()), QCS_UTF8->getCode());
    }
 
 protected:
@@ -150,11 +170,13 @@ public:
    DLLLOCAL QoreXmlDoc(const char *buf, int size) {
       init(buf, size);
    }
-   DLLLOCAL QoreXmlDoc(const QoreString &xml) {
-      init(xml);
+   //! parses the string; raises an exception and leaves no document if it cannot be converted to UTF-8
+   DLLLOCAL QoreXmlDoc(const QoreString &xml, ExceptionSink* xsink) {
+      init(xml, xsink);
    }
-   DLLLOCAL QoreXmlDoc(const QoreString *xml) {
-      init(*xml);
+   //! parses the string; raises an exception and leaves no document if it cannot be converted to UTF-8
+   DLLLOCAL QoreXmlDoc(const QoreString *xml, ExceptionSink* xsink) {
+      init(*xml, xsink);
    }
    // HTML constructor — tag-dispatched to avoid colliding with the XML overloads
    DLLLOCAL QoreXmlDoc(const QoreString& html, QoreXmlDocHtmlTag,
