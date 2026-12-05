@@ -29,6 +29,7 @@
 
 #include "QC_XmlDoc.h"
 #include "QC_XmlNode.h"
+#include "XmlCNumericLocale.h"
 
 class QoreXPathObject {
 private:
@@ -71,6 +72,9 @@ public:
          xmlXPathFreeContext(ptr);
    }
    DLLLOCAL QoreListNode *eval(const char *expr, ExceptionSink *xsink) {
+      // libxml2 converts numbers to strings with the C library: the result must not depend on the numeric locale of
+      // the process (qore#8650)
+      XmlCNumericLocale c_locale;
       QoreXPathObject xpo(xmlXPathEvalExpression((xmlChar *)expr, ptr), xsink);
       if (!xpo) {
          xsink->raiseException("XPATH-ERROR", "unable to evaluate xpath expression '%s'", expr);
