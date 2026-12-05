@@ -54,7 +54,9 @@ echo && echo "-- building module-xml --"
 export MODULE_BUILD_DIR=${MODULE_SRC_DIR}/build-debug
 mkdir -p ${MODULE_BUILD_DIR}
 cd ${MODULE_BUILD_DIR}
-cmake .. -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX}
+# the Alpine job builds the fallback that writes floats with a Qore library without q_concat_float_g(), which the
+# Ubuntu jobs do not use, so that xml-numeric-locale.qtest checks its exact text too (qore#8649)
+cmake .. -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX} -DQORE_XML_FLOAT_FALLBACK=ON
 make -j${MAKE_JOBS}
 make install
 
