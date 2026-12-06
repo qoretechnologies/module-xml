@@ -16,6 +16,16 @@
 # run in parallel; RUNNER, if given, prefixes each command (for example "gosu qore:qore"). Exits nonzero if any test
 # fails or reports a valgrind error.
 #
+# valgrind follows the processes that the tests start (--trace-children=yes), with the same options: the shell of
+# backquote() and system(), and the child qore processes and AOT executables that it starts (the qcc-compiled fixture
+# of test/xml-short-string.qtest, the child qore with a decimal comma of test/xml-numeric-locale.qtest). A child's
+# valgrind error or definitely or indirectly lost memory makes it exit with 99, which fails the test that checks its
+# exit status; its report goes to the child's stderr, which the test shows with the failure. Valgrind does not trace
+# the external tools in SKIP_CHILDREN (matched against the path of the executable, so "*/" matches any directory) nor
+# anything that they start: the compilers (qcc, an LLVM compiler, would take minutes under valgrind, and the cc and
+# ld that it starts are not Qore code), localedef and litmus. A shell cannot be skipped, as the commands that it
+# starts would not be traced either; dash under valgrind reports no error and loses no memory.
+#
 # A test that exercises no C++ code can leave the selection with a line "# valgrind: skip - <why>" in its file (for
 # example one that loads every in-repo module in child qore processes: test/RestrictedProgramLoad.qtest).
 # test-change-rules.py checks the paths of the selected tests only. The AOT runner (run-aot-qtests.sh) runs only
@@ -44,10 +54,13 @@ echo "valgrind: $(echo ${tests} | wc -w) native test files, ${jobs} in parallel"
 export QORE_PCRE2_NO_JIT=1
 export LOG_DIR="${log_dir}"
 export RUNNER="$*"
+# the external tools that the selected tests start, which valgrind does not trace (see above)
+export SKIP_CHILDREN='*/qcc,*/cc,*/gcc,*/clang,*/ld,*/localedef,*/litmus'
 # prints "PASS test" or "FAIL test"; a nonzero valgrind exit is an error report or a test failure
 echo "${tests}" | xargs -P "${jobs}" -I{} sh -c '
     log="${LOG_DIR}/$(basename {}).log"
     if ${RUNNER} env -u DEBUGINFOD_URLS valgrind --error-exitcode=99 --leak-check=full \
+            --trace-children=yes --trace-children-skip="${SKIP_CHILDREN}" \
             --errors-for-leak-kinds=definite,indirect --show-leak-kinds=definite,indirect \
             qore -b -p enable-debug {} > "${log}" 2>&1; then
         echo "PASS {}"
@@ -60,8 +73,22 @@ FAILED=$(grep '^FAIL ' "${log_dir}/results.txt" | cut -d' ' -f2)
 if [ -n "${FAILED}" ]; then
     for test in ${FAILED}; do
         echo "==== ${test}"
-        # the valgrind error and leak reports, and the test's own failures
-        grep -E '^==[0-9]+== |FAILURE|Exception|Ran ' "${log_dir}/$(basename ${test}).log" | head -200
+        # the test's own failures, and the valgrind reports of the processes that report an error (a leak counts) or
+        # that a signal ended:
+        # the report of a child is in the test's output only where the test shows the child's output, usually in the
+        # message of a failed assertion, whose lines QUnit indents, so the "==PID== " marks are matched anywhere in
+        # a line; the reports of the processes without an error (the shells, for example) are left out
+        log="${log_dir}/$(basename ${test}).log"
+        awk 'NR == FNR {
+                if (match($0, /==[0-9]+== (ERROR SUMMARY: [1-9]|Process terminating)/)) {
+                    summary = substr($0, RSTART)
+                    match(summary, /==[0-9]+==/)
+                    bad[substr(summary, 1, RLENGTH)] = 1
+                }
+                next
+            }
+            /FAILURE|Exception|Ran / { print; next }
+            match($0, /==[0-9]+==/) && (substr($0, RSTART, RLENGTH) in bad) { print }' "${log}" "${log}" | head -400
     done
     echo "FAILED VALGRIND TEST FILES:"
     for test in ${FAILED}; do
