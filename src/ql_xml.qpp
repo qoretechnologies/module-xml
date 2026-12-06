@@ -476,6 +476,12 @@ static bool scalar_xml_text(QoreString& str, const QoreValue n) {
     }
 }
 
+// the text of a date value in all XML output: element and attribute values, CDATA and comments (qore#8659)
+static void format_xml_date(QoreString& text, const QoreValue n, const MakeXmlOpts& opts) {
+    assert(n.getType() == NT_DATE);
+    n.get<const DateTimeNode>()->format(text, opts.m_dateFormat.c_str());
+}
+
 // appends the text of an integer, float, number, boolean or date value as an element value (attribute = false) or as
 // an attribute value; returns 1 for any other type, -1 for an exception, and 0 otherwise
 static int concat_scalar_xml(ExceptionSink* xsink, QoreString& str, const QoreValue n, const MakeXmlOpts& opts,
@@ -484,7 +490,7 @@ static int concat_scalar_xml(ExceptionSink* xsink, QoreString& str, const QoreVa
     if (t == NT_DATE) {
         // a date format can contain any character, so the text of a date is escaped
         QoreString text(QCS_UTF8);
-        n.get<const DateTimeNode>()->format(text, opts.m_dateFormat.c_str());
+        format_xml_date(text, n, opts);
         return concat_xml_string(xsink, str, text, opts, attribute);
     }
     // the text of the other scalars has only ASCII characters that need no escaping, in any output encoding
@@ -515,11 +521,10 @@ static int concat_simple_value(ExceptionSink* xsink, QoreString &str, const Qore
     return concat_xml_string(xsink, str, **qstr, opts);
 }
 
-static int concat_simple_cdata_value(QoreString& str, const QoreValue n, ExceptionSink* xsink) {
-    if (n.getType() != NT_STRING) {
-        return concat_simple_value(xsink, str, n, MakeXmlOpts());
-    }
-    TempEncodingHelper utf8(n.get<const QoreStringNode>(), QCS_UTF8, xsink);
+// appends CDATA text, which has no character references and cannot contain "]]>"; a carriage return is written as a
+// character reference between two CDATA sections, as a parser would read it as a line feed
+static int concat_cdata_text(QoreString& str, const QoreString& text, ExceptionSink* xsink) {
+    TempEncodingHelper utf8(&text, QCS_UTF8, xsink);
     if (!utf8) {
         return -1;
     }
@@ -553,25 +558,49 @@ static int concat_simple_cdata_value(QoreString& str, const QoreValue n, Excepti
     return *xsink ? -1 : 0;
 }
 
-static int concat_simple_comment(QoreString &str, const QoreValue n, ExceptionSink* xsink) {
-    if (n.getType() == NT_STRING) {
-        TempEncodingHelper utf8(n.get<const QoreStringNode>(), QCS_UTF8, xsink);
-        if (!utf8) {
-            return -1;
-        }
-        // a comment has no character references: its text must be XML character text
-        if (check_xml_text(xsink, **utf8, "MAKE-XML-ERROR", "comment text")) {
-            return -1;
-        }
-        if (strstr(utf8->c_str(), "-->")) {
-            xsink->raiseException("MAKE-XML-ERROR", "Comment text contains illegal '-->' sequence");
-            return -1;
-        }
-        str.concat(*utf8, xsink);
-        return *xsink ? -1 : 0;
+// appends comment text, which has no character references; XML 1.0 production [15] allows no "--" in a comment and
+// no "-" at its end (qore#8659)
+static int concat_comment_text(QoreString& str, const QoreString& text, ExceptionSink* xsink) {
+    TempEncodingHelper utf8(&text, QCS_UTF8, xsink);
+    if (!utf8) {
+        return -1;
     }
+    // a comment has no character references: its text must be XML character text
+    if (check_xml_text(xsink, **utf8, "MAKE-XML-ERROR", "comment text")) {
+        return -1;
+    }
+    if (strstr(utf8->c_str(), "--")) {
+        xsink->raiseException("MAKE-XML-ERROR", "comment text contains an illegal '--' sequence");
+        return -1;
+    }
+    if (utf8->size() && utf8->c_str()[utf8->size() - 1] == '-') {
+        xsink->raiseException("MAKE-XML-ERROR", "comment text ends with an illegal '-' character");
+        return -1;
+    }
+    str.concat(*utf8, xsink);
+    return *xsink ? -1 : 0;
+}
 
-    return concat_simple_value(xsink, str, n, MakeXmlOpts());
+// writes the CDATA (cdata = true) or comment text of a value: a string or a date (formatted with the dateFormat
+// option, qore#8659) with the rules of the content; the text of the other scalars has only ASCII characters that need
+// no escaping and do not end with '-'
+static int concat_cdata_comment_value(QoreString& str, const QoreValue n, const MakeXmlOpts& opts, bool cdata,
+        ExceptionSink* xsink) {
+    switch (n.getType()) {
+        case NT_STRING: {
+            const QoreStringNode* text = n.get<const QoreStringNode>();
+            return cdata ? concat_cdata_text(str, *text, xsink) : concat_comment_text(str, *text, xsink);
+        }
+
+        case NT_DATE: {
+            QoreString text(QCS_UTF8);
+            format_xml_date(text, n, opts);
+            return cdata ? concat_cdata_text(str, text, xsink) : concat_comment_text(str, text, xsink);
+        }
+
+        default:
+            return concat_simple_value(xsink, str, n, opts);
+    }
 }
 
 static int make_xml(ExceptionSink* xsink, QoreString &str, const QoreHashNode &h, int indent, const MakeXmlOpts &opts);
@@ -870,7 +899,7 @@ static int make_xml(ExceptionSink* xsink, QoreString &str, const QoreHashNode &h
 
         if (!strncmp(key, "^cdata", 6)) {
             str.concat("<![CDATA[");
-            if (concat_simple_cdata_value(str, hi.get(), xsink))
+            if (concat_cdata_comment_value(str, hi.get(), opts, true, xsink))
                 return -1;
             str.concat("]]>");
             continue;
@@ -884,7 +913,7 @@ static int make_xml(ExceptionSink* xsink, QoreString &str, const QoreHashNode &h
                 str.addch(' ', indent);
             }
             str.concat("<!--");
-            if (concat_simple_comment(str, hi.get(), xsink))
+            if (concat_cdata_comment_value(str, hi.get(), opts, false, xsink))
                 return -1;
             str.concat("-->");
             done = true;
