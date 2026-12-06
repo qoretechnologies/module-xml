@@ -59,8 +59,19 @@ MakeXmlOpts MakeXmlOpts::createFromHash(const QoreHashNode *hash) {
     parseValue(opts.m_formatWithWhitespaces, hash, "formatWithWhitespaces", NT_BOOLEAN);
     // useNumericRefs
     parseValue(opts.m_useNumericRefs, hash, "useNumericRefs", NT_BOOLEAN);
-    // dateFormat
-    parseValue(opts.m_dateFormat , hash, "dateFormat", NT_STRING);
+    // dateFormat: dates are formatted into UTF-8 text, so the format is kept in UTF-8
+    QoreStringNode* date_format = nullptr;
+    parseValue(date_format, hash, "dateFormat", NT_STRING);
+    if (date_format) {
+        ExceptionSink xsink;
+        TempEncodingHelper utf8(date_format, QCS_UTF8, &xsink);
+        if (!utf8) {
+            // the conversion error is replaced by the option error
+            xsink.clear();
+            throw InvalidHash("dateFormat");
+        }
+        opts.m_dateFormat.assign(utf8->c_str(), utf8->size());
+    }
 
     return opts;
 }
