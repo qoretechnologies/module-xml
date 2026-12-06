@@ -15,6 +15,11 @@ const Xsd = "<x/>";
 const XsdFloat = "1.5";
 const DateOpts = {"dateFormat": "YYYY", "docVersion": "1.1"};
 const EncodingOpts = {"encoding": "latin1"};
+# longer than a short string: held in a string node
+const LongDateOpts = {"dateFormat": "YYYY-MM-DD", "docVersion": "1.10000"};
+const LongEncodingOpts = {"encoding": "ISO-8859-1"};
+# not an XML version number (qore#8658)
+const BadVersionOpts = {"docVersion": "2.0"};
 const BadComment = {"a": {"^comment^": "a--b"}};
 
 string sub bad_comment() {
@@ -22,6 +27,14 @@ string sub bad_comment() {
         return make_xml(BadComment);
     } catch (hash<ExceptionInfo> ex) {
         return ex.err + ": " + ex.desc;
+    }
+}
+
+string sub bad_version() {
+    try {
+        return make_xml({"a": 1}, BadVersionOpts);
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err;
     }
 }
 
@@ -46,6 +59,12 @@ hash<string, code> Cases = {
     "options": string sub () { return make_xml({"a": 2026-12-06T10:20:30}, DateOpts); },
     "encoding": string sub () { string xml = make_xml({"a": "x"}, EncodingOpts); return xml.encoding() + ": " + xml; },
     "comment refusal": \bad_comment(),
+    "long options": string sub () { return make_xml({"a": 2026-12-06T10:20:30}, LongDateOpts); },
+    "long encoding": string sub () {
+        string xml = make_xml({"a": "x"}, LongEncodingOpts);
+        return xml.encoding() + ": " + xml;
+    },
+    "docVersion refusal": \bad_version(),
 };
 
 foreach string name in (ARGV ? ARGV : keys Cases) {
