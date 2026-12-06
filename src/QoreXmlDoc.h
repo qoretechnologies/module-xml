@@ -204,17 +204,34 @@ public:
    DLLLOCAL xmlDocPtr getDocPtr() const {
       return ptr;
    }
+   //! returns the encoding that toString() writes the document in
+   /** the document's encoding, which is the encoding of the text that it was parsed from (libxml2 is given the
+       encoding of the string, which overrides the XML declaration; text in an encoding that is not ASCII-compatible is
+       parsed as UTF-8), or UTF-8 if the document has none or its encoding is not ASCII-compatible (qore#8683)
+   */
+   DLLLOCAL const QoreEncoding* getOutputEncoding() const {
+      if (!ptr->encoding) {
+         return QCS_UTF8;
+      }
+      const QoreEncoding* enc = QEM.findCreate(reinterpret_cast<const char*>(ptr->encoding));
+      return enc->isAsciiCompat() ? enc : QCS_UTF8;
+   }
+
+   //! returns the document as a string in the encoding of the document, with an XML declaration that names it
+   /** libxml2 writes the document and its XML declaration in the encoding that it is given, so the string is labeled
+       with the encoding of its bytes (qore#8683: the text was labeled as UTF-8 in any encoding)
+   */
    DLLLOCAL QoreStringNode *toString(ExceptionSink *xsink) {
-      xmlChar *x;
-      int len;
-      xmlDocDumpMemory(ptr, &x, &len);
+      const QoreEncoding* enc = getOutputEncoding();
+      xmlChar *x = nullptr;
+      int len = 0;
+      xmlDocDumpMemoryEnc(ptr, &x, &len, enc->getCode());
       if (!x) {
          xsink->raiseException("XML-DOC-TOSTRING-ERROR", "an error occured converting the XmlDoc object to an XML string");
          return 0;
       }
-      QoreStringNode *rv = new QoreStringNode((const char *)x, QCS_UTF8);
-      xmlFree(x);
-      return rv;
+      std::unique_ptr<xmlChar, void (*)(void*)> holder(x, xmlFree);
+      return new QoreStringNode(reinterpret_cast<const char*>(x), static_cast<size_t>(len), enc);
    }
 
    DLLLOCAL int validateRelaxNG(const char *rng, int size, ExceptionSink *xsink);
