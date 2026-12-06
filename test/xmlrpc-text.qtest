@@ -25,6 +25,9 @@ class XmlRpcTextTest inherits QUnit::Test {
         addTestCase("Cancellation and large character streams release partial values", \cancellation());
         addTestCase("Malformed requests retain XML-RPC faults without an optional logger", \handlerErrors());
         addTestCase("Trailing malformed XML cannot return a completed value", \trailing());
+        addTestCase("UTF-16 and UTF-32 messages begin with a byte order mark", \byteOrderMark());
+        addTestCase("Messages in other encodings have no byte order mark, except where the platform reads one in "
+            + "UCS-2 and UCS-4", \noByteOrderMark());
         set_return_value(main());
     }
 
@@ -217,6 +220,158 @@ class XmlRpcTextTest inherits QUnit::Test {
             (make_xmlrpc_call("echo", ("text",)) + separator + "<extra/>",));
         assertThrows("PARSE-XML-EXCEPTION", \parse_xmlrpc_response(),
             (make_xmlrpc_response("text") + separator + "<extra/>",));
+    }
+
+    # asserts that an XML-RPC message begins with the byte order mark given, followed by its declaration in the
+    # big-endian byte order that Qore writes the encoding in, and that libxml2 reads its bytes with no encoding given
+    private checkBom(string xml, binary bom, string root, string label) {
+        binary bytes = binary(xml);
+        # the bytes of a character in the stateful UTF-7 depend on the character after it: only "<?xml" is compared
+        binary decl = binary(convert_encoding(xml.encoding() == "UTF-7" ? "<?xml"
+            : "<?xml version=\"1.0\" encoding=\"" + xml.encoding() + "\"?>", xml.encoding()));
+        assertEq(bom + decl, bytes.substr(0, bom.size() + decl.size()), label + ": byte order mark and declaration");
+        assertEq(root, (new XmlDoc(xml)).getRootElement().getName(), label + ": XmlDoc from the string");
+        # libxml2 detects the encoding from the bytes, except UTF-32 with a byte order mark and UTF-7, which it reads
+        # when it is given the encoding that the document declares
+        *hash<auto> opts = (bom.size() == 4 || xml.encoding() == "UTF-7") ? {"encoding": xml.encoding()} : NOTHING;
+        assertEq((root,), keys (new XmlReader(new BinaryInputStream(bytes), opts)).toQore(),
+            label + ": libxml2 from the bytes");
+    }
+
+    # returns True if Qore can convert text to the encoding (ex: glibc's "UNICODE", which other iconv implementations
+    # do not have)
+    private static bool supported(string enc) {
+        try {
+            # the conversion raises an exception for an encoding that Qore does not support
+            string converted = convert_encoding("<", enc);
+            return converted.size() > 0;
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
+    # returns the byte order mark that a message in "UCS-2" or "UCS-4" begins with: the C library's iconv decides
+    # whether the encoding takes its byte order from a byte order mark.  glibc reads both in a fixed byte order, so
+    # they have none; musl (Alpine) writes both big-endian and reads a byte order mark in either byte order, like
+    # "UTF-16" and "UTF-32", so they have a big-endian one
+    private binary platformBom(string enc) {
+        binary lt = binary(convert_encoding("<", enc));
+        assertTrue(lt.size() == 2 || lt.size() == 4, enc + " code unit");
+        # "<" after a byte order mark, in both byte orders
+        list<binary> marked = lt.size() == 2
+            ? (<feff003c>, <fffe3c00>)
+            : (<0000feff0000003c>, <fffe00003c000000>);
+        foreach binary bytes in (marked) {
+            try {
+                if (convert_encoding(force_encoding(bytes.toString(), enc), "UTF-8") != "<") {
+                    return binary();
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                # the bytes are not valid in the fixed byte order
+                return binary();
+            }
+        }
+        # the module writes the byte order mark in the byte order that Qore writes the encoding in: big-endian
+        assertEq(lt.size() == 2 ? <003c> : <0000003c>, lt, enc + " byte order");
+        return lt.size() == 2 ? <feff> : <0000feff>;
+    }
+
+    # qore#8672: a message in an encoding whose name does not give a byte order (XML 1.0 section 4.3.3)
+    private byteOrderMark() {
+        string value = "é\r中";
+        hash<string, string> record = {"é": value};
+        foreach hash<auto> row in (
+                {"encoding": "UTF-16", "code": "UTF-16", "bom": <feff>},
+                {"encoding": "utf16", "code": "UTF-16", "bom": <feff>},
+                {"encoding": "UTF-32", "code": "UTF-32", "bom": <0000feff>},
+                # glibc's generic UTF-16, which libxml2 cannot read by its name
+                {"encoding": "UNICODE", "code": "UNICODE", "bom": <feff>}) {
+            string enc = row.encoding;
+            if (!supported(enc)) {
+                continue;
+            }
+            foreach int flags in (0, XGF_ADD_FORMATTING) {
+                string label = sprintf("%s flags %d", enc, flags);
+                string xml = make_xmlrpc_call("echo", (value, record), flags, enc);
+                assertEq(row.code, xml.encoding(), label);
+                checkBom(xml, row.bom, "methodCall", label + " make_xmlrpc_call()");
+                assertEq((value, record), parse_xmlrpc_call(xml).params, label + " make_xmlrpc_call()");
+
+                xml = make_xmlrpc_response(record, flags, enc);
+                checkBom(xml, row.bom, "methodResponse", label + " make_xmlrpc_response()");
+                assertEq(record, parse_xmlrpc_response(xml).params, label + " make_xmlrpc_response()");
+
+                xml = make_xmlrpc_fault(23, value, flags, enc);
+                checkBom(xml, row.bom, "methodResponse", label + " make_xmlrpc_fault()");
+                assertEq({"faultCode": 23, "faultString": value}, parse_xmlrpc_response(xml).fault,
+                    label + " make_xmlrpc_fault()");
+            }
+            # a fault without an encoding is in the encoding of its message
+            string xml = make_xmlrpc_fault(23, convert_encoding(value, enc));
+            assertEq(row.code, xml.encoding());
+            checkBom(xml, row.bom, "methodResponse", enc + " make_xmlrpc_fault() in the encoding of its message");
+            assertEq(value, parse_xmlrpc_response(xml).fault.faultString);
+
+            foreach string call in (makeXMLRPCCallStringWithEncoding(enc, "echo", value),
+                    makeFormattedXMLRPCCallStringWithEncoding(enc, "echo", value),
+                    makeXMLRPCCallStringArgsWithEncoding(enc, "echo", (value,)),
+                    makeFormattedXMLRPCCallStringArgsWithEncoding(enc, "echo", (value,))) {
+                checkBom(call, row.bom, "methodCall", enc + " legacy call");
+                assertEq((value,), parse_xmlrpc_call(call).params);
+            }
+            foreach string response in (makeXMLRPCResponseStringWithEncoding(enc, value),
+                    makeFormattedXMLRPCResponseStringWithEncoding(enc, value),
+                    makeXMLRPCFaultResponseStringWithEncoding(enc, 23, value),
+                    makeFormattedXMLRPCFaultResponseStringWithEncoding(enc, 23, value)) {
+                checkBom(response, row.bom, "methodResponse", enc + " legacy response");
+            }
+
+            # the handler's responses
+            XmlRpcHandler handler(new PermissiveAuthenticator(), ());
+            hash<auto> response = handler.handleRequest({"response-encoding": enc},
+                {"method": "POST", "content-type": MimeTypeXml}, "<broken>");
+            checkBom(response.body, row.bom, "methodResponse", enc + " XmlRpcHandler fault");
+            assertEq(XmlRpcHandler::XMLRPC_INVALID_XML, parse_xmlrpc_response(response.body).fault.faultCode);
+
+            # a value has no declaration and is not a document: it has no byte order mark
+            binary start = binary(convert_encoding("<string>", enc));
+            assertEq(start, binary(make_xmlrpc_value(value, 0, enc)).substr(0, start.size()), enc + " value");
+            assertEq(value, parse_xmlrpc_value(make_xmlrpc_value(value, 0, enc)), enc + " value");
+        }
+    }
+
+    # qore#8672: an encoding whose name gives the byte order, and one that is ASCII-compatible, has no byte order mark;
+    # "UCS-2" and "UCS-4" follow the platform's conversion: they have no byte order mark with glibc, which reads them
+    # in a fixed byte order, and a big-endian one with musl, which reads a byte order mark in either byte order
+    private noByteOrderMark() {
+        string value = "é\r";
+        # glibc and musl each treat "UCS-2" and "UCS-4" alike: a conversion that reads a byte order mark in only one of
+        # them is a change to look at
+        if (supported("UCS-2") && supported("UCS-4")) {
+            assertEq(platformBom("UCS-2").size() > 0, platformBom("UCS-4").size() > 0,
+                "UCS-2 and UCS-4 read a byte order mark alike");
+        }
+        # the probe for a byte order mark leaves the encodings with a fixed byte order alone, where Qore supports them;
+        # musl's "UCS-2" and "UCS-4" take their byte order from a byte order mark, so they have one there (see
+        # platformBom())
+        foreach string enc in ("UTF-8", "ISO-8859-1", "UTF-16LE", "UTF-16BE", "UTF-32LE", "UTF-32BE", "UCS-2",
+                "WCHAR_T", "UCS-4", "IBM037", "UTF-7") {
+            if (!supported(enc)) {
+                continue;
+            }
+            binary bom = (enc == "UCS-2" || enc == "UCS-4") ? platformBom(enc) : binary();
+            string xml = make_xmlrpc_call("echo", (value,), 0, enc);
+            assertEq(enc, xml.encoding());
+            checkBom(xml, bom, "methodCall", enc + " make_xmlrpc_call()");
+            assertEq((value,), parse_xmlrpc_call(xml).params);
+            xml = make_xmlrpc_response(value, 0, enc);
+            checkBom(xml, bom, "methodResponse", enc + " make_xmlrpc_response()");
+            assertEq(value, parse_xmlrpc_response(xml).params);
+            xml = make_xmlrpc_fault(23, value, 0, enc);
+            checkBom(xml, bom, "methodResponse", enc + " make_xmlrpc_fault()");
+            assertEq(value, parse_xmlrpc_response(xml).fault.faultString);
+        }
+        assertEq(<3c3f786d6c>, binary(make_xmlrpc_call("echo", (value,))).substr(0, 5));
     }
 
     private integers() {
