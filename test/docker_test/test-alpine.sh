@@ -84,6 +84,10 @@ fi
 
 # the parallel test runner itself (about 7 s)
 ${MODULE_SRC_DIR}/test/docker_test/test-run-qtests.sh
+# the report checks and results of the valgrind runner, with each awk the image has (about 2 s each), as root and as
+# the test user, as the check of a report without read permission runs only for a user other than root
+${MODULE_SRC_DIR}/test/docker_test/test-run-valgrind-qtests.sh
+gosu qore:qore ${MODULE_SRC_DIR}/test/docker_test/test-run-valgrind-qtests.sh
 # the tree-already-tested check of develop pipelines (about 4 s)
 ${MODULE_SRC_DIR}/test/docker_test/test-tree-already-tested.sh
 python3 "$MODULE_SRC_DIR/test/test_connection_option_labels.py"

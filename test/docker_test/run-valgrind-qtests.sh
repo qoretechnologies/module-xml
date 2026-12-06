@@ -14,7 +14,8 @@
 # and no definitely or indirectly lost memory. QORE_PCRE2_NO_JIT=1 makes PCRE2 use its interpreter: its JIT
 # matcher reads past a subject's length in SIMD blocks, which valgrind reports as an uninitialised read. JOBS tests
 # run in parallel; RUNNER, if given, prefixes each command (for example "gosu qore:qore"). Exits nonzero if any test
-# fails or reports a valgrind error.
+# fails or reports a valgrind error, if no test file is selected, or if a selected test has no result (the runner
+# itself failed: for example a test's shell was killed, which stops xargs before the remaining tests).
 #
 # valgrind follows the processes that the tests start (--trace-children=yes), with the same options: the shell of
 # backquote() and system(), and the child qore processes and AOT executables that it starts (the qcc-compiled fixture
@@ -24,13 +25,22 @@
 # valgrind error; a definitely or indirectly lost block counts as an error) or if the report of any of its processes
 # has errors, was ended by a signal or shows an internal valgrind failure, if a report has no error summary but more
 # than its header (an error record of a process that ended before its summary, for example one killed), if a report
-# cannot be read, or if the test has no report at all: a child fails its test whether or not the test checks the
-# child's exit status. A report that has only its header passes: that of a subshell that execs a skipped tool. The
-# reports that fail are printed with the failures, the reports of the clean processes (the shells, for example) are
-# not. A process that execs another traced program keeps its process ID, and the new program's valgrind truncates the
-# report file: errors that the process had before the exec are lost (dash runs the last command of "sh -c" this way;
-# dash itself has none). "%n" in the file name does not help, as it counts the files of one valgrind run, which starts
-# again with the new program (checked with valgrind 3.26.0).
+# cannot be read or is empty (a process that ended before valgrind wrote its header), or if the test has no report at
+# all: a child fails its test whether or not the test checks the child's exit status. A report that has only its
+# header passes: that of a subshell that execs a skipped tool. The reports that fail are printed with the failures,
+# the reports of the clean processes (the shells, for example) are not. A process that execs another traced program
+# keeps its process ID, and the new program's valgrind truncates the report file: errors that the process had before
+# the exec are lost (dash runs the last command of "sh -c" this way; dash itself has none). "%n" in the file name does
+# not help, as it counts the files of one valgrind run, which starts again with the new program (checked with
+# valgrind 3.26.0).
+#
+# What the reports cannot show: a child killed with SIGKILL before valgrind wrote an error leaves a report with only
+# its header, which passes (valgrind cannot record the kill; only the test's check of the child's exit status sees
+# it). The reports are checked when the test's own process has ended: a background child that outlives it is checked
+# while it still runs (a report with only its header passes, one with an error record but no summary yet fails); no
+# selected test leaves such a child. Two processes of one test with the same process ID (the ID reused after the first
+# one ended) write the same report file, and the second truncates the first one's report; pid_max makes that
+# practically impossible within one test.
 #
 # Valgrind does not trace the external tools in SKIP_CHILDREN (matched against the path of the executable; a "*" also
 # matches "/"), and so none of the processes that they start either: the compilers (qcc, an LLVM compiler, would take
@@ -43,6 +53,8 @@
 # test-change-rules.py checks the paths of the selected tests only. The AOT runner (run-aot-qtests.sh) runs only
 # tests with a "qlib/" reference, which such a test does not have.
 #
+# test-run-valgrind-qtests.sh tests this script with a stand-in valgrind and synthetic reports.
+#
 # Copyright 2026 Qore Technologies, s.r.o.
 
 set -e
@@ -50,10 +62,44 @@ set -e
 src_dir=$(cd "$(dirname "$0")/../.." && pwd)
 cd "${src_dir}"
 
-tests=$(grep -L 'qlib/' test/*.qtest | grep -v '\.aot\.qtest$' | xargs grep -L -E '^# valgrind: skip( |$)')
+# succeeds if the file has a line matching the extended regular expression, fails if not, and ends the script if the
+# file cannot be read (grep's exit status 2)
+has_line() {
+    local rc=0
+    grep -q -E -e "$1" -- "$2" || rc=$?
+    if [ ${rc} -gt 1 ]; then
+        echo "run-valgrind-qtests.sh: cannot read $2" >&2
+        exit 2
+    fi
+    return ${rc}
+}
+
+# the selected test files, one per line (see above)
+tests=
+for test in test/*.qtest; do
+    if [ ! -e "${test}" ]; then
+        continue
+    fi
+    case "${test}" in
+        *.aot.qtest)
+            continue
+            ;;
+    esac
+    if has_line 'qlib/' "${test}" || has_line '^# valgrind: skip( |$)' "${test}"; then
+        continue
+    fi
+    tests="${tests}${tests:+
+}${test}"
+done
 if [ "$1" = "--list" ]; then
-    echo "${tests}"
+    if [ -n "${tests}" ]; then
+        echo "${tests}"
+    fi
     exit 0
+fi
+if [ -z "${tests}" ]; then
+    echo "run-valgrind-qtests.sh: no test file is selected" >&2
+    exit 1
 fi
 
 jobs=$1
@@ -83,8 +129,9 @@ if [ -n "${cc_name}" ] && [ "${cc_name#*,}" = "${cc_name}" ]; then
     SKIP_CHILDREN="${SKIP_CHILDREN},*/${cc_name}"
 fi
 export SKIP_CHILDREN
-# prints the names of the valgrind reports given that fail (see above); exits nonzero if a report cannot be read,
-# also if a glob matched no file and so gave its own text
+# prints the names of the valgrind reports given that fail (see above), also those without a line (empty, or a
+# directory, which gawk skips); exits nonzero if a report cannot be read, also if a glob matched no file and so gave
+# its own text
 export REPORT_CHECK='
     FNR == 1 { file = FILENAME; files[file] = 1 }
     /^==[0-9]+== ERROR SUMMARY: / { summary[file] = 1 }
@@ -101,6 +148,11 @@ export REPORT_CHECK='
                 print file
             }
         }
+        for (i = 1; i < ARGC; i++) {
+            if (!(ARGV[i] in files)) {
+                print ARGV[i]
+            }
+        }
     }'
 # prints "PASS test" or "FAIL test": FAIL if valgrind exits nonzero for the test's own process (a valgrind error or a
 # test failure), or if a report of the test fails or cannot be read, or the test has none (see above)
@@ -115,9 +167,20 @@ echo "${tests}" | xargs -P "${jobs}" -I{} sh -c '
     else
         echo "FAIL {}"
     fi' | sort > "${log_dir}/results.txt"
+# nonzero only if the runner itself failed, as the shell of each test exits with 0: 123 if one exited with 1-125, 124
+# if one exited with 255, 125 if one was killed by a signal; the last two stop xargs, and the tests that it had not
+# started yet have no result
+xargs_rc=${PIPESTATUS[1]}
 
 cat "${log_dir}/results.txt"
 FAILED=$(grep '^FAIL ' "${log_dir}/results.txt" | cut -d' ' -f2)
+# the selected tests without a result
+MISSING=
+while IFS= read -r test; do
+    if ! grep -q -x -F -e "PASS ${test}" -e "FAIL ${test}" "${log_dir}/results.txt"; then
+        MISSING="${MISSING} ${test}"
+    fi
+done <<< "${tests}"
 if [ -n "${FAILED}" ]; then
     for test in ${FAILED}; do
         name=$(basename ${test})
@@ -153,5 +216,16 @@ if [ -n "${FAILED}" ]; then
     for test in ${FAILED}; do
         echo "    ${test}"
     done
+fi
+if [ "${xargs_rc}" -ne 0 ]; then
+    echo "the valgrind test runner failed: xargs exited with ${xargs_rc}"
+fi
+if [ -n "${MISSING}" ]; then
+    echo "VALGRIND TEST FILES WITHOUT A RESULT:"
+    for test in ${MISSING}; do
+        echo "    ${test}"
+    done
+fi
+if [ -n "${FAILED}" ] || [ -n "${MISSING}" ] || [ "${xargs_rc}" -ne 0 ]; then
     exit 1
 fi
