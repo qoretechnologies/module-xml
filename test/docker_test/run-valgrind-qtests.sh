@@ -89,8 +89,10 @@ export REPORT_CHECK='
     FNR == 1 { file = FILENAME; files[file] = 1 }
     /^==[0-9]+== ERROR SUMMARY: / { summary[file] = 1 }
     /^==[0-9]+== (ERROR SUMMARY: [1-9]|Process terminating)/ || /the .impossible. happened/ { failed[file] = 1 }
-    # anything but the header lines and empty lines
-    !/^==[0-9]+== (Memcheck, a memory error detector|Copyright \(C\) |Using Valgrind-|Command: |Parent PID: |$)/ {
+    # anything but the header lines and empty lines; a line without the "==PID== " prefix is body too, as valgrind
+    # writes its own fatal failures without it (the "impossible happened" message, its host stack trace), and no
+    # header line lacks it: valgrind escapes the arguments of "Command:" (a newline in an argument is written as "_")
+    !/^==[0-9]+==(Memcheck, a memory error detector|Copyright \(C\) |Using Valgrind-|Command: |Parent PID: |$)/ {
         body[file] = 1
     }
     END {
@@ -128,7 +130,12 @@ if [ -n "${FAILED}" ]; then
         if ! bad=$(awk "${REPORT_CHECK}" "${vg_dir}/${name}".vg.* 2>&1); then
             echo "---- the valgrind reports cannot be read (or there are none): ${bad}"
         else
-            for report in ${bad}; do
+            # one report name a line, as is (the log directory can have a space in its path); an empty output gives one
+            # empty line, which is skipped
+            printf '%s\n' "${bad}" | while IFS= read -r report; do
+                if [ -z "${report}" ]; then
+                    continue
+                fi
                 echo "---- valgrind report ${report##*/}"
                 head -200 "${report}"
                 if [ "$(wc -l < "${report}")" -gt 200 ]; then
