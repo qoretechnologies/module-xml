@@ -49,6 +49,10 @@ fi
 
 if [ "${MODE}" = "valgrind" ]; then
     apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y install --no-install-recommends valgrind
+    # valgrind follows the child qore processes of xml-numeric-locale.qtest (see run-valgrind-qtests.sh), whose
+    # results the test checks only with a locale with a decimal comma: as in the qtest mode below, the test fails
+    # instead of skipping without one, so that the check of the children cannot be skipped unnoticed
+    export QORE_XML_REQUIRE_NUMERIC_LOCALE=1
 fi
 
 if [ "${MODE}" = "qtest" ]; then
