@@ -79,9 +79,11 @@ DLLLOCAL xmlParserErrors qore_xml_document_resource_loader(void* data, const cha
 // HTML_PARSE_NOBLANKS: drop ignorable whitespace text nodes
 // HTML_PARSE_NONET: never fetch external entities (security — prevents
 // SSRF via DTD/external resource loading during parsing)
+// HTML_PARSE_IGNORE_ENC: ignore the encoding that a <meta> element names: the
+// text is in the encoding of the string that it is given in (qore#8740)
 #define QORE_HTML_PARSER_OPTIONS \
     (HTML_PARSE_RECOVER | HTML_PARSE_NOERROR | HTML_PARSE_NOWARNING \
-     | HTML_PARSE_NOBLANKS | HTML_PARSE_NONET)
+     | HTML_PARSE_NOBLANKS | HTML_PARSE_NONET | HTML_PARSE_IGNORE_ENC)
 
 DLLLOCAL QoreStringNode *doString(xmlChar *str);
 class QoreXmlNodeData;
@@ -182,10 +184,12 @@ public:
       init(*xml, xsink);
    }
    // HTML constructor — tag-dispatched to avoid colliding with the XML overloads
-   DLLLOCAL QoreXmlDoc(const QoreString& html, QoreXmlDocHtmlTag,
-           const char* encoding = 0) {
-      initHtml(html.getBuffer(), html.strlen(),
-               encoding ? encoding : html.getEncoding()->getCode());
+   /* the text is parsed in the encoding of the string, which must be ASCII-compatible (parse_html() gives it in
+      UTF-8); a <meta> element that names another encoding is ignored (qore#8740)
+   */
+   DLLLOCAL QoreXmlDoc(const QoreString& html, QoreXmlDocHtmlTag) {
+      assert(html.getEncoding()->isAsciiCompat());
+      initHtml(html.getBuffer(), html.strlen(), html.getEncoding()->getCode());
    }
    DLLLOCAL QoreXmlDoc(const QoreXmlDoc &orig) {
       ptr = orig.ptr ? xmlCopyDoc(orig.ptr, 1) : 0;

@@ -164,6 +164,8 @@ class XmlTest inherits QUnit::Test {
         addTestCase("XmlDoc::toString() gives the document in its encoding", \xmlDocToStringEncodingTestCase());
         addTestCase("Strings from libxml2 are UTF-8 whatever the default encoding", \utf8LabelsTestCase());
         addTestCase("Names and XPath expressions are converted to UTF-8", \utf8ArgumentsTestCase());
+        addTestCase("parse_html() reads the string in its own encoding", \parseHtmlEncodingTestCase());
+        addTestCase("XmlDoc::toString() in a restricted Program", \restrictedToStringTestCase());
         set_return_value(main());
     }
 
@@ -1311,8 +1313,8 @@ class XmlTest inherits QUnit::Test {
             assertTrue(i.value =~ /^UTF-8:/, i.key + " in this process: " + i.value);
         }
 
-        string qore_bin = ENV.QORE_BIN ?? ENV.QORE_BINARY ?? QORE_ARGV[0] ?? "qore";
-        string cmd = sprintf("%s=1 %s --charset=ISO-8859-1 %s 2>&1", LabelsChildVar, qore_bin, get_script_path());
+        string cmd = sprintf("%s=1 %s --charset=ISO-8859-1 %s 2>&1", LabelsChildVar, XmlTest::shellQuote(qoreBinary()),
+            XmlTest::shellQuote(get_script_path()));
         int rc;
         string out = backquote(cmd, \rc);
         assertEq(0, rc, "child process: " + out);
@@ -1326,6 +1328,104 @@ class XmlTest inherits QUnit::Test {
         assertEq("ISO-8859-1", child."default-encoding", "child default encoding: " + out);
         remove child."default-encoding";
         assertEq(expected, child, "with an ISO-8859-1 default encoding");
+    }
+
+    # qore#8740: parse_html() parses the string in its own encoding: the encoding argument and a <meta charset> do
+    # not change how it is decoded, and the document is in UTF-8
+    parseHtmlEncodingTestCase() {
+        foreach hash<auto> input in (
+                {"encoding": "UTF-8", "text": "xé中"},
+                {"encoding": "ISO-8859-1", "text": "xé"},
+            ) {
+            string html = convert_encoding("<html><body><p>" + input.text + "</p></body></html>", input.encoding);
+            foreach *string hint in (NOTHING, "UTF-8", "ISO-8859-1", "windows-1252", "UTF-16") {
+                string label = sprintf("%s string, hint %y", input.encoding, hint);
+                checkHtmlDocument(parse_html(html, hint), input.text, label);
+            }
+        }
+        # a <meta> element that names another encoding does not change how the string is decoded either
+        foreach string meta in ("<meta charset=\"ISO-8859-1\">",
+                "<meta http-equiv=\"Content-Type\" content=\"text/html; charset=windows-1252\">") {
+            string html = "<html><head>" + meta + "</head><body><p>xé中</p></body></html>";
+            checkHtmlDocument(parse_html(html), "xé中", meta);
+            checkHtmlDocument(parse_html(html, "ISO-8859-1"), "xé中", meta + " with a hint");
+            checkHtmlDocument(parse_html(convert_encoding(html, "UTF-16LE")), "xé中", meta + " in UTF-16LE");
+        }
+    }
+
+    # asserts that a document from parse_html() holds the text given in its only <p> element and that toString()
+    # gives it in UTF-8 with a UTF-8 declaration
+    private checkHtmlDocument(XmlDoc doc, string text, string label) {
+        list<auto> nodes = doc.evalXPath("//p");
+        assertEq(1, nodes.size(), label + ": <p> elements");
+        assertEq(text, nodes[0].getContent(), label + ": content");
+        string str = doc.toString();
+        assertEq("UTF-8", str.encoding(), label + ": toString() encoding");
+        assertTrue(str.startsWith("<?xml version=\"1.0\" encoding=\"UTF-8\""),
+            label + ": toString() declaration: " + str);
+        # the bytes of the text in UTF-8, which a wrong label would hide from a comparison of strings
+        assertTrue(binary(str).find(binary("<p>" + text + "</p>")) >= 0, label + ": toString() bytes: " + str);
+    }
+
+    # qore#8683: XmlDoc::toString() gives the document in the encoding of the string that it was parsed from in a
+    # restricted Program too, where Qore does not create encodings for every name; parse_html() documents are in UTF-8
+    restrictedToStringTestCase() {
+        Program p(PO_NO_FILESYSTEM | PO_NO_NETWORK);
+        p.parse("%new-style
+%requires xml
+hash<auto> sub html(*string hint) {
+    XmlDoc doc = parse_html(\"<html><body><p>xé</p></body></html>\", hint);
+    string str = doc.toString();
+    return {\"encoding\": str.encoding(), \"content\": doc.evalXPath(\"//p\")[0].getContent(), \"text\": str};
+}
+hash<auto> sub xml(string enc) {
+    string xml = convert_encoding(\"<a>xé</a>\", enc);
+    string str = (new XmlDoc(xml)).toString();
+    return {\"source\": xml.encoding(), \"encoding\": str.encoding(), \"bytes\": binary(str),
+        \"expected\": binary(convert_encoding(\"<?xml version=\\\"1.0\\\" encoding=\\\"\" + xml.encoding()
+            + \"\\\"?>\\n<a>xé</a>\\n\", enc))};
+}
+", "restricted");
+        # aliases, names with conversion suffixes and names that libxml2 does not know: the hint is ignored
+        foreach string hint in ("UTF-8", "latin1", "ISO_8859-1:1987", "ISO-8859-1//TRANSLIT", "MACINTOSH",
+                "x-not-an-encoding") {
+            hash<auto> h = p.callFunction("html", hint);
+            assertEq("UTF-8", h.encoding, hint + " parse_html() toString() encoding");
+            assertEq("xé", h.content, hint + " parse_html() content");
+            assertTrue(binary(h.text).find(binary("<p>xé</p>")) >= 0, hint + " parse_html() toString(): " + h.text);
+        }
+        # aliases and names in several forms: the string is labeled with the encoding of the string that the document
+        # was parsed from, which Qore knows, so no encoding is created for a name in the restricted Program
+        foreach string enc in ("ISO-8859-1", "latin1", "ISO_8859-1:1987", "MACINTOSH", "CSISOLATIN1") {
+            if (!supported(enc)) {
+                continue;
+            }
+            hash<auto> h = p.callFunction("xml", enc);
+            assertEq(h.source, h.encoding, enc + " XmlDoc toString() encoding");
+            assertEq(h.expected, h.bytes, enc + " XmlDoc toString() bytes");
+        }
+    }
+
+    #! returns the path of the interpreter that runs this test, for a child process
+    /** QORE_BIN or QORE_BINARY if set; otherwise the executable of this process where /proc gives it (valgrind gives
+        its client's), which does not depend on the PATH; otherwise the name it was started with
+    */
+    private string qoreBinary() {
+        *string bin = ENV.QORE_BIN ?? ENV.QORE_BINARY;
+        if (bin) {
+            return bin;
+        }
+        if (is_link("/proc/self/exe")) {
+            bin = readlink("/proc/self/exe");
+            assertTrue(is_executable(bin), "the interpreter from /proc/self/exe: " + bin);
+            return bin;
+        }
+        return QORE_ARGV[0] ?? "qore";
+    }
+
+    #! quotes a string as one word for the shell that backquote() runs
+    static string shellQuote(string str) {
+        return "'" + replace(str, "'", "'\\''") + "'";
     }
 
     #! prints the labels as the child process of utf8LabelsTestCase(), one "R:<key>=<value>" line each
