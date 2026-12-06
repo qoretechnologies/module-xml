@@ -22,11 +22,15 @@
 # writes its valgrind report to a file of its own (--log-file=<test>.vg.<pid>), not to its stderr, which a test may
 # redirect, parse or discard. A test fails if valgrind exits nonzero for its own process (a test failure, or 99 for a
 # valgrind error; a definitely or indirectly lost block counts as an error) or if the report of any of its processes
-# has errors, was ended by a signal or shows an internal valgrind failure: a child fails its test whether or not the
-# test checks the child's exit status. The reports with errors are printed with the failures, the reports of the
-# clean processes (the shells, for example) are not. A process that execs another traced program keeps its process
-# ID, and the new program's valgrind truncates the report file: errors that the process had before the exec are lost
-# (dash runs the last command of "sh -c" this way; dash itself has none).
+# has errors, was ended by a signal or shows an internal valgrind failure, if a report has no error summary but more
+# than its header (an error record of a process that ended before its summary, for example one killed), if a report
+# cannot be read, or if the test has no report at all: a child fails its test whether or not the test checks the
+# child's exit status. A report that has only its header passes: that of a subshell that execs a skipped tool. The
+# reports that fail are printed with the failures, the reports of the clean processes (the shells, for example) are
+# not. A process that execs another traced program keeps its process ID, and the new program's valgrind truncates the
+# report file: errors that the process had before the exec are lost (dash runs the last command of "sh -c" this way;
+# dash itself has none). "%n" in the file name does not help, as it counts the files of one valgrind run, which starts
+# again with the new program (checked with valgrind 3.26.0).
 #
 # Valgrind does not trace the external tools in SKIP_CHILDREN (matched against the path of the executable; a "*" also
 # matches "/"), and so none of the processes that they start either: the compilers (qcc, an LLVM compiler, would take
@@ -71,20 +75,40 @@ export RUNNER="$*"
 # has
 SKIP_CHILDREN='*/qcc,*/cc,*/c++,*/gcc,*/g++,*/gcc-*,*-gcc,*-gcc-*,*/clang,*/clang++,*/clang-*,*/ccache'
 SKIP_CHILDREN="${SKIP_CHILDREN},*/localedef,*/litmus"
-if [ -n "${CC}" ]; then
-    SKIP_CHILDREN="${SKIP_CHILDREN},*/${CC##*/}"
+# the compiler that CC names: the base name of its first word ("ccache gcc" names ccache), unless it has a comma, which
+# would split the list
+cc_name=${CC%%[[:space:]]*}
+cc_name=${cc_name##*/}
+if [ -n "${cc_name}" ] && [ "${cc_name#*,}" = "${cc_name}" ]; then
+    SKIP_CHILDREN="${SKIP_CHILDREN},*/${cc_name}"
 fi
 export SKIP_CHILDREN
+# prints the names of the valgrind reports given that fail (see above); exits nonzero if a report cannot be read,
+# also if a glob matched no file and so gave its own text
+export REPORT_CHECK='
+    FNR == 1 { file = FILENAME; files[file] = 1 }
+    /^==[0-9]+== ERROR SUMMARY: / { summary[file] = 1 }
+    /^==[0-9]+== (ERROR SUMMARY: [1-9]|Process terminating)/ || /the .impossible. happened/ { failed[file] = 1 }
+    # anything but the header lines and empty lines
+    !/^==[0-9]+== (Memcheck, a memory error detector|Copyright \(C\) |Using Valgrind-|Command: |Parent PID: |$)/ {
+        body[file] = 1
+    }
+    END {
+        for (file in files) {
+            if (failed[file] || (body[file] && !summary[file])) {
+                print file
+            }
+        }
+    }'
 # prints "PASS test" or "FAIL test": FAIL if valgrind exits nonzero for the test's own process (a valgrind error or a
-# test failure), or if the report of any process of the test has errors, a fatal signal or an internal failure
+# test failure), or if a report of the test fails or cannot be read, or the test has none (see above)
 echo "${tests}" | xargs -P "${jobs}" -I{} sh -c '
     name=$(basename {})
     if ${RUNNER} env -u DEBUGINFOD_URLS valgrind --error-exitcode=99 --leak-check=full \
             --trace-children=yes --trace-children-skip="${SKIP_CHILDREN}" --log-file="${VG_DIR}/${name}.vg.%p" \
             --errors-for-leak-kinds=definite,indirect --show-leak-kinds=definite,indirect \
             qore -b -p enable-debug {} > "${LOG_DIR}/${name}.log" 2>&1 \
-        && ! grep -l -E "^==[0-9]+== (ERROR SUMMARY: [1-9]|Process terminating)|the .impossible. happened" \
-            "${VG_DIR}/${name}".vg.* > /dev/null; then
+        && bad=$(awk "${REPORT_CHECK}" "${VG_DIR}/${name}".vg.* 2>&1) && [ -z "${bad}" ]; then
         echo "PASS {}"
     else
         echo "FAIL {}"
@@ -98,13 +122,21 @@ if [ -n "${FAILED}" ]; then
         echo "==== ${test}"
         # the test's own failures
         grep -E 'FAILURE|Exception|Ran ' "${log_dir}/${name}.log" | head -100 || true
-        # the valgrind reports with errors, of the test's process and of its children (the test's own process fails
-        # it before the reports are checked, so they are checked here again)
-        grep -l -E "^==[0-9]+== (ERROR SUMMARY: [1-9]|Process terminating)|the .impossible. happened" \
-                "${vg_dir}/${name}".vg.* 2>/dev/null | while read -r report; do
-            echo "---- valgrind report ${report##*/}"
-            head -200 "${report}"
-        done
+        # the valgrind reports that fail, of the test's process and of its children (a test whose own process fails is
+        # not checked further, so they are checked here again); a long report also with its end, the leak and error
+        # summaries
+        if ! bad=$(awk "${REPORT_CHECK}" "${vg_dir}/${name}".vg.* 2>&1); then
+            echo "---- the valgrind reports cannot be read (or there are none): ${bad}"
+        else
+            for report in ${bad}; do
+                echo "---- valgrind report ${report##*/}"
+                head -200 "${report}"
+                if [ "$(wc -l < "${report}")" -gt 200 ]; then
+                    echo "---- ..."
+                    tail -n 15 "${report}"
+                fi
+            done
+        fi
         # the end of the test's output, for the failures that the lines above do not show (an unhandled exception, a
         # module that cannot be loaded, the expected and actual values of an assertion)
         echo "---- the last 60 lines of the output of ${test}"
