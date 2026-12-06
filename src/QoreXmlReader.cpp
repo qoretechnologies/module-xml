@@ -153,7 +153,11 @@ void QoreXmlReader::processOpts(const QoreHashNode* opts, ExceptionSink* xsink) 
                 return;
 
 #ifdef HAVE_XMLTEXTREADERSETSCHEMA
-            schemaValidate(*n.get<const QoreStringNode>(), SchemaSource::Text, xsink);
+            {
+                // a short string has no node (qore#8657)
+                QoreStringValueHelper xsd(n);
+                schemaValidate(**xsd, SchemaSource::Text, xsink);
+            }
             if (*xsink) {
                 return;
             }
