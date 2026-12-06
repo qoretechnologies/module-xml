@@ -121,12 +121,13 @@ private:
    /* libxml2 is given the encoding of the text as Qore reads it, which overrides the one that the XML declaration
       names (qore#8672):
       - text in an ASCII-compatible encoding is parsed in its encoding
-      - text in the generic "UTF-16" encoding is big-endian unless it begins with a byte order mark, which gives its
-        byte order, while libxml2 reads "UTF-16" as little-endian: it is parsed with the explicit-endian name, after
-        its byte order mark
-      - text in any other encoding that is not ASCII-compatible (ex: UTF-32, glibc's "UNICODE", EBCDIC) is converted
-        to UTF-8 by Qore and parsed as UTF-8, as XmlReader parses it: libxml2 cannot read "UTF-32" without a byte
-        order mark, and cannot read "UNICODE" at all
+      - text in an encoding that is not ASCII-compatible (ex: UTF-16, UTF-32, glibc's "UNICODE", EBCDIC) is
+        converted to UTF-8 by Qore and parsed as UTF-8, as XmlReader parses it: libxml2 reads "UTF-16" as
+        little-endian, while Qore reads it as big-endian, cannot read "UTF-32" without a byte order mark, and cannot
+        read "UNICODE" at all; the document is then in UTF-8, which toString() requires
+      - text in the generic "UTF-16" encoding is converted in the byte order of its byte order mark (big-endian
+        without one), after the byte order mark, since Qore's conversion of the generic "UTF-16" encoding ignores a
+        byte order mark (qore#8686)
 
       raises an exception and leaves no document if the text cannot be converted
    */
@@ -136,10 +137,13 @@ private:
          init(xml.getBuffer(), static_cast<int>(xml.size()), enc->getCode());
          return;
       }
+      ptr = nullptr;
+      const QoreString* text = &xml;
+      std::unique_ptr<QoreString> explicit_order;
       if (enc == QCS_UTF16) {
          const char* buf = xml.getBuffer();
          size_t size = xml.size();
-         enc = QCS_UTF16BE;
+         const QoreEncoding* order = QCS_UTF16BE;
          if (size >= 2) {
             unsigned char b0 = static_cast<unsigned char>(buf[0]);
             unsigned char b1 = static_cast<unsigned char>(buf[1]);
@@ -147,16 +151,15 @@ private:
                buf += 2;
                size -= 2;
             } else if (b0 == 0xff && b1 == 0xfe) {
-               enc = QCS_UTF16LE;
+               order = QCS_UTF16LE;
                buf += 2;
                size -= 2;
             }
          }
-         init(buf, static_cast<int>(size), enc->getCode());
-         return;
+         explicit_order.reset(new QoreString(buf, size, order));
+         text = explicit_order.get();
       }
-      ptr = nullptr;
-      TempEncodingHelper utf8(xml, QCS_UTF8, xsink);
+      TempEncodingHelper utf8(*text, QCS_UTF8, xsink);
       if (!utf8) {
          return;
       }
