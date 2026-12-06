@@ -14,9 +14,14 @@
 # - prints the reports that fail, and not the clean ones;
 # - selects the test files without "qlib/", without a "# valgrind: skip" line and not named *.aot.qtest, also when no
 #   file has a skip line (as --list and for a run), and fails a run that selects no test file;
-# - fails, naming the tests without a result, when its own runner fails (a test's shell killed, which stops xargs).
-# Runs every check with each awk available (the default awk, mawk, gawk, nawk, busybox awk), as REPORT_CHECK must work
-# with each one that a CI image can have. Takes about 2 s. Exits nonzero on the first failed check.
+# - fails when its own runner fails: when xargs exits nonzero (a test's shell killed, which stops xargs before the
+#   tests that it has not started), when xargs exits nonzero although every test has a result (a stand-in xargs that
+#   exits with 125 after the real one), and when a test has no result although xargs exits with 0 (a stand-in xargs
+#   that drops a result line), naming the tests without a result.
+# Runs every check with each awk available (the default awk, mawk, gawk, nawk, original-awk, busybox awk), as
+# REPORT_CHECK must work with each one that a CI image can have. Run it as root and as another user: root reads a
+# report without read permission, so that case runs only for another user (it prints whether it runs). Takes about
+# 2 s. Exits nonzero on the first failed check.
 #
 # Copyright 2026 Qore Technologies, s.r.o.
 
@@ -180,14 +185,28 @@ make_tree() {
     done
 }
 
-# run TREE ARGS...: runs the runner of the tree with the awk and the stand-in valgrind, its output in out.txt; sets rc
+# run TREE ARGS...: runs the runner of the tree with the awk and the stand-in valgrind, and with the directories of
+# extra_path first in the PATH, its output in out.txt; sets rc
+extra_path=
 run() {
     local tree=$1
     shift
     rc=0
-    PATH="${awk_dir}:${dir}/bin:${PATH}" "${tree}/test/docker_test/run-valgrind-qtests.sh" "$@" \
+    PATH="${extra_path}${awk_dir}:${dir}/bin:${PATH}" "${tree}/test/docker_test/run-valgrind-qtests.sh" "$@" \
         > "${dir}/out.txt" 2>&1 || rc=$?
 }
+
+# a stand-in xargs that runs the real one, drops the first result line and exits with 0: a test without a result that
+# the exit status of xargs does not show
+real_xargs=$(command -v xargs)
+mkdir "${dir}/xargs-drop"
+printf '#!/bin/sh\n"%s" "$@" | sed 1d\n' "${real_xargs}" > "${dir}/xargs-drop/xargs"
+chmod +x "${dir}/xargs-drop/xargs"
+# a stand-in xargs that runs the real one, keeping every result line, and exits with 125: the runner's failure that
+# only the exit status of xargs shows
+mkdir "${dir}/xargs-fail"
+printf '#!/bin/sh\n"%s" "$@"\nexit 125\n' "${real_xargs}" > "${dir}/xargs-fail/xargs"
+chmod +x "${dir}/xargs-fail/xargs"
 
 # expect_line LINE: fails unless the output has the line
 expect_line() {
@@ -211,6 +230,9 @@ failing="${failing} test-failure"
 if [ "$(id -u)" != 0 ]; then
     # root reads a file without read permission
     failing="${failing} child-unreadable"
+    echo "test-run-valgrind-qtests.sh: uid $(id -u): the report without read permission is checked"
+else
+    echo "test-run-valgrind-qtests.sh: uid 0: the report without read permission is not checked (root reads it)"
 fi
 
 # the awks to check, each by a wrapper "awk" in a directory of its own, which runs the program by its absolute path (as
@@ -327,6 +349,35 @@ test/clean.qtest" ]; then
     expect_line "    test/abort-runner.qtest"
     expect_line "    test/clean.qtest"
     expect_line "    test/child-header-only.qtest"
+
+    # xargs exits nonzero although every test has a result
+    make_tree "${tree}/xargs-failed" clean child-header-only
+    extra_path="${dir}/xargs-fail:"
+    run "${tree}/xargs-failed" 2
+    extra_path=
+    if [ "${rc}" != 1 ]; then
+        fail "the run whose xargs exited with 125 exited with ${rc}, not 1"
+    fi
+    expect_line "PASS test/clean.qtest"
+    expect_line "PASS test/child-header-only.qtest"
+    expect_line "the valgrind test runner failed: xargs exited with 125"
+    expect_count 0 'WITHOUT A RESULT'
+
+    # a test without a result although xargs exits with 0: the stand-in xargs drops the result of the first test (in
+    # sorted order, one test at a time)
+    make_tree "${tree}/dropped" clean child-header-only
+    extra_path="${dir}/xargs-drop:"
+    run "${tree}/dropped" 1
+    extra_path=
+    if [ "${rc}" != 1 ]; then
+        fail "the run with a dropped result exited with ${rc}, not 1"
+    fi
+    expect_line "PASS test/clean.qtest"
+    expect_count 1 '^(PASS|FAIL) '
+    expect_count 0 'xargs exited'
+    expect_line "VALGRIND TEST FILES WITHOUT A RESULT:"
+    expect_line "    test/child-header-only.qtest"
+    expect_count 0 '^    test/clean\.qtest$'
 
     awk_cmd=$(sed -n 's/^exec \(.*\) "\$@"$/\1/p' "${awk_dir}/awk")
     echo "test-run-valgrind-qtests.sh: awk ${awk_name} (${awk_cmd}): all checks passed"
