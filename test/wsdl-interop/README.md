@@ -385,7 +385,10 @@ test/docker_test/run-aot-qtests.sh build-debug 4
 
 The Ubuntu qtest job also installs the `litmus` WebDAV compliance suite and sets `QORE_XML_REQUIRE_LITMUS=1`, so
 `test/webdav_FsWebDavHandler_litmus.qtest` fails instead of skipping when `litmus` is missing there; Alpine has no
-`litmus` package, and the test skips explicitly without it.
+`litmus` package, and the test skips explicitly without it.  The job also sets `QORE_XML_REQUIRE_NUMERIC_LOCALE=1`,
+so that `test/xml-numeric-locale.qtest` fails instead of skipping when it cannot run its child process in a locale
+with a decimal comma (it builds a preloaded library with `cc` and the locale with `localedef`); musl (Alpine) has no
+such locale, and the case skips there.
 
 The `test-valgrind` job runs the native module's tests under valgrind (`test/docker_test/run-valgrind-qtests.sh`):
 the test files without a `qlib/` reference, which exercise the C++ module and its bundled libxml2
