@@ -13,6 +13,17 @@ const Comment = {"a": {"^comment^": "c", "b": 1}};
 const Fragment = {"a": {"^xml^": "<b/>"}};
 const Xsd = "<x/>";
 const XsdFloat = "1.5";
+const DateOpts = {"dateFormat": "YYYY", "docVersion": "1.1"};
+const EncodingOpts = {"encoding": "latin1"};
+const BadComment = {"a": {"^comment^": "a--b"}};
+
+string sub bad_comment() {
+    try {
+        return make_xml(BadComment);
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err + ": " + ex.desc;
+    }
+}
 
 string sub xsd() {
     try {
@@ -32,6 +43,9 @@ hash<string, code> Cases = {
     "fragment": string sub () { return make_xml(Fragment); },
     "xsd float": string sub () { return sprintf("%y", convert_xsd_float(XsdFloat)); },
     "xsd": \xsd(),
+    "options": string sub () { return make_xml({"a": 2026-12-06T10:20:30}, DateOpts); },
+    "encoding": string sub () { string xml = make_xml({"a": "x"}, EncodingOpts); return xml.encoding() + ": " + xml; },
+    "comment refusal": \bad_comment(),
 };
 
 foreach string name in (ARGV ? ARGV : keys Cases) {
