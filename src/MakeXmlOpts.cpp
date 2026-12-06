@@ -51,21 +51,23 @@ MakeXmlOpts MakeXmlOpts::createFromHash(const QoreHashNode *hash) {
     // docVersion
     parseValue(opts.m_docVersion , hash, "docVersion", NT_STRING);
     // encoding
-    QoreStringNode *encoding = nullptr;
-    parseValue(encoding, hash, "encoding", NT_STRING);
-    if (encoding)
-        opts.m_encoding = QEM.findCreate(encoding);
+    QoreValue encoding_value = getValue(hash, "encoding", NT_STRING);
+    if (!encoding_value.isNothing()) {
+        // a short string has no node (qore#8657)
+        QoreStringValueHelper encoding(encoding_value);
+        opts.m_encoding = QEM.findCreate(*encoding);
+    }
     // formatWithWhitespaces
     parseValue(opts.m_formatWithWhitespaces, hash, "formatWithWhitespaces", NT_BOOLEAN);
     // useNumericRefs
     parseValue(opts.m_useNumericRefs, hash, "useNumericRefs", NT_BOOLEAN);
     // dateFormat: dates are formatted into UTF-8 text, so the format is kept in UTF-8
-    QoreStringNode* date_format = nullptr;
-    parseValue(date_format, hash, "dateFormat", NT_STRING);
-    if (date_format) {
+    QoreValue date_format = getValue(hash, "dateFormat", NT_STRING);
+    if (!date_format.isNothing()) {
+        // a short string has no node (qore#8657)
         ExceptionSink xsink;
-        TempEncodingHelper utf8(date_format, QCS_UTF8, &xsink);
-        if (!utf8) {
+        QoreStringValueHelper utf8(date_format, QCS_UTF8, &xsink);
+        if (xsink) {
             // the conversion error is replaced by the option error
             xsink.clear();
             throw InvalidHash("dateFormat");
@@ -82,8 +84,27 @@ void MakeXmlOpts::parseValue<std::string>(
         std::string &output, const QoreHashNode *hash,
         const std::string &key, qore_type_t valueType,
         bool mandatory) {
-    QoreStringNode *value = nullptr;
-    parseValue(value, hash, key, valueType);
-    if (value)
-        output = value->c_str();
+    QoreValue value = getValue(hash, key, valueType, mandatory);
+    if (!value.isNothing()) {
+        // a short string has no node (qore#8657)
+        QoreStringValueHelper str(value);
+        output = str->c_str();
+    }
+}
+
+
+QoreValue MakeXmlOpts::getValue(
+        const QoreHashNode *hash, const std::string &key,
+        qore_type_t valueType, bool mandatory) {
+    assert(hash);
+    bool exists = false;
+    QoreValue value = hash->getKeyValueExistence(key.c_str(), exists);
+    if (!exists) {
+        if (mandatory)
+            throw InvalidHash(key);
+        return QoreValue();
+    }
+    if (value.getType() != valueType)
+        throw InvalidHash(key);
+    return value;
 }
