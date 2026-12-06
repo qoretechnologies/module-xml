@@ -23,6 +23,8 @@
 
 #include "MakeXmlOpts.h"
 
+#include <cstdio>
+
 MakeXmlOpts::MakeXmlOpts() :
     // if you're changing default values, update xmlgenerationopts in docs/xml-serialization.doxygen.tmpl!
     m_docVersion("1.0"),
@@ -71,7 +73,22 @@ MakeXmlOpts MakeXmlOpts::createFromHash(const QoreHashNode *hash) {
         // the name is written into the XML declaration; refuse anything outside the XML EncName production, such as
         // an iconv "//" suffix, before an encoding is created for it
         if (!isXmlEncName(encoding->c_str(), encoding->size())) {
-            throw InvalidHash("encoding");
+            // the name is quoted with its control characters (an embedded NUL included) as \xHH escapes, so the
+            // message shows all of it
+            std::string reason("encoding name '");
+            for (size_t i = 0; i < encoding->size(); ++i) {
+                unsigned char c = static_cast<unsigned char>(encoding->c_str()[i]);
+                if (c < 0x20 || c == 0x7f) {
+                    char buf[5];
+                    snprintf(buf, sizeof(buf), "\\x%02x", c);
+                    reason += buf;
+                } else {
+                    reason += static_cast<char>(c);
+                }
+            }
+            reason += "' cannot be written into an XML declaration; an encoding name must match the XML EncName "
+                "production: a letter followed by letters, digits, '.', '_' or '-'";
+            throw InvalidHash("encoding", reason);
         }
         opts.m_encoding = QEM.findCreate(encoding);
     }

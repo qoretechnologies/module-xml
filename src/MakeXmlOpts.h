@@ -51,7 +51,25 @@ public:
             std::invalid_argument(what_arg)
         {}
 
+        /**
+         * @param what_arg the name of the invalid option
+         * @param reason why the value of the option is not valid
+         */
+        InvalidHash(const std::string &what_arg, const std::string &reason) :
+            std::invalid_argument(what_arg), m_reason(reason)
+        {}
+
         InvalidHash(InvalidHash &&) = default;
+
+        /**
+         * @return why the value of the option is not valid, or an empty string if no reason was given
+         */
+        const std::string& reason() const {
+            return m_reason;
+        }
+
+    private:
+        std::string m_reason;
     };
 
 public:
