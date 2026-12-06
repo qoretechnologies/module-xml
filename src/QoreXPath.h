@@ -4,7 +4,7 @@
 
     Qore Programming Language
 
-    Copyright 2003 - 2022 Qore Technologies, s.r.o.
+    Copyright 2003 - 2026 Qore Technologies, s.r.o.
 
     This library is free software; you can redistribute it and/or
     modify it under the terms of the GNU Lesser General Public
@@ -29,6 +29,7 @@
 
 #include "QC_XmlDoc.h"
 #include "QC_XmlNode.h"
+#include "XmlCLocale.h"
 
 class QoreXPathObject {
 private:
@@ -71,7 +72,15 @@ public:
          xmlXPathFreeContext(ptr);
    }
    DLLLOCAL QoreListNode *eval(const char *expr, ExceptionSink *xsink) {
-      QoreXPathObject xpo(xmlXPathEvalExpression((xmlChar *)expr, ptr), xsink);
+      xmlXPathObjectPtr result;
+      {
+         // libxml2 converts numbers to strings with the C library: the result must not depend on the numeric locale
+         // of the process (qore#8650); only the evaluation runs with the C locale, not the creation of the XmlNode
+         // objects of the result (getNodeList())
+         XmlCLocale c_locale;
+         result = xmlXPathEvalExpression((xmlChar *)expr, ptr);
+      }
+      QoreXPathObject xpo(result, xsink);
       if (!xpo) {
          xsink->raiseException("XPATH-ERROR", "unable to evaluate xpath expression '%s'", expr);
          return 0;
