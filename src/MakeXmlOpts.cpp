@@ -23,6 +23,8 @@
 
 #include "MakeXmlOpts.h"
 
+#include <cstdio>
+
 MakeXmlOpts::MakeXmlOpts() :
     // if you're changing default values, update xmlgenerationopts in docs/xml-serialization.doxygen.tmpl!
     m_docVersion("1.0"),
@@ -42,6 +44,35 @@ MakeXmlOpts MakeXmlOpts::createFromFlags(int flags, const QoreEncoding* ccs) {
 }
 
 
+bool MakeXmlOpts::isXmlEncName(const char* name, size_t len) {
+    if (!len || !((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z'))) {
+        return false;
+    }
+    for (size_t i = 1; i < len; ++i) {
+        char c = name[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_'
+            || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Returns true if @p version is an XML version number: XML 1.0 (Fifth Edition) production [26]
+// VersionNum ::= '1.' [0-9]+, which includes "1.1" (XML 1.1 allows only that value); the value is written into the
+// XML declaration as it is
+static bool is_xml_version_num(const std::string& version) {
+    if (version.size() < 3 || version[0] != '1' || version[1] != '.') {
+        return false;
+    }
+    for (size_t i = 2; i < version.size(); ++i) {
+        if (version[i] < '0' || version[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
 MakeXmlOpts MakeXmlOpts::createFromHash(const QoreHashNode *hash) {
     MakeXmlOpts opts;
 
@@ -50,11 +81,34 @@ MakeXmlOpts MakeXmlOpts::createFromHash(const QoreHashNode *hash) {
 
     // docVersion
     parseValue(opts.m_docVersion , hash, "docVersion", NT_STRING);
+    if (!is_xml_version_num(opts.m_docVersion)) {
+        throw InvalidHash("docVersion");
+    }
     // encoding
     QoreValue encoding_value = getValue(hash, "encoding", NT_STRING);
     if (!encoding_value.isNothing()) {
         // a short string has no node (qore#8657)
         QoreStringValueHelper encoding(encoding_value);
+        // the name is written into the XML declaration; refuse anything outside the XML EncName production, such as
+        // an iconv "//" suffix, before an encoding is created for it
+        if (!isXmlEncName(encoding->c_str(), encoding->size())) {
+            // the name is quoted with its control characters (an embedded NUL included) as \xHH escapes, so the
+            // message shows all of it
+            std::string reason("encoding name '");
+            for (size_t i = 0; i < encoding->size(); ++i) {
+                unsigned char c = static_cast<unsigned char>(encoding->c_str()[i]);
+                if (c < 0x20 || c == 0x7f) {
+                    char buf[5];
+                    snprintf(buf, sizeof(buf), "\\x%02x", c);
+                    reason += buf;
+                } else {
+                    reason += static_cast<char>(c);
+                }
+            }
+            reason += "' cannot be written into an XML declaration; an encoding name must match the XML EncName "
+                "production: a letter followed by letters, digits, '.', '_' or '-'";
+            throw InvalidHash("encoding", reason);
+        }
         opts.m_encoding = QEM.findCreate(*encoding);
     }
     // formatWithWhitespaces
@@ -88,7 +142,8 @@ void MakeXmlOpts::parseValue<std::string>(
     if (!value.isNothing()) {
         // a short string has no node (qore#8657)
         QoreStringValueHelper str(value);
-        output = str->c_str();
+        // keep the whole value, so that one with an embedded NUL character is not shortened
+        output.assign(str->c_str(), str->size());
     }
 }
 
