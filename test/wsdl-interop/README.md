@@ -385,21 +385,24 @@ test/docker_test/run-aot-qtests.sh build-debug 4
 
 The Ubuntu qtest job also installs the `litmus` WebDAV compliance suite and sets `QORE_XML_REQUIRE_LITMUS=1`, so
 `test/webdav_FsWebDavHandler_litmus.qtest` fails instead of skipping when `litmus` is missing there; Alpine has no
-`litmus` package, and the test skips explicitly without it.  The job also sets `QORE_XML_REQUIRE_NUMERIC_LOCALE=1`,
-so that `test/xml-numeric-locale.qtest` fails instead of skipping when it cannot run its child process in a locale
-with a decimal comma (it builds a preloaded library with `cc` and the locale with `localedef`); musl (Alpine) has no
-such locale, and the case skips there.
+`litmus` package, and the test skips explicitly without it.  The job (and the `test-valgrind` job, below) also sets
+`QORE_XML_REQUIRE_NUMERIC_LOCALE=1`, so that `test/xml-numeric-locale.qtest` fails instead of skipping when it cannot
+run its child process in a locale with a decimal comma (it builds a preloaded library with `cc` and the locale with
+`localedef`); musl (Alpine) has no such locale, and the case skips there.
 
-The `test-valgrind` job runs the native module's tests under valgrind (`test/docker_test/run-valgrind-qtests.sh`):
-the test files without a `qlib/` reference, which exercise the C++ module and its bundled libxml2
-(`run-valgrind-qtests.sh --list` prints them). Each must report no valgrind error and no definitely or indirectly
-lost memory. Valgrind is about 50 times slower than a normal run, so the WSDL/SOAP tests, which load the `qlib`
-modules by path and mostly exercise their Qore code, are left to the other jobs. Seven of the selected tests load
-in-repo modules by name through the module path, which the CI job sets to the checkout's `qlib` first (`WSDL`,
-`WebDavHandler`, `SaxDataProvider`, `XmlRpcClientIo`; `xml.qtest`, the main native API test, among them); they stay
-under valgrind. The runs set `QORE_PCRE2_NO_JIT=1`: PCRE2's JIT matcher reads a subject in blocks past its length,
-which valgrind reports as uninitialised reads, so its interpreter is used instead. The job reports the GitHub status
-`module-xml-valgrind`. Locally:
+The `test-valgrind` job runs the native module's tests under valgrind (`test/docker_test/run-valgrind-qtests.sh`): the
+test files without a `qlib/` reference, which exercise the C++ module and its bundled libxml2 (`run-valgrind-qtests.sh
+--list` prints them). Each must report no valgrind error and no definitely or indirectly lost memory, also in the
+processes that it starts: valgrind traces the child processes (`--trace-children=yes`; the qcc-compiled fixture of
+`xml-short-string.qtest` and the child qore processes of `xml-numeric-locale.qtest` among them), writes the report of
+each process to a file of its own, and fails a test if any of them has an error, whether or not the test checks the
+child's exit status. The compilers, `localedef` and `litmus` are not traced. Valgrind is about 50 times slower than a
+normal run, so the WSDL/SOAP tests, which load the `qlib` modules by path and mostly exercise their Qore code, are
+left to the other jobs. Seven of the selected tests load in-repo modules by name through the module path, which the CI
+job sets to the checkout's `qlib` first (`WSDL`, `WebDavHandler`, `SaxDataProvider`, `XmlRpcClientIo`; `xml.qtest`,
+the main native API test, among them); they stay under valgrind. The runs set `QORE_PCRE2_NO_JIT=1`: PCRE2's JIT
+matcher reads a subject in blocks past its length, which valgrind reports as uninitialised reads, so its interpreter
+is used instead. The job reports the GitHub status `module-xml-valgrind`. Locally:
 
 ```sh
 test/docker_test/run-valgrind-qtests.sh 4
