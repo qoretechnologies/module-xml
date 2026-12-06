@@ -26,6 +26,7 @@
 
 #include <cassert>
 #include <string>
+#include <type_traits>
 #include <stdexcept>
 #include "qore/QoreEncoding.h"
 #include "qore/QoreHashNode.h"

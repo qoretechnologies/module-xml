@@ -44,7 +44,7 @@ hash<string, code> Cases = {
     "xsd float": string sub () { return sprintf("%y", convert_xsd_float(XsdFloat)); },
     "xsd": \xsd(),
     "options": string sub () { return make_xml({"a": 2026-12-06T10:20:30}, DateOpts); },
-    "encoding": string sub () { return make_xml({"a": "x"}, EncodingOpts).encoding(); },
+    "encoding": string sub () { string xml = make_xml({"a": "x"}, EncodingOpts); return xml.encoding() + ": " + xml; },
     "comment refusal": \bad_comment(),
 };
 
