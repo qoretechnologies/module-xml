@@ -92,7 +92,7 @@ export REPORT_CHECK='
     # anything but the header lines and empty lines; a line without the "==PID== " prefix is body too, as valgrind
     # writes its own fatal failures without it (the "impossible happened" message, its host stack trace), and no
     # header line lacks it: valgrind escapes the arguments of "Command:" (a newline in an argument is written as "_")
-    !/^==[0-9]+==(Memcheck, a memory error detector|Copyright \(C\) |Using Valgrind-|Command: |Parent PID: |$)/ {
+    !/^==[0-9]+== (Memcheck, a memory error detector|Copyright \(C\) |Using Valgrind-|Command: |Parent PID: |$)/ {
         body[file] = 1
     }
     END {
