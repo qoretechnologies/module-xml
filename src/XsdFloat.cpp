@@ -247,8 +247,9 @@ double qore_xml_convert_xsd_float(QoreValue value, bool double_precision, Except
                 double_precision ? "double" : "float", value.getTypeName());
             return 0.0;
     }
-    TempEncodingHelper text(value.get<const QoreStringNode>(), QCS_UTF8, xsink);
-    if (!text) {
+    // a short string has no node (qore#8657)
+    QoreStringValueHelper text(value, QCS_UTF8, xsink);
+    if (*xsink) {
         return 0.0;
     }
     size_t start = 0;

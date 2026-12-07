@@ -4,7 +4,7 @@
 
  Qore Programming Language
 
- Copyright 2003 - 2022 Qore Technologies, s.r.o.
+ Copyright 2003 - 2026 Qore Technologies, s.r.o.
 
  This library is free software; you can redistribute it and/or
  modify it under the terms of the GNU Lesser General Public
@@ -38,7 +38,7 @@ class QoreXmlDocData : public AbstractPrivateData, public QoreXmlDoc {
 public:
    DLLLOCAL QoreXmlDocData(const char *buf, int size) : QoreXmlDoc(buf, size) {
    }
-   DLLLOCAL QoreXmlDocData(const QoreString &xml) : QoreXmlDoc(xml) {
+   DLLLOCAL QoreXmlDocData(const QoreString &xml, ExceptionSink* xsink) : QoreXmlDoc(xml, xsink) {
    }
    // HTML constructor — uses libxml2's lenient HTML parser via QoreXmlDoc
    DLLLOCAL QoreXmlDocData(const QoreString& html, QoreXmlDocHtmlTag tag,

@@ -26,6 +26,7 @@
 
 #include <cassert>
 #include <string>
+#include <type_traits>
 #include <stdexcept>
 #include "qore/QoreEncoding.h"
 #include "qore/QoreHashNode.h"
@@ -51,7 +52,25 @@ public:
             std::invalid_argument(what_arg)
         {}
 
+        /**
+         * @param what_arg the name of the invalid option
+         * @param reason why the value of the option is not valid
+         */
+        InvalidHash(const std::string &what_arg, const std::string &reason) :
+            std::invalid_argument(what_arg), m_reason(reason)
+        {}
+
         InvalidHash(InvalidHash &&) = default;
+
+        /**
+         * @return why the value of the option is not valid, or an empty string if no reason was given
+         */
+        const std::string& reason() const {
+            return m_reason;
+        }
+
+    private:
+        std::string m_reason;
     };
 
 public:
@@ -119,6 +138,18 @@ private:
             const std::string &key, qore_type_t valueType,
             bool mandatory = false);
 
+    /**
+     * Returns the value of @p key in @p hash after checking its type.
+     * @return the value, or no value if @p key is not in @p hash
+     * @throws InvalidHash in case that the value is mandatory but not presented
+     *         in the hash or type of the value is not @p valueType.
+     * @note a string of up to 6 bytes held by compiled code has no string node (qore#8657), so a string value is
+     *       read with QoreStringValueHelper, never with get<QoreStringNode>()
+     */
+    static QoreValue getValue(
+            const QoreHashNode *hash, const std::string &key,
+            qore_type_t valueType, bool mandatory = false);
+
 public:
     /// xml document version as a string
     std::string m_docVersion;
@@ -139,16 +170,12 @@ void MakeXmlOpts::parseValue(
         T &output, const QoreHashNode *hash,
         const std::string &key, qore_type_t valueType,
         bool mandatory) {
-    assert(hash);
-    bool exists = false;
-    auto value = hash->getKeyValueExistence(key.c_str(), exists);
-    if (!exists) {
-        if (mandatory)
-            throw InvalidHash(key);
+    static_assert(!std::is_same<typename std::remove_cv<typename std::remove_pointer<T>::type>::type,
+        QoreStringNode>::value, "a string value has no node if it is a short string (qore#8657); use getValue() and "
+        "QoreStringValueHelper");
+    QoreValue value = getValue(hash, key, valueType, mandatory);
+    if (value.isNothing())
         return;
-    }
-    if (value.getType() != valueType)
-        throw InvalidHash(key);
     output = value.get<typename std::remove_pointer<T>::type>();
 }
 

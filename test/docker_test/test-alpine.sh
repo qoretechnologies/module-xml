@@ -54,7 +54,9 @@ echo && echo "-- building module-xml --"
 export MODULE_BUILD_DIR=${MODULE_SRC_DIR}/build-debug
 mkdir -p ${MODULE_BUILD_DIR}
 cd ${MODULE_BUILD_DIR}
-cmake .. -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX}
+# the Alpine job builds the fallback that writes floats with a Qore library without q_concat_float_g(), which the
+# Ubuntu jobs do not use, so that xml-numeric-locale.qtest checks its exact text too (qore#8649)
+cmake .. -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX} -DQORE_XML_FLOAT_FALLBACK=ON
 make -j${MAKE_JOBS}
 make install
 
@@ -82,6 +84,10 @@ fi
 
 # the parallel test runner itself (about 7 s)
 ${MODULE_SRC_DIR}/test/docker_test/test-run-qtests.sh
+# the report checks and results of the valgrind runner, with each awk the image has (about 2 s each), as root and as
+# the test user, as the check of a report without read permission runs only for a user other than root
+${MODULE_SRC_DIR}/test/docker_test/test-run-valgrind-qtests.sh
+gosu qore:qore ${MODULE_SRC_DIR}/test/docker_test/test-run-valgrind-qtests.sh
 # the tree-already-tested check of develop pipelines (about 4 s)
 ${MODULE_SRC_DIR}/test/docker_test/test-tree-already-tested.sh
 python3 "$MODULE_SRC_DIR/test/test_connection_option_labels.py"
