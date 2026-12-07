@@ -41,9 +41,7 @@ public:
    DLLLOCAL QoreXmlDocData(const QoreString &xml, ExceptionSink* xsink) : QoreXmlDoc(xml, xsink) {
    }
    // HTML constructor — uses libxml2's lenient HTML parser via QoreXmlDoc
-   DLLLOCAL QoreXmlDocData(const QoreString& html, QoreXmlDocHtmlTag tag,
-           const char* encoding = 0)
-       : QoreXmlDoc(html, tag, encoding) {
+   DLLLOCAL QoreXmlDocData(const QoreString& html, QoreXmlDocHtmlTag tag) : QoreXmlDoc(html, tag) {
    }
    DLLLOCAL QoreXmlDocData(const QoreXmlDocData &orig) : QoreXmlDoc(orig) {
    }

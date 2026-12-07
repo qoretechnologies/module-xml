@@ -79,9 +79,11 @@ DLLLOCAL xmlParserErrors qore_xml_document_resource_loader(void* data, const cha
 // HTML_PARSE_NOBLANKS: drop ignorable whitespace text nodes
 // HTML_PARSE_NONET: never fetch external entities (security — prevents
 // SSRF via DTD/external resource loading during parsing)
+// HTML_PARSE_IGNORE_ENC: ignore the encoding that a <meta> element names: the
+// text is in the encoding of the string that it is given in (qore#8740)
 #define QORE_HTML_PARSER_OPTIONS \
     (HTML_PARSE_RECOVER | HTML_PARSE_NOERROR | HTML_PARSE_NOWARNING \
-     | HTML_PARSE_NOBLANKS | HTML_PARSE_NONET)
+     | HTML_PARSE_NOBLANKS | HTML_PARSE_NONET | HTML_PARSE_IGNORE_ENC)
 
 DLLLOCAL QoreStringNode *doString(xmlChar *str);
 class QoreXmlNodeData;
@@ -92,6 +94,60 @@ DLLLOCAL QoreXmlNodeData *doNode(xmlNodePtr p, QoreXmlDocData *doc);
 // path can be selected at the type level rather than via a runtime bool flag.
 struct QoreXmlDocHtmlTag {};
 constexpr QoreXmlDocHtmlTag QoreXmlDocHtml{};
+
+//! a string converted to UTF-8, which libxml2 reads text and names in
+/** a string in the generic "UTF-16" encoding is converted in the byte order of its byte order mark (big-endian
+    without one), after the byte order mark, since Qore's conversion of the generic "UTF-16" encoding reads it as
+    big-endian whatever the byte order mark says (qore#8686); a string in any other encoding is converted by Qore
+
+    raises an exception and holds no string if the string cannot be converted
+*/
+class QoreXmlUtf8String {
+public:
+   DLLLOCAL QoreXmlUtf8String(const QoreString& str, ExceptionSink* xsink) {
+      const QoreString* text = &str;
+      if (str.getEncoding() == QCS_UTF16) {
+         const char* buf = str.getBuffer();
+         size_t size = str.size();
+         const QoreEncoding* order = QCS_UTF16BE;
+         if (size >= 2) {
+            unsigned char b0 = static_cast<unsigned char>(buf[0]);
+            unsigned char b1 = static_cast<unsigned char>(buf[1]);
+            if (b0 == 0xfe && b1 == 0xff) {
+               buf += 2;
+               size -= 2;
+            } else if (b0 == 0xff && b1 == 0xfe) {
+               order = QCS_UTF16LE;
+               buf += 2;
+               size -= 2;
+            }
+         }
+         explicit_order.reset(new QoreString(buf, size, order));
+         text = explicit_order.get();
+      }
+      utf8.set(text, QCS_UTF8, xsink);
+   }
+
+   //! returns false if the string could not be converted (an exception was raised)
+   DLLLOCAL operator bool() const {
+      return static_cast<bool>(utf8);
+   }
+
+   //! returns the string in UTF-8
+   DLLLOCAL const QoreString* operator->() {
+      return *utf8;
+   }
+
+   //! returns the string in UTF-8
+   DLLLOCAL const QoreString* operator*() {
+      return *utf8;
+   }
+
+private:
+   // the text of a generic "UTF-16" string in an explicit byte order; declared before utf8, which may refer to it
+   std::unique_ptr<QoreString> explicit_order;
+   TempEncodingHelper utf8;
+};
 
 class QoreXmlDoc {
 private:
@@ -138,28 +194,7 @@ private:
          return;
       }
       ptr = nullptr;
-      const QoreString* text = &xml;
-      std::unique_ptr<QoreString> explicit_order;
-      if (enc == QCS_UTF16) {
-         const char* buf = xml.getBuffer();
-         size_t size = xml.size();
-         const QoreEncoding* order = QCS_UTF16BE;
-         if (size >= 2) {
-            unsigned char b0 = static_cast<unsigned char>(buf[0]);
-            unsigned char b1 = static_cast<unsigned char>(buf[1]);
-            if (b0 == 0xfe && b1 == 0xff) {
-               buf += 2;
-               size -= 2;
-            } else if (b0 == 0xff && b1 == 0xfe) {
-               order = QCS_UTF16LE;
-               buf += 2;
-               size -= 2;
-            }
-         }
-         explicit_order.reset(new QoreString(buf, size, order));
-         text = explicit_order.get();
-      }
-      TempEncodingHelper utf8(*text, QCS_UTF8, xsink);
+      QoreXmlUtf8String utf8(xml, xsink);
       if (!utf8) {
          return;
       }
@@ -182,10 +217,12 @@ public:
       init(*xml, xsink);
    }
    // HTML constructor — tag-dispatched to avoid colliding with the XML overloads
-   DLLLOCAL QoreXmlDoc(const QoreString& html, QoreXmlDocHtmlTag,
-           const char* encoding = 0) {
-      initHtml(html.getBuffer(), html.strlen(),
-               encoding ? encoding : html.getEncoding()->getCode());
+   /* the text is parsed in the encoding of the string, which must be ASCII-compatible (parse_html() gives it in
+      UTF-8); a <meta> element that names another encoding is ignored (qore#8740)
+   */
+   DLLLOCAL QoreXmlDoc(const QoreString& html, QoreXmlDocHtmlTag) {
+      assert(html.getEncoding()->isAsciiCompat());
+      initHtml(html.getBuffer(), html.strlen(), html.getEncoding()->getCode());
    }
    DLLLOCAL QoreXmlDoc(const QoreXmlDoc &orig) {
       ptr = orig.ptr ? xmlCopyDoc(orig.ptr, 1) : 0;
@@ -204,17 +241,34 @@ public:
    DLLLOCAL xmlDocPtr getDocPtr() const {
       return ptr;
    }
+   //! returns the encoding that toString() writes the document in
+   /** the document's encoding, which is the encoding of the text that it was parsed from (libxml2 is given the
+       encoding of the string, which overrides the XML declaration; text in an encoding that is not ASCII-compatible is
+       parsed as UTF-8), or UTF-8 if the document has none or its encoding is not ASCII-compatible (qore#8683)
+   */
+   DLLLOCAL const QoreEncoding* getOutputEncoding() const {
+      if (!ptr->encoding) {
+         return QCS_UTF8;
+      }
+      const QoreEncoding* enc = QEM.findCreate(reinterpret_cast<const char*>(ptr->encoding));
+      return enc->isAsciiCompat() ? enc : QCS_UTF8;
+   }
+
+   //! returns the document as a string in the encoding of the document, with an XML declaration that names it
+   /** libxml2 writes the document and its XML declaration in the encoding that it is given, so the string is labeled
+       with the encoding of its bytes (qore#8683: the text was labeled as UTF-8 in any encoding)
+   */
    DLLLOCAL QoreStringNode *toString(ExceptionSink *xsink) {
-      xmlChar *x;
-      int len;
-      xmlDocDumpMemory(ptr, &x, &len);
+      const QoreEncoding* enc = getOutputEncoding();
+      xmlChar *x = nullptr;
+      int len = 0;
+      xmlDocDumpMemoryEnc(ptr, &x, &len, enc->getCode());
       if (!x) {
          xsink->raiseException("XML-DOC-TOSTRING-ERROR", "an error occured converting the XmlDoc object to an XML string");
          return 0;
       }
-      QoreStringNode *rv = new QoreStringNode((const char *)x, QCS_UTF8);
-      xmlFree(x);
-      return rv;
+      std::unique_ptr<xmlChar, void (*)(void*)> holder(x, xmlFree);
+      return new QoreStringNode(reinterpret_cast<const char*>(x), static_cast<size_t>(len), enc);
    }
 
    DLLLOCAL int validateRelaxNG(const char *rng, int size, ExceptionSink *xsink);

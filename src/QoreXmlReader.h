@@ -97,7 +97,8 @@ protected:
             return;
         if (*(xr->xs))
             return;
-        QoreStringNode* desc = new QoreStringNode(msg);
+        // libxml2 gives its messages in UTF-8; they can quote names and text from the document (qore#8683)
+        QoreStringNode* desc = new QoreStringNode(msg, QCS_UTF8);
         desc->chomp();
         xr->xs->raiseException("PARSE-XML-EXCEPTION", desc);
     }
