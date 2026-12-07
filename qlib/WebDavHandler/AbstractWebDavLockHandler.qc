@@ -91,7 +91,8 @@ public class AbstractWebDavLockHandler {
     abstract cleanExpired();
 
     #! Generate a new unique lock token
-    /** @return a unique lock token URI in the format "urn:uuid:..."
+    /** @return a unique lock token URI in the format "urn:uuid:...", or "urn:qore:..." with a random string when
+        the uuid module is not available
     */
     string generateLockToken() {
 %ifndef NO_UUID
