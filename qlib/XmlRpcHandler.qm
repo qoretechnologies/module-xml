@@ -115,9 +115,10 @@ http.waitStop();
       raised an error that replaced the fault response
     - request bodies exceeding the server's maximum request body size are rejected by HttpServer with status 413
       over HTTP/1.1, HTTP/2 and HTTP/3 before the handler runs
-    - a request whose \c Accept-Charset value selects no encoding that %Qore can convert to, or one whose name is
-      not an XML encoding name, is answered in UTF-8; such a request was answered with an internal error instead of an XML-RPC
-      response or fault (<a href="https://github.com/qoretechnologies/qore/issues/8663">qore#8663</a>)
+    - a response encoding (the \c response-encoding of the request context, or the default encoding) that %Qore
+      cannot convert to, or whose name is not an XML encoding name, is replaced by UTF-8, and a response or fault whose characters the encoding cannot hold writes them as character
+      references; such a response was replaced by an internal error instead of an XML-RPC response or fault
+      (<a href="https://github.com/qoretechnologies/qore/issues/8663">qore#8663</a>)
     - updated @ref XmlRpcHandler::XmlRpcHandler::Version "XmlRpcHandler::Version" to \c "1.1.1"; it still reported
       \c "1.0"
 
@@ -333,17 +334,17 @@ without the values that are or hold an object or code (its \c function only as t
             call_function_args(logc ? logc : cx.logfunc, msg);
         }
 
-        #! returns the encoding to write the response in for the encoding the client accepts
-        /** The encoding comes from the request's \c Accept-Charset header or from the default encoding; a name that
-            does not select an encoding that %Qore can convert to, or whose canonical name is not an XML encoding
-            name, cannot be used for the response, and UTF-8 is used instead, as RFC 9110 section 12.5.2 allows
-            (qore#8663)
+        #! returns the encoding to write the response in, or @ref nothing "NOTHING" if UTF-8 must be used instead
+        /** The encoding comes from the request context (\c response-encoding, which HttpServer sets from the
+            request's \c Accept-Charset header) or from the default encoding.  A name that does not select an encoding
+            that %Qore can write the XML markup in, or whose canonical name is not an XML encoding name, cannot be
+            used for the response, and UTF-8 is used instead, as RFC 9110 section 12.5.2 allows (qore#8663).
 
-            The name comes from the client, so it is looked up with
+            The name can come from the client, so it is looked up with
             @ref Qore::get_known_encoding() "get_known_encoding()", which does not register names that %Qore does not
             know.
         */
-        private static string getResponseEncoding(string enc) {
+        private static *string getResponseEncoding(string enc) {
             *string code;
             try {
                 code = get_known_encoding(enc);
@@ -354,12 +355,13 @@ without the values that are or hold an object or code (its \c function only as t
                 }
             }
             if (!exists code || !is_xml_encoding_name(code)) {
-                return "UTF-8";
+                return;
             }
-            # a registered name can select an encoding that iconv cannot convert to
+            # a registered name can select an encoding that iconv cannot convert to; the encoding must hold the
+            # characters of the markup, which include those of a character reference
             try {
                 # every encoding writes at least one byte for a character
-                if (convert_encoding("x", code).size()) {
+                if (convert_encoding("<?xml version=\"1.0\"?></>&#;0123456789", code).size()) {
                     return code;
                 }
             } catch (hash<ExceptionInfo> ex) {
@@ -367,7 +369,32 @@ without the values that are or hold an object or code (its \c function only as t
                     rethrow;
                 }
             }
-            return "UTF-8";
+        }
+
+        #! builds an XML-RPC response or fault in the response encoding
+        /** Characters that the encoding cannot hold are written as character references (qore#8663); as the encoding
+            holds the characters of the markup (see getResponseEncoding()), every character can be written in it
+        */
+        private static string buildXml(code<string(int)> build) {
+            try {
+                return build(0);
+            } catch (hash<ExceptionInfo> ex) {
+                if (ex.err != "ENCODING-CONVERSION-ERROR") {
+                    rethrow;
+                }
+            }
+            return build(XGF_USE_NUMERIC_REFS);
+        }
+
+        #! returns an XML response that is written in UTF-8 instead of the response encoding
+        /** HttpServer labels a string body with the response encoding of its own request context, which the handler
+            does not change; the body is returned as binary data with its own label, so that it is sent as written
+            (qore#8663)
+        */
+        private static hash<auto> utf8Response(hash<auto> rv) {
+            rv.hdr."Content-Type" = MimeTypeXml + ";charset=UTF-8";
+            rv.body = binary(rv.body);
+            return rv;
         }
 
         # an exception can carry characters that XML cannot contain, which make_xmlrpc_fault() refuses; keep the
@@ -439,7 +466,9 @@ without the values that are or hold an object or code (its \c function only as t
                 rethrow;
             }
 
-            hash<auto> h.body = make_xmlrpc_response(rv, 0, cx."response-encoding");
+            hash<auto> h.body = buildXml(string sub (int flags) {
+                return make_xmlrpc_response(rv, flags, cx."response-encoding");
+            });
             return h;
         }
 
@@ -447,7 +476,10 @@ without the values that are or hold an object or code (its \c function only as t
         # don't reimplement this method; fix/enhance it in the module
         final hash handleRequest(hash cx, hash hdr, *data body) {
             #printf("xmlrpc handler context=%y hdr=%y body=%y\n", cx, hdr, body);
-            cx."response-encoding" = getResponseEncoding(cx."response-encoding" ?? get_default_encoding());
+            # a response written in UTF-8 instead of the response encoding labels itself (see utf8Response())
+            *string enc = getResponseEncoding(cx."response-encoding" ?? get_default_encoding());
+            bool utf8 = !exists enc;
+            cx."response-encoding" = enc ?? "UTF-8";
 
             hash xmlrpc;
 
@@ -504,19 +536,24 @@ without the values that are or hold an object or code (its \c function only as t
                 catch (hash<ExceptionInfo> ex) {
                     log(cx, get_exception_string(ex));
                     log(cx, "error parsing XML-RPC string: %s", body);
-                    return (
+                    hash<auto> rv = {
                         "code": 200,
                         "errlog": sprintf("%s: %s", ex.err, ex.desc),
-                        "hdr": ( "Content-Type" : MimeTypeXml ),
-                        "body": make_xmlrpc_fault(XMLRPC_INVALID_XML, faultText(ex.err), 0, cx."response-encoding"),
-                    );
+                        "hdr": {"Content-Type": MimeTypeXml},
+                        "body": buildXml(string sub (int flags) {
+                            return make_xmlrpc_fault(XMLRPC_INVALID_XML, faultText(ex.err), flags,
+                                cx."response-encoding");
+                        }),
+                    };
+                    return utf8 ? utf8Response(rv) : rv;
                 }
             }
             try {
                 cx.method = xmlrpc.methodName;
                 auto rh = callMethod(cx, xmlrpc.params);
                 #printf("method=%s args=%n\nans=%N\n", xmlrpc.methodName, xmlrpc.params, rh);flush();
-                return ( "code" : 200, "hdr" : ( "Content-Type" : MimeTypeXml ) ) + rh;
+                hash<auto> rv = {"code": 200, "hdr": {"Content-Type": MimeTypeXml}} + rh;
+                return utf8 ? utf8Response(rv) : rv;
             }
             catch (hash<ExceptionInfo> ex) {
                 #log(cx, getExceptionString(ex));
@@ -528,12 +565,15 @@ without the values that are or hold an object or code (its \c function only as t
                     ? sprintf("%s: %s", ex.err, ex.desc)
                     : get_exception_string(ex);
 
-                return (
+                hash<auto> rv = {
                     "code": 200,
                     "errlog": str,
-                    "hdr": ("Content-Type": MimeTypeXml),
-                    "body": make_xmlrpc_fault(int(ex.arg), faultText(str), 0, cx."response-encoding"),
-                );
+                    "hdr": {"Content-Type": MimeTypeXml},
+                    "body": buildXml(string sub (int flags) {
+                        return make_xmlrpc_fault(int(ex.arg), faultText(str), flags, cx."response-encoding");
+                    }),
+                };
+                return utf8 ? utf8Response(rv) : rv;
             }
         }
         #! @endcond
