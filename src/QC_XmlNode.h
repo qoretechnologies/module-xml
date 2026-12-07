@@ -248,7 +248,8 @@ public:
       return doString(xmlNodeGetLang(ptr));
    }
    DLLLOCAL QoreStringNode *getName() {
-      return ptr->name ? new QoreStringNode((const char *)ptr->name) : 0;
+      // libxml2 holds names in UTF-8 (qore#8683)
+      return ptr->name ? new QoreStringNode((const char *)ptr->name, QCS_UTF8) : 0;
    }
    DLLLOCAL int getSpacePreserve() {
       return xmlNodeGetSpacePreserve(ptr);
