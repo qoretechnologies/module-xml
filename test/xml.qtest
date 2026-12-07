@@ -1325,6 +1325,10 @@ class XmlTest inherits QUnit::Test {
         foreach hash<auto> i in (expected.pairIterator()) {
             assertTrue(i.value =~ /^UTF-8:/, i.key + " in this process: " + i.value);
         }
+        assertEq("UTF-8:" + binary("1.0").toHex(), expected."XmlDoc::getVersion()", "XmlDoc::getVersion()");
+        # the message holds the names in UTF-8
+        assertTrue(expected."XmlReader parse error".find(binary("aé").toHex()) > 0,
+            "XmlReader parse error: " + expected."XmlReader parse error");
 
         string cmd = sprintf("%s=1 %s --charset=ISO-8859-1 %s 2>&1", LabelsChildVar, XmlTest::shellQuote(qoreBinary()),
             XmlTest::shellQuote(get_script_path()));
@@ -1356,6 +1360,15 @@ class XmlTest inherits QUnit::Test {
                 checkHtmlDocument(parse_html(html, hint), input.text, label);
             }
         }
+        # a string in the generic "UTF-16" encoding is read in the byte order of its byte order mark (qore#8686:
+        # Qore's own conversion reads it as big-endian whatever the byte order mark says)
+        foreach binary bom in (<fffe>, <feff>) {
+            string html = genericUtf16("<html><body><p>xé中</p></body></html>", bom);
+            foreach *string hint in (NOTHING, "UTF-16", "UTF-16BE") {
+                string label = sprintf("generic UTF-16 with a %s byte order mark, hint %y", bom.toHex(), hint);
+                checkHtmlDocument(parse_html(html, hint), "xé中", label);
+            }
+        }
         # a <meta> element that names another encoding does not change how the string is decoded either (libxml2
         # ignores it once the module passes an encoding; this guards that the module always does)
         foreach string meta in ("<meta charset=\"ISO-8859-1\">",
@@ -1376,11 +1389,20 @@ class XmlTest inherits QUnit::Test {
         assertEq("a�b", nodes[0].getContent(), "invalid UTF-8: content");
     }
 
+    #! returns the text in the generic "UTF-16" encoding: the byte order mark given, then the text in its byte order
+    static string genericUtf16(string text, binary bom) {
+        string order = (bom == <fffe>) ? "UTF-16LE" : "UTF-16BE";
+        return force_encoding((bom + binary(convert_encoding(text, order))).toString(), "UTF-16");
+    }
+
     # asserts that a document from parse_html() holds the text given in its only <p> element and that toString()
     # gives it in UTF-8 with a UTF-8 declaration
     private checkHtmlDocument(XmlDoc doc, string text, string label) {
         list<auto> nodes = doc.evalXPath("//p");
         assertEq(1, nodes.size(), label + ": <p> elements");
+        # an HTML document has no XML version
+        assertEq("", doc.getVersion(), label + ": getVersion()");
+        assertEq("UTF-8", doc.getVersion().encoding(), label + ": getVersion() encoding");
         assertEq(text, nodes[0].getContent(), label + ": content");
         string str = doc.toString();
         assertEq("UTF-8", str.encoding(), label + ": toString() encoding");
@@ -1475,7 +1497,18 @@ hash<auto> sub xml(string enc) {
             "XmlNode::getLang()": show(b.getLang()),
             "XmlNode::getXML()": show(b.getXML()),
             "XmlDoc::toString()": show(doc.toString()),
+            "XmlDoc::getVersion()": show(doc.getVersion()),
         };
+        # libxml2's message quotes the non-ASCII names of the mismatched tags
+        *string error;
+        try {
+            XmlReader bad("<aé></bé>");
+            while (bad.read()) {
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            error = ex.desc;
+        }
+        r."XmlReader parse error" = show(error);
         XmlReader reader(LabelsXml);
         while (reader.read()) {
             if (reader.name() == "bé") {
@@ -1497,8 +1530,22 @@ hash<auto> sub xml(string enc) {
     # qore#8683: names and XPath expressions are converted to UTF-8, which libxml2 compares them in
     utf8ArgumentsTestCase() {
         XmlDoc doc(LabelsXml);
-        foreach string enc in ("UTF-8", "ISO-8859-1", "UTF-16LE") {
-            code c = string sub (string str) { return convert_encoding(str, enc); };
+        hash<string, code> converters = {
+            "UTF-8": string sub (string str) { return str; },
+            "ISO-8859-1": string sub (string str) { return convert_encoding(str, "ISO-8859-1"); },
+            "UTF-16LE": string sub (string str) { return convert_encoding(str, "UTF-16LE"); },
+            "UTF-16BE": string sub (string str) { return convert_encoding(str, "UTF-16BE"); },
+            # the generic "UTF-16" encoding in the byte order of its byte order mark (qore#8686)
+            "UTF-16 with a little-endian byte order mark": string sub (string str) {
+                return XmlTest::genericUtf16(str, <fffe>);
+            },
+            "UTF-16 with a big-endian byte order mark": string sub (string str) {
+                return XmlTest::genericUtf16(str, <feff>);
+            },
+        };
+        foreach hash<auto> i in (converters.pairIterator()) {
+            string enc = i.key;
+            code c = i.value;
             list<auto> nodes = doc.evalXPath(c("//bé"));
             assertEq(1, nodes.size(), enc + " evalXPath()");
             XmlNode b = nodes[0];
@@ -1520,6 +1567,17 @@ hash<auto> sub xml(string enc) {
             assertTrue(reader.moveToAttributeNs(c("cé"), c("urn:e")), enc + " XmlReader::moveToAttributeNs()");
             assertEq("wé", reader.value(), enc + " XmlReader::moveToAttributeNs() value");
             assertFalse(reader.moveToAttribute(c("aè")), enc + " XmlReader::moveToAttribute() of a missing attribute");
+
+            # a prefix that is not ASCII, which is compared in UTF-8 only once it is converted
+            XmlReader ns_reader("<r xmlns:né=\"urn:f\" xmlns:n=\"urn:g\"><né:b/></r>");
+            while (ns_reader.read()) {
+                if (ns_reader.name() == "né:b") {
+                    break;
+                }
+            }
+            assertEq("urn:f", ns_reader.lookupNamespace(c("né")), enc + " XmlReader::lookupNamespace() non-ASCII");
+            assertEq("urn:g", ns_reader.lookupNamespace(c("n")), enc + " XmlReader::lookupNamespace() ASCII");
+            assertEq(NOTHING, ns_reader.lookupNamespace(c("nè")), enc + " XmlReader::lookupNamespace() missing");
         }
 
         # a string that cannot be converted to UTF-8: an unpaired surrogate

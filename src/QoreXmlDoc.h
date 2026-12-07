@@ -95,6 +95,60 @@ DLLLOCAL QoreXmlNodeData *doNode(xmlNodePtr p, QoreXmlDocData *doc);
 struct QoreXmlDocHtmlTag {};
 constexpr QoreXmlDocHtmlTag QoreXmlDocHtml{};
 
+//! a string converted to UTF-8, which libxml2 reads text and names in
+/** a string in the generic "UTF-16" encoding is converted in the byte order of its byte order mark (big-endian
+    without one), after the byte order mark, since Qore's conversion of the generic "UTF-16" encoding reads it as
+    big-endian whatever the byte order mark says (qore#8686); a string in any other encoding is converted by Qore
+
+    raises an exception and holds no string if the string cannot be converted
+*/
+class QoreXmlUtf8String {
+public:
+   DLLLOCAL QoreXmlUtf8String(const QoreString& str, ExceptionSink* xsink) {
+      const QoreString* text = &str;
+      if (str.getEncoding() == QCS_UTF16) {
+         const char* buf = str.getBuffer();
+         size_t size = str.size();
+         const QoreEncoding* order = QCS_UTF16BE;
+         if (size >= 2) {
+            unsigned char b0 = static_cast<unsigned char>(buf[0]);
+            unsigned char b1 = static_cast<unsigned char>(buf[1]);
+            if (b0 == 0xfe && b1 == 0xff) {
+               buf += 2;
+               size -= 2;
+            } else if (b0 == 0xff && b1 == 0xfe) {
+               order = QCS_UTF16LE;
+               buf += 2;
+               size -= 2;
+            }
+         }
+         explicit_order.reset(new QoreString(buf, size, order));
+         text = explicit_order.get();
+      }
+      utf8.set(text, QCS_UTF8, xsink);
+   }
+
+   //! returns false if the string could not be converted (an exception was raised)
+   DLLLOCAL operator bool() const {
+      return static_cast<bool>(utf8);
+   }
+
+   //! returns the string in UTF-8
+   DLLLOCAL const QoreString* operator->() {
+      return *utf8;
+   }
+
+   //! returns the string in UTF-8
+   DLLLOCAL const QoreString* operator*() {
+      return *utf8;
+   }
+
+private:
+   // the text of a generic "UTF-16" string in an explicit byte order; declared before utf8, which may refer to it
+   std::unique_ptr<QoreString> explicit_order;
+   TempEncodingHelper utf8;
+};
+
 class QoreXmlDoc {
 private:
    DLLLOCAL void init(const char *buf, int size, const char *encoding = 0) {
@@ -140,28 +194,7 @@ private:
          return;
       }
       ptr = nullptr;
-      const QoreString* text = &xml;
-      std::unique_ptr<QoreString> explicit_order;
-      if (enc == QCS_UTF16) {
-         const char* buf = xml.getBuffer();
-         size_t size = xml.size();
-         const QoreEncoding* order = QCS_UTF16BE;
-         if (size >= 2) {
-            unsigned char b0 = static_cast<unsigned char>(buf[0]);
-            unsigned char b1 = static_cast<unsigned char>(buf[1]);
-            if (b0 == 0xfe && b1 == 0xff) {
-               buf += 2;
-               size -= 2;
-            } else if (b0 == 0xff && b1 == 0xfe) {
-               order = QCS_UTF16LE;
-               buf += 2;
-               size -= 2;
-            }
-         }
-         explicit_order.reset(new QoreString(buf, size, order));
-         text = explicit_order.get();
-      }
-      TempEncodingHelper utf8(*text, QCS_UTF8, xsink);
+      QoreXmlUtf8String utf8(xml, xsink);
       if (!utf8) {
          return;
       }
