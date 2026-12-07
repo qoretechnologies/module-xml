@@ -7,6 +7,7 @@
 %requires xml
 %requires ../qlib/XmlRpcHandler.qm
 %requires HttpServer
+%requires Mime
 %requires QUnit
 
 %exec-class XmlRpcHandlerTest
@@ -17,6 +18,44 @@ class MyXmlRpcHandler inherits XmlRpcHandler {
 
     hash testCallMethod(hash cx, auto params) {
         return callMethod(cx, params);
+    }
+}
+
+# an HTTP server with an XmlRpcHandler, whose responses are read as the bytes sent
+class XmlRpcTestServer inherits HttpServer {
+    private {
+        int port;
+    }
+
+    constructor(XmlRpcHandler handler) : HttpServer() {
+        setHandler("xmlrpc", "", MimeTypeXmlRpc, handler);
+        port = addListener(<HttpListenerOptionInfo>{"node": "localhost", "service": 0}).port;
+    }
+
+    #! posts a call without arguments and returns the status, the charset of the response (if labeled) and its bytes
+    hash<auto> post(string method, string accept_charset) {
+        string call = sprintf("<?xml version=\"1.0\"?><methodCall><methodName>%s</methodName><params/>"
+            "</methodCall>", method);
+        Socket s();
+        s.connect(sprintf("localhost:%d", port), 10s);
+        on_exit s.close();
+        s.send(sprintf("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/xml\r\nAccept-Charset: %s\r\n"
+            "Content-Length: %d\r\nConnection: close\r\n\r\n%s", accept_charset, call.size(), call));
+        # recvBinary(-1) returns the data available; the socket is closed when the server's close is read, which
+        # can come with the last data, so it is read while it is open
+        binary response = binary();
+        while (s.isOpen()) {
+            response += s.recvBinary(-1, 10s);
+        }
+        # the header block is ASCII
+        string text = response.toString("ISO-8859-1");
+        int end = text.find("\r\n\r\n");
+        string head = text.substr(0, end);
+        return {
+            "code": (head =~ x/^HTTP\/1\.1 ([0-9]+)/)[0].toInt(),
+            "charset": (head =~ x/\r\nContent-Type:[^\r]*charset=([^;\r ]+)/i)[0],
+            "body": response.substr(end + 4),
+        };
     }
 }
 
@@ -36,6 +75,8 @@ class XmlRpcHandlerTest inherits QUnit::Test {
         addTestCase("base test", \testXmlRpcHandler());
         addTestCase("request content types", \testContentTypes());
         addTestCase("fault text that XML cannot contain", \testFaultText());
+        addTestCase("response encoding from Accept-Charset", \testResponseEncoding());
+        addTestCase("response encoding over HTTP", \testResponseEncodingOverHttp());
 
         # Return for compatibility with test harness that checks return value.
         set_return_value(main());
@@ -62,6 +103,183 @@ class XmlRpcHandlerTest inherits QUnit::Test {
         assertEq(200, response.code);
         hash<auto> fault = parse_xmlrpc_response(response.body).fault;
         assertEq("APP-ERROR: bad value \"a\\u{0000}b\\u{0001}\"", fault.faultString);
+    }
+
+    # the encoding taken from Accept-Charset is used only when the response can be written in it; otherwise the
+    # response and faults are written in UTF-8, as binary data labeled with its charset (qore#8663)
+    testResponseEncoding() {
+        list<auto> methods = Methods + (
+            {"name": "^fail$", "text": "fail", "function": sub () { throw "APP-ERROR", "failed"; }, "help": "fails"},
+            {"name": "^euro$", "text": "euro", "function": string sub () { return "\u20ac"; }, "help": "euro"},
+            {"name": "^mixed$", "text": "mixed", "function": string sub () { return "\u00e9\u20ac"; },
+                "help": "a character that ISO-8859-1 holds and one that it does not"},
+            {"name": "^eurofail$", "text": "eurofail", "function": sub () { throw "APP-ERROR", "\u20ac failed"; },
+                "help": "fails with a euro sign"},
+        );
+        MyXmlRpcHandler handler(new PermissiveAuthenticator(), methods);
+        string call = '<?xml version="1.0"?><methodCall><methodName>example</methodName><params><param><value>'
+            "<string>\u00e9</string>" '</value></param></params></methodCall>';
+        string fail_call = '<?xml version="1.0"?><methodCall><methodName>fail</methodName><params/></methodCall>';
+        string bad_call = '<?xml version="1.0"?><methodCall><methodName>';
+        hash<auto> hdr = {"method": "POST", "content-type": "text/xml"};
+
+        # registered names: one that is not an XML encoding name, and one that iconv cannot convert to
+        assertEq("ISO-8859-1//TRANSLIT", force_encoding("", "ISO-8859-1//TRANSLIT").encoding());
+        assertEq("ISO-8859-1//TRANSLIT", get_known_encoding("ISO-8859-1//TRANSLIT"));
+        string unconvertible = sprintf("X-XMLRPC-BOGUS-%d", getpid());
+        assertEq(unconvertible, force_encoding("", unconvertible).encoding());
+        assertEq(unconvertible, get_known_encoding(unconvertible));
+        assertThrows("ENCODING-CONVERSION-ERROR", \convert_encoding(), ("x", unconvertible));
+
+        # names that select no encoding that can be used
+        foreach string enc in ("ISO-8859-1//TRANSLIT", unconvertible, "UTF-8\"?><x/><?y", "UTF 8", "*", "",
+                "X-NO-SUCH.ENC_1", "UTF-8" + chr(0)) {
+            string label = sprintf("%y", enc);
+            hash<auto> response = handler.handleRequest({"response-encoding": enc}, hdr, call);
+            assertEq(200, response.code, label);
+            string body = getUtf8Body(response, label);
+            assertTrue(body.equalPartial("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"), label);
+            assertEq("\u00e9", parse_xmlrpc_response(body).params, label);
+
+            response = handler.handleRequest({"response-encoding": enc}, hdr, fail_call);
+            assertEq(200, response.code, label);
+            assertEq("APP-ERROR: failed", parse_xmlrpc_response(getUtf8Body(response, label)).fault.faultString,
+                label);
+
+            response = handler.handleRequest({"response-encoding": enc}, hdr, bad_call);
+            assertEq(200, response.code, label);
+            assertTrue(exists parse_xmlrpc_response(getUtf8Body(response, label)).fault.faultString, label);
+        }
+
+        # an encoding that can be used is kept, also one that does not write the markup as ASCII, which a reader
+        # detects or reads with the charset of the response (qore#8672); "IBM037" (EBCDIC) is registered here, as a
+        # name that the client sends is not, and only where iconv converts to it; "UTF-7" also only where iconv
+        # converts to it (musl's iconv does not)
+        list<string> kept = ("ISO-8859-1", "utf-8", "UTF-16LE", "UTF-16", "UTF-32");
+        if (convertsTo("UTF-7")) {
+            kept += "UTF-7";
+        }
+        bool ebcdic = convertsTo("IBM037");
+        if (ebcdic) {
+            assertEq("IBM037", force_encoding("", "IBM037").encoding());
+            kept += "IBM037";
+        }
+        foreach string enc in (kept) {
+            hash<auto> response = handler.handleRequest({"response-encoding": enc}, hdr, call);
+            assertEq(200, response.code, enc);
+            assertEq(enc.upr(), response.body.encoding().upr(), enc);
+            assertEq("\u00e9", parse_xmlrpc_response(response.body).params, enc);
+
+            response = handler.handleRequest({"response-encoding": enc}, hdr, fail_call);
+            assertEq(enc.upr(), response.body.encoding().upr(), enc);
+            assertEq("APP-ERROR: failed", parse_xmlrpc_response(response.body).fault.faultString, enc);
+        }
+
+        # an alias is answered in the encoding it selects, under its canonical name
+        hash<auto> response = handler.handleRequest({"response-encoding": "latin1"}, hdr, call);
+        assertEq("ISO-8859-1", response.body.encoding());
+        assertTrue(response.body.equalPartial("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>"));
+        assertEq("\u00e9", parse_xmlrpc_response(response.body).params);
+
+        # characters that the encoding cannot hold are written as character references, in the response and in a
+        # fault
+        string euro_call = '<?xml version="1.0"?><methodCall><methodName>euro</methodName><params/></methodCall>';
+        string eurofail_call = '<?xml version="1.0"?><methodCall><methodName>eurofail</methodName><params/>'
+            '</methodCall>';
+        response = handler.handleRequest({"response-encoding": "ISO-8859-1"}, hdr, euro_call);
+        assertEq(200, response.code);
+        assertEq(MimeTypeXml, response.hdr."Content-Type");
+        assertEq("ISO-8859-1", response.body.encoding());
+        assertRegex("&#8364;", response.body);
+        assertEq("\u20ac", parse_xmlrpc_response(response.body).params);
+        response = handler.handleRequest({"response-encoding": "ISO-8859-1"}, hdr, eurofail_call);
+        assertEq(200, response.code);
+        assertEq("ISO-8859-1", response.body.encoding());
+        assertEq("APP-ERROR: \u20ac failed", parse_xmlrpc_response(response.body).fault.faultString);
+        # once a character needs a reference, every non-ASCII character is written as one
+        string mixed_call = '<?xml version="1.0"?><methodCall><methodName>mixed</methodName><params/></methodCall>';
+        response = handler.handleRequest({"response-encoding": "ISO-8859-1"}, hdr, mixed_call);
+        assertEq("ISO-8859-1", response.body.encoding());
+        assertRegex("&#233;&#8364;", response.body);
+        assertEq("\u00e9\u20ac", parse_xmlrpc_response(response.body).params);
+        # characters that it can hold are written as they are
+        response = handler.handleRequest({"response-encoding": "ISO-8859-1"}, hdr, call);
+        assertFalse(response.body =~ /&#/, "no character references");
+        # an encoding that holds every character writes none as a reference
+        response = handler.handleRequest({"response-encoding": "UTF-16"}, hdr, euro_call);
+        assertEq("UTF-16", response.body.encoding());
+        assertFalse(convert_encoding(response.body, "UTF-8") =~ /&#/, "UTF-16: no character references");
+        assertEq("\u20ac", parse_xmlrpc_response(response.body).params);
+        # an encoding that does not write the markup as ASCII writes a character reference in its own characters
+        if (ebcdic) {
+            foreach string c in (euro_call, eurofail_call) {
+                response = handler.handleRequest({"response-encoding": "IBM037"}, hdr, c);
+                assertEq("IBM037", response.body.encoding(), c);
+                assertRegex("&#8364;", convert_encoding(response.body, "UTF-8"), c);
+            }
+            assertEq("\u20ac", parse_xmlrpc_response(handler.handleRequest({"response-encoding": "IBM037"}, hdr,
+                euro_call).body).params);
+        }
+
+        # a name that the client sends is not registered as an encoding
+        string unknown = sprintf("X-XMLRPC-%d.ENC", getpid());
+        response = handler.handleRequest({"response-encoding": unknown}, hdr, call);
+        getUtf8Body(response, unknown);
+        assertNothing(get_known_encoding(unknown));
+
+        # no requested encoding: the default encoding
+        response = handler.handleRequest({}, hdr, call);
+        assertEq(get_default_encoding(), response.body.encoding());
+    }
+
+    # returns True if iconv converts to the encoding
+    private static bool convertsTo(string enc) {
+        try {
+            return convert_encoding("<", enc).size() > 0;
+        } catch (hash<ExceptionInfo> ex) {
+            return False;
+        }
+    }
+
+    # the label, the XML declaration and the bytes that HttpServer sends agree (qore#8663)
+    testResponseEncodingOverHttp() {
+        list<auto> methods = (
+            {"name": "^euro$", "text": "euro", "function": string sub () { return "\u00e9\u20ac"; }, "help": "euro"},
+            {"name": "^eurofail$", "text": "eurofail", "function": sub () { throw "APP-ERROR", "\u20ac failed"; },
+                "help": "fails with a euro sign"},
+        );
+        XmlRpcTestServer srv(new XmlRpcHandler(new PermissiveAuthenticator(), methods));
+        on_exit srv.stop();
+
+        # a registered name that iconv cannot convert to: the handler writes UTF-8
+        string unconvertible = sprintf("X-XMLRPC-HTTP-%d", getpid());
+        assertEq(unconvertible, force_encoding("", unconvertible).encoding());
+        hash<auto> rv = srv.post("euro", unconvertible);
+        assertEq(200, rv.code);
+        assertEq("utf-8", rv.charset);
+        string body = rv.body.toString("UTF-8");
+        assertTrue(body.equalPartial("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"));
+        assertEq("\u00e9\u20ac", parse_xmlrpc_response(body).params);
+
+        # ISO-8859-1 (the default charset of HTTP, so not labeled): characters that it cannot hold are references in
+        # the response and in a fault
+        rv = srv.post("euro", "ISO-8859-1");
+        assertEq(200, rv.code);
+        assertNothing(rv.charset);
+        body = rv.body.toString("ISO-8859-1");
+        assertTrue(body.equalPartial("<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>"));
+        assertRegex("&#233;&#8364;", body);
+        assertEq("\u00e9\u20ac", parse_xmlrpc_response(body).params);
+        rv = srv.post("eurofail", "ISO-8859-1");
+        assertEq(200, rv.code);
+        assertEq("APP-ERROR: \u20ac failed", parse_xmlrpc_response(rv.body.toString("ISO-8859-1")).fault.faultString);
+    }
+
+    #! checks that a response is written in UTF-8 as binary data labeled with its charset, and returns its text
+    private string getUtf8Body(hash<auto> response, string label) {
+        assertEq(MimeTypeXml + ";charset=UTF-8", response.hdr."Content-Type", label);
+        assertEq(Type::Binary, response.body.type(), label);
+        return response.body.toString("UTF-8");
     }
 
     # the media type is compared without its parameters and case-insensitively (RFC 9110 section 8.3.1)
