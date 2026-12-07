@@ -49,6 +49,10 @@ fi
 
 if [ "${MODE}" = "valgrind" ]; then
     apt-get update && DEBIAN_FRONTEND=noninteractive apt-get -y install --no-install-recommends valgrind
+    # valgrind follows the child qore processes of xml-numeric-locale.qtest (see run-valgrind-qtests.sh), whose
+    # results the test checks only with a locale with a decimal comma: as in the qtest mode below, the test fails
+    # instead of skipping without one, so that the check of the children cannot be skipped unnoticed
+    export QORE_XML_REQUIRE_NUMERIC_LOCALE=1
 fi
 
 if [ "${MODE}" = "qtest" ]; then
@@ -98,6 +102,10 @@ fi
 
 # the parallel test runner itself (about 7 s)
 ${MODULE_SRC_DIR}/test/docker_test/test-run-qtests.sh
+# the report checks and results of the valgrind runner, with each awk the image has (about 2 s each), as root and as
+# the test user, as the check of a report without read permission runs only for a user other than root
+${MODULE_SRC_DIR}/test/docker_test/test-run-valgrind-qtests.sh
+gosu qore:qore ${MODULE_SRC_DIR}/test/docker_test/test-run-valgrind-qtests.sh
 # the tree-already-tested check of develop pipelines (about 4 s)
 ${MODULE_SRC_DIR}/test/docker_test/test-tree-already-tested.sh
 python3 "$MODULE_SRC_DIR/test/test_connection_option_labels.py"
