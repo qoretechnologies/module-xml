@@ -1,0 +1,321 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# valgrind: skip - it checks only connection option metadata; loading the native module is covered by the selected tests
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%requires qore >= 2.3
+%modern
+%no-child-restrictions
+
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%requires QUnit
+%requires ConnectionProvider
+
+%exec-class SensitiveConnectionOptionsTest
+
+#! Every connection option of the schemes of this module's user modules that can hold a credential is sensitive
+/** The guard walks the option metadata of every connection scheme that the user modules of this repository register,
+    and fails for an option whose name or type is credential-like and that is not declared with
+    <tt>sensitive: True</tt> (qore#9295).  It is a structural check, so that an option added later without the flag
+    fails it; the cross-module helper of qore#9297 is to replace this walk.
+*/
+class SensitiveConnectionOptionsTest inherits QUnit::Test {
+    public {
+        #! Words that make an option name or type credential-like wherever they appear in a name segment
+        const LongWords = ("token", "password", "passwd", "passcode", "secret", "passphrase", "credential", "creds",
+            "apikey", "private", "authorization", "bearer", "cookie");
+
+        #! Words that make a name or type credential-like as a whole name segment or as its end
+        /** Matched only as a whole segment or at its end (\c "sshkey", \c "sastoken"), so that \c "keyspace" or
+            \c "keytab" do not match
+        */
+        const ShortWords = ("key", "pwd", "sas", "jaas");
+
+        #! Words that make a name or type credential-like only as a whole name segment
+        /** Matched only as a whole segment (\c "db_pass"), so that \c "bypass" or \c "compass" do not match
+        */
+        const WholeWords = ("pass",);
+
+        #! Last name segments of options that name where or how a credential is kept or used, not the credential
+        /** A name ending in one of these is not credential-like (ex: \c "ssl_key_path", \c "token_type",
+            \c "key_algorithm", \c "token_timeout")
+        */
+        const NonSecretLastSegments = ("path", "location", "type", "algorithm", "timeout");
+
+        #! Credential-like option names that cannot hold a credential, with the reason
+        const AllowedNames = {
+            # the location of the Kerberos credential cache (ex: FILE:/path), not a credential
+            "negotiate_credential_cache": "the location of a Kerberos credential cache",
+        };
+    }
+
+    constructor() : QUnit::Test("SensitiveConnectionOptions", "1.0", \ARGV) {
+        addTestCase("the module's schemes", \moduleSchemesTest());
+        addTestCase("the guard reports unmarked credential options", \guardReportsTest());
+        addTestCase("the guard walks registered schemes", \registeredSchemeTest());
+        addTestCase("look-alikes and the allowlist", \lookAlikeTest());
+        addTestCase("a Salesforce SOAP connection hides its token", \salesforceTokenTest());
+        set_return_value(main());
+    }
+
+    #! Returns the lower-case segments of a name or type, split at non-alphanumeric characters and camel case
+    static list<string> segments(string name) {
+        # split camel case: "clientSecret" -> "client_Secret"
+        name = regex_subst(name, "([a-z0-9])([A-Z])", "$1_$2", Qore::RE_Global);
+        list<string> rv = ();
+        foreach string s in (regex_subst(name.lwr(), RE_SegmentSep, " ", Qore::RE_Global).split(" ")) {
+            if (s.val()) {
+                rv += s;
+            }
+        }
+        return rv;
+    }
+
+    #! Returns @ref True if the name or type is credential-like
+    static bool isCredentialLike(string name) {
+        list<string> segs = SensitiveConnectionOptionsTest::segments(name);
+        if (!segs) {
+            return False;
+        }
+        foreach string seg in (segs) {
+            foreach string w in (LongWords) {
+                if (seg.find(w) >= 0) {
+                    return True;
+                }
+            }
+            foreach string w in (ShortWords) {
+                if (seg == w || (seg.size() > w.size() && seg.substr(-w.size()) == w)) {
+                    return True;
+                }
+            }
+            if (inlist(seg, WholeWords)) {
+                return True;
+            }
+        }
+        return False;
+    }
+
+    #! Returns @ref True if an option of this name is credential-like and is not on an allowlist
+    static bool needsSensitive(string name) {
+        if (AllowedNames{name}) {
+            return False;
+        }
+        list<string> segs = SensitiveConnectionOptionsTest::segments(name);
+        if (segs.size() > 1 && inlist(segs.last(), NonSecretLastSegments)) {
+            return False;
+        }
+        return SensitiveConnectionOptionsTest::isCredentialLike(name);
+    }
+
+    #! Returns "<scheme>.<option>" for each credential-like option of the schemes given that is not sensitive
+    /** An option is credential-like by its name (see needsSensitive()) or by its type
+    */
+    static list<string> findUnmarked(hash<string, hash<ConnectionSchemeInfo>> schemes) {
+        list<string> rv = ();
+        foreach hash<auto> si in (schemes.pairIterator()) {
+            foreach hash<auto> oi in (si.value.options.pairIterator()) {
+                if (oi.value.sensitive) {
+                    continue;
+                }
+                if (SensitiveConnectionOptionsTest::needsSensitive(oi.key)
+                    || (exists oi.value.type && SensitiveConnectionOptionsTest::isCredentialLike(oi.value.type))) {
+                    rv += sprintf("%s.%s", si.key, oi.key);
+                }
+            }
+        }
+        return sort(rv);
+    }
+
+    #! Returns the scheme names that the sources of this repository's user modules register
+    static list<string> scanRegisteredSchemes() {
+        list<string> rv = ();
+        string qlib = normalize_dir(get_script_dir() + "/../qlib");
+        foreach string file in (SensitiveConnectionOptionsTest::listSources(qlib)) {
+            string src = ReadOnlyFile::readTextFile(file);
+            *list<*string> names = src.regexExtract(RE_Register, Qore::RE_Global);
+            # every registration call names its scheme with a string literal, so that the scan finds them all
+            int calls = (src.regexExtract(RE_RegisterCall, Qore::RE_Global) ?? ()).size();
+            if (calls != names.size()) {
+                throw "SCHEME-SCAN-ERROR", sprintf("%s: %d scheme registration call(s), but %d with a literal scheme "
+                    "name", file, calls, names.size());
+            }
+            if (names) {
+                rv += map $1, names, $1;
+            }
+        }
+        return sort(rv);
+    }
+
+    #! Returns the module source files under the directory given, recursively
+    static list<string> listSources(string dir) {
+        list<string> rv = ();
+        Dir d();
+        d.chdir(dir);
+        foreach string f in (d.listFiles("\\.(qm|qc)$")) {
+            rv += dir + DirSep + f;
+        }
+        foreach string subdir in (d.listDirs()) {
+            rv += SensitiveConnectionOptionsTest::listSources(dir + DirSep + subdir);
+        }
+        return rv;
+    }
+
+    #! Returns the names of the user modules of this repository
+    static list<string> moduleNames() {
+        list<string> rv = ();
+        string qlib = normalize_dir(get_script_dir() + "/../qlib");
+        Dir d();
+        d.chdir(qlib);
+        foreach string f in (d.listFiles("\\.qm$")) {
+            rv += f.substr(0, -3);
+        }
+        foreach string subdir in (d.listDirs()) {
+            if (is_file(qlib + DirSep + subdir + DirSep + subdir + ".qm")) {
+                rv += subdir;
+            }
+        }
+        return sort(rv);
+    }
+
+    #! Returns the schemes given whose connection class one of this repository's user modules defines
+    /** Loading the modules also registers the schemes of modules of other repositories that they require
+    */
+    static hash<string, hash<ConnectionSchemeInfo>> repoSchemes(hash<string, hash<ConnectionSchemeInfo>> schemes) {
+        hash<string, bool> repo_modules = map {$1: True}, SensitiveConnectionOptionsTest::moduleNames();
+        return map {$1.key: $1.value}, schemes.pairIterator(), repo_modules{$1.value.cls.getModuleName() ?? ""};
+    }
+
+    moduleSchemesTest() {
+        list<string> before = keys ConnectionSchemeCache::get();
+        foreach string mod in (SensitiveConnectionOptionsTest::moduleNames()) {
+            load_module(mod);
+        }
+        hash<string, hash<ConnectionSchemeInfo>> mine = SensitiveConnectionOptionsTest::repoSchemes(
+            ConnectionSchemeCache::get() - before);
+        # the walk covers schemes: the guard is not vacuous
+        assertTrue(mine.size() >= 14, sprintf("schemes of this repository: %y", keys mine));
+        # the sources register exactly these schemes: a scheme registered with a connection class of another
+        # repository, or a registration that the scan misses, fails here
+        assertEq(SensitiveConnectionOptionsTest::scanRegisteredSchemes(), sort(keys mine));
+        # none of their credential-like options is without the sensitive flag
+        assertEq((), SensitiveConnectionOptionsTest::findUnmarked(mine));
+    }
+
+    guardReportsTest() {
+        list<string> names = ("api_token", "clientSecret", "sas_token", "privateKey", "apikey", "passphrase",
+            "jaas_config", "x_credentials", "sshkey", "access-token", "db_passwd", "pwd", "SAS", "token",
+            "password", "pwdHash", "jaasConfig", "sasUrl", "db_pass", "pass", "authorization", "session_cookie",
+            "bearer", "passcode", "creds", "client_creds");
+        hash<string, hash<ConnectionOptionInfo>> options = map {
+            $1: <ConnectionOptionInfo>{
+                "display_name": $1,
+                "short_desc": "test",
+                "type": "string",
+                "desc": "test",
+            },
+        }, names;
+        hash<string, hash<ConnectionSchemeInfo>> schemes = {
+            "unmarked": cast<hash<ConnectionSchemeInfo>>(HttpConnection::ConnectionScheme + {"options": options}),
+        };
+        # every credential-like name without the flag is reported
+        assertEq(sort(map "unmarked." + $1, names), SensitiveConnectionOptionsTest::findUnmarked(schemes));
+
+        # with the flag, none is
+        schemes.unmarked.options = map {$1.key: $1.value + {"sensitive": True}}, options.pairIterator();
+        assertEq((), SensitiveConnectionOptionsTest::findUnmarked(schemes));
+
+        # an option is credential-like by its type too
+        schemes.unmarked.options = {
+            "value": <ConnectionOptionInfo>{
+                "display_name": "value",
+                "short_desc": "test",
+                "type": "secret",
+                "desc": "test",
+            },
+            "stored": <ConnectionOptionInfo>{
+                "display_name": "stored",
+                "short_desc": "test",
+                "type": "password-string",
+                "desc": "test",
+            },
+        };
+        assertEq(("unmarked.stored", "unmarked.value"), SensitiveConnectionOptionsTest::findUnmarked(schemes));
+    }
+
+    registeredSchemeTest() {
+        load_module("XmlRpcConnection");
+        list<string> before = keys ConnectionSchemeCache::get();
+        # a scheme of a connection class of this repository with an option added without the sensitive flag
+        string scheme = "xmltestunmarked" + get_random_string(8).lwr();
+        hash<ConnectionSchemeInfo> xmlrpc = ConnectionSchemeCache::getSchemeEx("xmlrpc");
+        hash<ConnectionSchemeInfo> info = cast<hash<ConnectionSchemeInfo>>(xmlrpc + {
+            "options": xmlrpc.options + {
+                "api_token": <ConnectionOptionInfo>{
+                    "display_name": "API token",
+                    "short_desc": "test",
+                    "type": "string",
+                    "desc": "test",
+                },
+            },
+        });
+        assertTrue(ConnectionSchemeCache::registerScheme(scheme, info));
+        on_exit ConnectionSchemeCache::deregisterScheme(scheme);
+        # the walk of moduleSchemesTest() takes the new scheme as one of this repository's, and reports its option
+        hash<string, hash<ConnectionSchemeInfo>> mine = SensitiveConnectionOptionsTest::repoSchemes(
+            ConnectionSchemeCache::get() - before);
+        assertEq((scheme,), keys mine);
+        assertEq((scheme + ".api_token",), SensitiveConnectionOptionsTest::findUnmarked(mine));
+    }
+
+    salesforceTokenTest() {
+        load_module("SalesforceSoapClient");
+        # dummy credentials; the connection is not opened
+        hash<auto> opts = {
+            "username": "user",
+            "password": "dummy-password-" + get_random_string(8),
+            "token": "dummy-token-" + get_random_string(8),
+            "wsdl": "file:///nonexistent.wsdl",
+        };
+        object conn = create_object("SalesforceSoapConnection", "sf", "test", "sfsoaps://login.salesforce.com",
+            {"monitor": False}, opts);
+        hash<auto> info = conn.getInfo();
+        # the option metadata marks the token sensitive, so the connection information does not show it
+        assertFalse(info.opts.hasKey("token"));
+        assertFalse(info.opts.hasKey("password"));
+        assertEq("user", info.opts.username);
+        assertFalse(sprintf("%y", info).find(opts.token) >= 0);
+        assertTrue(ConnectionSchemeCache::getSchemeEx("sfsoaps").sensitive_options.token);
+    }
+
+    lookAlikeTest() {
+        # names that are not credential-like
+        foreach string name in ("connect_timeout", "timeout", "keyspace", "author", "negotiate_keytab", "username",
+            "ssl_cert_path", "ssl_pinned_cert", "headers", "sensitive_headers", "max_redirects", "proxy",
+            "root_path", "service", "monkeys", "bypass_proxy", "compass", "passive", "author_name") {
+            assertFalse(SensitiveConnectionOptionsTest::needsSensitive(name), name);
+        }
+        # credential-like names that name where or how a credential is kept or used
+        foreach string name in ("ssl_key_path", "token_type", "key_algorithm", "private_key_location",
+            "token_timeout") {
+            assertTrue(SensitiveConnectionOptionsTest::isCredentialLike(name), name);
+            assertFalse(SensitiveConnectionOptionsTest::needsSensitive(name), name);
+        }
+        # a single segment is never excused by the last-segment rule
+        assertTrue(SensitiveConnectionOptionsTest::needsSensitive("token"));
+        # every allowlisted name matches the rule (an entry that does not is stale) and is excused
+        foreach string name in (keys AllowedNames) {
+            assertTrue(SensitiveConnectionOptionsTest::isCredentialLike(name), name);
+            assertFalse(SensitiveConnectionOptionsTest::needsSensitive(name), name);
+        }
+    }
+}
+
+#! Separators of name segments
+const RE_SegmentSep = "[^a-z0-9]+";
+
+#! Captures the scheme name of a scheme registration in a module source
+const RE_Register = "\\bregister(?:Pending)?Scheme\\s*\\(\\s*\"([^\"]+)\"";
+
+#! Matches every scheme registration call in a module source
+const RE_RegisterCall = "\\b(register(?:Pending)?Scheme)\\s*\\(";
