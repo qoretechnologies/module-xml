@@ -86,6 +86,11 @@ cat > "${tree}/src/test/by-name-only.qtest" <<'EOF'
 %requires ModA
 EOF
 
+cat > "${tree}/src/test/by-name-dir.qtest" <<'EOF'
+%modern
+%requires ModB
+EOF
+
 cat > "${tree}/src/test/pure-cpp.qtest" <<'EOF'
 %modern
 %requires xml
@@ -103,12 +108,15 @@ PATH="${tree}/bin:${PATH}" TEST_OUT_DIR="${dir}/out1" \
 
 selected=$(sort "${dir}/out1/selected.txt")
 expected=$(printf '%s\n' \
+    "test/by-name-dir.aot.qtest" \
     "test/by-name-only.aot.qtest" \
     "test/path-require.aot.qtest" \
     "test/prepend-dir.aot.qtest" \
     "test/prepend-single.aot.qtest")
 if [ "${selected}" != "${expected}" ]; then
-    fail "selected list mismatch: got [$(echo "${selected}" | tr '\n' ' ')] expected [$(echo "${expected}" | tr '\n' ' ')]"
+    got_flat=$(echo "${selected}" | tr '\n' ' ')
+    exp_flat=$(echo "${expected}" | tr '\n' ' ')
+    fail "selected list mismatch: got [${got_flat}] expected [${exp_flat}]"
 fi
 
 grep -q '^%requires ModA$' "${dir}/out1/copies/path-require.aot.qtest" \
@@ -121,6 +129,8 @@ if grep -q 'prepend-module-path' "${dir}/out1/copies/prepend-dir.aot.qtest"; the
 fi
 grep -q '^%requires ModA$' "${dir}/out1/copies/by-name-only.aot.qtest" \
     || fail "by-name-only.aot.qtest missing %requires ModA"
+grep -q '^%requires ModB$' "${dir}/out1/copies/by-name-dir.aot.qtest" \
+    || fail "by-name-dir.aot.qtest missing %requires ModB"
 
 # 2. Unrewritten %prepend-module-path variant must fail loudly
 tree2="${dir}/t2"

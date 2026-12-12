@@ -4,10 +4,12 @@
 #
 # The tests load the in-repo modules from their sources (%requires ../qlib/<Module>.qm, %prepend-module-path
 # "${SCRIPT_DIR}/../qlib", or by module name), which never exercises the native modules that the build compiles
-# (QORE_BUILD_AOT_MODULES) and installs. For each test that loads one, this writes a copy beside the original (so relative fixture paths still resolve) that loads the modules by name instead,
-# including in the sub-programs that tests parse, and runs it with BUILD_DIR/qlib-qmod first in the module path and
-# without the source directory. A preflight check requires every module to resolve to its compiled .qmod. The copies
-# run JOBS at a time (run-qtests.sh). RUNNER, if given, prefixes each test command (for example "gosu qore:qore").
+# (QORE_BUILD_AOT_MODULES) and installs. For each test that loads one, this writes a copy beside the original (so
+# relative fixture paths still resolve) that loads the modules by name instead, including in the sub-programs that
+# tests parse, and runs it with BUILD_DIR/qlib-qmod first in the module path and without the source directory. A
+# preflight check requires every module to resolve to its compiled .qmod. The copies run JOBS at a time
+# (run-qtests.sh). RUNNER, if given, prefixes each test command (for example "gosu qore:qore").
+# Note: test/RestrictedProgramLoad.qtest is excluded on purpose — it sets its own module path to the source qlib.
 # Exits nonzero if any test fails.
 #
 # Copyright 2026 Qore Technologies, s.r.o.
