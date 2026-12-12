@@ -102,6 +102,8 @@ fi
 
 # the parallel test runner itself (about 7 s)
 ${MODULE_SRC_DIR}/test/docker_test/test-run-qtests.sh
+# the AOT test selector and rewriter (about 1 s)
+${MODULE_SRC_DIR}/test/docker_test/test-run-aot-qtests.sh
 # the report checks and results of the valgrind runner, with each awk the image has (about 2 s each), as root and as
 # the test user, as the check of a report without read permission runs only for a user other than root
 ${MODULE_SRC_DIR}/test/docker_test/test-run-valgrind-qtests.sh
