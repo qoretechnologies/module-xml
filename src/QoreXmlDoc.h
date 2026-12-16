@@ -128,6 +128,22 @@ public:
       utf8.set(text, QCS_UTF8, xsink);
    }
 
+   //! returns an owned reference for a reader that retains the text beyond the constructor
+   DLLLOCAL static QoreStringNode* toUtf8Node(const QoreStringNode& str, ExceptionSink* xsink) {
+      if (str.getEncoding() == QCS_UTF8) {
+         return str.stringRefSelf();
+      }
+      QoreXmlUtf8String text(str, xsink);
+      if (!text) {
+         return nullptr;
+      }
+      // Only a converted temporary can transfer its buffer. Preserve embedded NULs and the full byte count.
+      assert(text.utf8.is_temp());
+      size_t size = text->size();
+      size_t allocated = text->capacity();
+      return new QoreStringNode(text.utf8.giveBuffer(), size, allocated, QCS_UTF8);
+   }
+
    //! returns false if the string could not be converted (an exception was raised)
    DLLLOCAL operator bool() const {
       return static_cast<bool>(utf8);
