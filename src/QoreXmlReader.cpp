@@ -222,6 +222,51 @@ void QoreXmlReader::schemaValidate(const QoreString& xsd, SchemaSource source, E
 }
 #endif
 
+#ifdef HAVE_XMLTEXTREADERRELAXNGSETSCHEMA
+void QoreXmlReader::relaxNGValidate(const QoreString& rng, ExceptionSink* xsink) {
+    setExceptionContext(xsink);
+    if (qore_check_cancel(xsink, "XML schema validation")) {
+        return;
+    }
+    if (tree_reader || xmlTextReaderReadState(reader) != XML_TEXTREADER_MODE_INITIAL) {
+        xsink->raiseException("XMLREADER-RELAXNG-ERROR", "attach the RelaxNG schema to a string or stream "
+            "reader before its first read");
+        return;
+    }
+
+    QoreXmlUtf8String utf8(rng, xsink);
+    if (!utf8) {
+        return;
+    }
+    if (utf8->size() > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        xsink->raiseException("RELAXNG-SYNTAX-ERROR", "the RelaxNG schema exceeds the parser's input size limit");
+        return;
+    }
+    auto schema = std::make_unique<QoreXmlRelaxNGContext>(utf8->c_str(), static_cast<int>(utf8->size()), xsink);
+    if (*xsink) {
+        return;
+    }
+    if (!*schema) {
+        xsink->raiseException("RELAXNG-SYNTAX-ERROR", "could not parse the RelaxNG schema");
+        return;
+    }
+    // A callback can start reading while the candidate schema is being compiled.
+    if (xmlTextReaderReadState(reader) != XML_TEXTREADER_MODE_INITIAL) {
+        xsink->raiseException("XMLREADER-RELAXNG-ERROR", "the reader started reading during schema compilation");
+        return;
+    }
+    // libxml2 borrows the compiled schema until replacement or reader teardown.
+    int status = setRelaxNG(schema->getSchema());
+    rng_schema = std::move(schema);
+    if (status < 0) {
+        schema_attachment_failed = true;
+        if (!*xsink) {
+            xsink->raiseException("XMLREADER-RELAXNG-ERROR", "could not attach the compiled RelaxNG schema");
+        }
+    }
+}
+#endif
+
 QoreHashNode* QoreXmlReader::parseXmlData(const QoreEncoding* data_ccsid, int pflags, ExceptionSink* xsink) {
     if (read(xsink) != 1)
         return 0;
