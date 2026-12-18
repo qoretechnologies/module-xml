@@ -453,23 +453,19 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
 
         string ct;
         binary b;
-        int size;
 
         switch (h.type) {
             case "DIRECTORY": {
                 ct = MimeTypeText;
-                string dirlist = getDirectoryList(path);
                 if (get) {
-                    b = dirlist.toBinary();
+                    b = getDirectoryList(path).toBinary();
                 }
-                size = dirlist.size();
                 break;
             }
 
             case "REGULAR":
             case "SYMBOLIC-LINK": {
                 ct = getContentType(path);
-                size = h.size;
                 break;
             }
 
@@ -482,10 +478,10 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             "hdr": {
                 "Content-Type": ct,
                 "ETag": getETag(path),
-                "DAV:getcontenttype": ct,
-                "DAV:getcontentlength": size,
-                "DAV:getlastmodified": h.mtime.format("YYYY-MM-DDTHHmmSS"),
-                "DAV:creationdate": h.ctime.format("YYYY-MM-DDTHHmmSS"),
+                # the date in the IMF-fixdate form of RFC 9110 section 5.6.7; WebDAV properties such as
+                # DAV:getcontentlength are given by PROPFIND, never as header fields: a field name is an HTTP token,
+                # which has no ":"
+                "Last-Modified": gmtime(h.mtime).format("Dy, DD Mon YYYY HH:mm:SS") + " GMT",
             },
         };
         if (b) {
