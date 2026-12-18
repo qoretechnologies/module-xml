@@ -381,10 +381,8 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             "DAV:displayname": displayname,
             # creationdate uses ISO-8601 format
             "DAV:creationdate": h.ctime.format("YYYY-MM-DDTHH:mm:SSZ"),
-            # NOTE: getlastmodified uses the spec defined in
-            # RFC 2616 (https://tools.ietf.org/html/rfc2616#section-3.3.1):
-            # defined in RFC 4919 (https://tools.ietf.org/html/rfc4918#section-15.7)
-            "DAV:getlastmodified": h.mtime.format("Dy, DD Mon YYYY HH:mm:SS") + " GMT",
+            # getlastmodified is an HTTP date (RFC 4918 section 15.7)
+            "DAV:getlastmodified": httpDate(h.mtime),
             "DAV:getetag": getETag(path),
             "DAV:resourcetype": h.type == "DIRECTORY" ? {"DAV:collection": NOTHING} : "",
             "DAV:getcontenttype": h.type == "DIRECTORY" ? MimeTypeText : getContentType(path),
@@ -452,14 +450,12 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         }
 
         string ct;
-        binary b;
+        bool dir;
 
         switch (h.type) {
             case "DIRECTORY": {
                 ct = MimeTypeText;
-                if (get) {
-                    b = getDirectoryList(path).toBinary();
-                }
+                dir = True;
                 break;
             }
 
@@ -478,14 +474,17 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             "hdr": {
                 "Content-Type": ct,
                 "ETag": getETag(path),
-                # the date in the IMF-fixdate form of RFC 9110 section 5.6.7; WebDAV properties such as
-                # DAV:getcontentlength are given by PROPFIND, never as header fields: a field name is an HTTP token,
-                # which has no ":"
-                "Last-Modified": gmtime(h.mtime).format("Dy, DD Mon YYYY HH:mm:SS") + " GMT",
+                # WebDAV properties such as DAV:getcontentlength are given by PROPFIND, never as header fields: a
+                # field name is an HTTP token, which has no ":"
+                "Last-Modified": httpDate(h.mtime),
             },
         };
-        if (b) {
-            rv.body = b;
+        if (dir) {
+            # the list of the directory's entries, which is empty for an empty directory; a directory is never
+            # opened as a file
+            if (get) {
+                rv.body = getDirectoryList(path).toBinary();
+            }
         } else if (get) {
             # Stream the file as a chunked response. HttpResponseInfo.chunked_body lets the
             # async framework drive the chunked send via the underlying socket; the handler
@@ -493,6 +492,11 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             rv.chunked_body = new FileInputStream(path, IoTimeout);
         }
         return rv;
+    }
+
+    #! returns a date as an HTTP date: UTC in the IMF-fixdate form (RFC 9110 section 5.6.7)
+    private:internal static string httpDate(date d) {
+        return gmtime(d).format("Dy, DD Mon YYYY HH:mm:SS") + " GMT";
     }
 
     private:internal *string getDirectoryList(string path) {
