@@ -35,6 +35,7 @@
 
 #include <errno.h>
 #include <limits>
+#include <memory>
 
 // FIXME: need to make error reporting consistent and set ExceptionSink for each call, not in constructor and then fix ql_xml.cc and adjust QC_XmlReader.cc
 
@@ -87,7 +88,11 @@ protected:
     ExceptionSink* xs = nullptr;
     int fd = -1;
     ReferenceHolder<InputStream> inputStream;
-    AbstractXmlValidator* val = nullptr;
+#ifdef HAVE_XMLTEXTREADERSETSCHEMA
+    // Each text reader gets its own validation state. Keep the resolved schema alive across
+    // reader replacement and iterator copies without retaining a Qore callback or options hash.
+    std::shared_ptr<QoreXmlSchemaContext> reader_schema;
+#endif
     bool tree_reader = false;
     bool schema_attachment_failed = false;
 
@@ -257,11 +262,13 @@ protected:
     DLLLOCAL void reset(ExceptionSink* xsink, const QoreString* n_xml, int options, xmlDocPtr doc) {
         reset();
         init(xsink, n_xml, options, doc);
+        attachReaderSchema(xsink);
     }
 
     DLLLOCAL void reset(ExceptionSink* xsink, const char* fn, const char* enc, int options) {
         reset();
         init(xsink, fn, enc, options);
+        attachReaderSchema(xsink);
     }
 
     DLLLOCAL void init(ExceptionSink* xsink, const QoreString* n_xml, int options, xmlDocPtr doc) {
@@ -276,19 +283,28 @@ protected:
         }
     }
 
+    DLLLOCAL void attachReaderSchema(ExceptionSink* xsink) {
+#ifdef HAVE_XMLTEXTREADERSETSCHEMA
+        if (reader_schema && reader && !*xsink) {
+            setExceptionContext(xsink);
+            if (setSchema(reader_schema->getSchema()) < 0 && !*xsink) {
+                xsink->raiseException("XMLREADER-XSD-ERROR", "could not attach the compiled XSD schema to the reader");
+            }
+        }
+#endif
+    }
+
     DLLLOCAL void reset() {
-        //printd(5, "QoreXmlReader::reset() reader: %p val: %p fd: %d\n", reader, val, fd);
         if (reader) {
             xmlFreeTextReader(reader);
             reader = nullptr;
         }
 #ifdef HAVE_XMLTEXTREADERRELAXNGSETSCHEMA
+        // the RelaxNG schema must outlive the reader that uses it
         rng_schema.reset();
 #endif
-        if (val) {
-            delete val;
-            val = nullptr;
-        }
+        // The exception context belongs to the previous read, not the next reader.
+        xs = nullptr;
         tree_reader = false;
         schema_attachment_failed = false;
         if (fd >= 0) {
@@ -321,8 +337,6 @@ public:
     DLLLOCAL void setExceptionContext(ExceptionSink* xsink) {
         if (xs != xsink)
             xs = xsink;
-        if (val)
-            val->setExceptionContext(xsink);
     }
 
     // returns 1 = OK, 0 = no more nodes to read, -1 = error
