@@ -42,22 +42,29 @@ private:
    // not implemented
    DLLLOCAL QoreXmlReaderData(const QoreXmlReaderData &orig);
 
+protected:
+   const int xml_parse_options = QORE_XML_READER_OPTIONS;
+
 public:
-   DLLLOCAL QoreXmlReaderData(InputStream* is, const char* n_enc, int options, const QoreHashNode* opts, ExceptionSink* xsink) : QoreXmlReader(xsink, is, n_enc, options, opts), enc(n_enc ? n_enc : "") {
+   DLLLOCAL QoreXmlReaderData(InputStream* is, const char* n_enc, int options, const QoreHashNode* opts, ExceptionSink* xsink) : QoreXmlReader(xsink, is, n_enc, options, opts), enc(n_enc ? n_enc : ""), xml_parse_options(options) {
    }
 
    // n_xml must be in UTF8 encoding and must be referenced for the object
-   DLLLOCAL QoreXmlReaderData(QoreStringNode* n_xml, int options, const QoreHashNode* opts, ExceptionSink* xsink) : QoreXmlReader(xsink, n_xml, options, opts), xmlstr(n_xml) {
+   DLLLOCAL QoreXmlReaderData(QoreStringNode* n_xml, int options, const QoreHashNode* opts, ExceptionSink* xsink) : QoreXmlReader(xsink, n_xml, options, opts), xmlstr(n_xml), xml_parse_options(options) {
    }
 
    DLLLOCAL QoreXmlReaderData(QoreXmlDocData* n_doc, ExceptionSink* xsink) : QoreXmlReader(xsink, n_doc->getDocPtr()), doc(n_doc) {
       doc->ref();
    }
 
-   DLLLOCAL QoreXmlReaderData(const char* n_fn, const char* n_enc, int options, const QoreHashNode* opts, ExceptionSink* xsink) : QoreXmlReader(xsink, n_fn, n_enc, options, opts), fn(n_fn), enc(n_enc ? n_enc : "") {
+   DLLLOCAL QoreXmlReaderData(const char* n_fn, const char* n_enc, int options, const QoreHashNode* opts, ExceptionSink* xsink) : QoreXmlReader(xsink, n_fn, n_enc, options, opts), fn(n_fn), enc(n_enc ? n_enc : ""), xml_parse_options(options) {
    }
 
-   DLLLOCAL QoreXmlReaderData(const QoreXmlReaderData& old, ExceptionSink* xsink) : QoreXmlReader(xsink, old.xmlstr, QORE_XML_READER_OPTIONS, old.doc ? old.doc->getDocPtr() : 0, old.fn.empty() ? 0 : old.fn.c_str(), old.enc.empty() ? 0 : old.enc.c_str()), doc((QoreXmlDocData*)old.doc), xmlstr(old.xmlstr), fn(old.fn), enc(old.enc) {
+   DLLLOCAL QoreXmlReaderData(const QoreXmlReaderData& old, ExceptionSink* xsink) : QoreXmlReader(xsink, old.xmlstr, old.xml_parse_options, old.doc ? old.doc->getDocPtr() : 0, old.fn.empty() ? 0 : old.fn.c_str(), old.enc.empty() ? 0 : old.enc.c_str()), doc((QoreXmlDocData*)old.doc), xmlstr(old.xmlstr), fn(old.fn), enc(old.enc), xml_parse_options(old.xml_parse_options) {
+#ifdef HAVE_XMLTEXTREADERSETSCHEMA
+      reader_schema = old.reader_schema;
+      attachReaderSchema(xsink);
+#endif
       if (doc) {
          assert(!xmlstr);
          doc->ref();
@@ -70,9 +77,9 @@ public:
 
    DLLLOCAL void reset(ExceptionSink* xsink) {
       if (!fn.empty())
-         QoreXmlReader::reset(xsink, fn.c_str(), enc.empty() ? 0 : enc.c_str(), QORE_XML_READER_OPTIONS);
+         QoreXmlReader::reset(xsink, fn.c_str(), enc.empty() ? 0 : enc.c_str(), xml_parse_options);
       else if (xmlstr)
-         QoreXmlReader::reset(xsink, xmlstr, QORE_XML_READER_OPTIONS, doc ? doc->getDocPtr() : 0);
+         QoreXmlReader::reset(xsink, xmlstr, xml_parse_options, doc ? doc->getDocPtr() : 0);
       else {
          xsink->raiseException("XMLREADER-RESET-ERROR", "Unsupported operation");
       }

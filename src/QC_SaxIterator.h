@@ -45,24 +45,23 @@ class QoreSaxIterator : public QoreXmlReaderData, public QoreAbstractIteratorBas
 protected:
     std::string element_name;
     int element_depth = -1;
-    int xml_parse_options;
     bool val = false;
     bool exhausted = false;
 
 public:
-    DLLLOCAL QoreSaxIterator(InputStream *is, const char* ename, const char* enc, const QoreHashNode* opts, ExceptionSink* xsink) : QoreXmlReaderData(is, enc, setOptions(opts), opts, xsink), element_name(ename) {
+    DLLLOCAL QoreSaxIterator(InputStream *is, const char* ename, const char* enc, const QoreHashNode* opts, ExceptionSink* xsink) : QoreXmlReaderData(is, enc, getOptions(opts), opts, xsink), element_name(ename) {
     }
 
-    DLLLOCAL QoreSaxIterator(QoreStringNode* xml, const char* ename, const QoreHashNode* opts, ExceptionSink* xsink) : QoreXmlReaderData(xml, setOptions(opts), opts, xsink), element_name(ename) {
+    DLLLOCAL QoreSaxIterator(QoreStringNode* xml, const char* ename, const QoreHashNode* opts, ExceptionSink* xsink) : QoreXmlReaderData(xml, getOptions(opts), opts, xsink), element_name(ename) {
     }
 
-    DLLLOCAL QoreSaxIterator(QoreXmlDocData* doc, const char* ename, ExceptionSink* xsink) : QoreXmlReaderData(doc, xsink), element_name(ename), xml_parse_options(QORE_XML_READER_OPTIONS) {
+    DLLLOCAL QoreSaxIterator(QoreXmlDocData* doc, const char* ename, ExceptionSink* xsink) : QoreXmlReaderData(doc, xsink), element_name(ename) {
     }
 
-    DLLLOCAL QoreSaxIterator(ExceptionSink* xsink, const char* fn, const char* ename, const char* enc = nullptr, const QoreHashNode* opts = nullptr) : QoreXmlReaderData(fn, enc, setOptions(opts), opts, xsink), element_name(ename) {
+    DLLLOCAL QoreSaxIterator(ExceptionSink* xsink, const char* fn, const char* ename, const char* enc = nullptr, const QoreHashNode* opts = nullptr) : QoreXmlReaderData(fn, enc, getOptions(opts), opts, xsink), element_name(ename) {
     }
 
-    DLLLOCAL QoreSaxIterator(const QoreSaxIterator& old, ExceptionSink* xsink) : QoreXmlReaderData(old, xsink), element_name(old.element_name), xml_parse_options(old.xml_parse_options) {
+    DLLLOCAL QoreSaxIterator(const QoreSaxIterator& old, ExceptionSink* xsink) : QoreXmlReaderData(old, xsink), element_name(old.element_name) {
     }
 
     DLLLOCAL QoreValue getReferencedValue(ExceptionSink* xsink) {
@@ -144,10 +143,6 @@ public:
 
     DLLLOCAL virtual const QoreTypeInfo* getElementType() const {
         return autoTypeInfo;
-    }
-
-    DLLLOCAL int setOptions(const QoreHashNode* opts) {
-        return xml_parse_options = getOptions(opts);
     }
 };
 
