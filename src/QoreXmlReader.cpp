@@ -188,7 +188,7 @@ void QoreXmlReader::schemaValidate(const QoreString& xsd, SchemaSource source, E
             "before its first read");
         return;
     }
-    std::unique_ptr<QoreXmlSchemaContext> schema;
+    std::shared_ptr<QoreXmlSchemaContext> schema;
     if (source == SchemaSource::Text) {
         schema.reset(new QoreXmlSchemaContext(xsd, xsink));
     } else {
@@ -211,14 +211,11 @@ void QoreXmlReader::schemaValidate(const QoreString& xsd, SchemaSource source, E
             "was being compiled");
         return;
     }
-    int status = setSchema(schema->getSchema());
-    // The native validation context can retain the candidate even if allocating
-    // its SAX plug fails. Keep that schema alive until the context is released.
-    delete val;
-    val = schema.release();
-    if (status < 0 && !*xsink) {
-        xsink->raiseException("XMLREADER-XSD-ERROR", "could not attach the compiled XSD schema to the reader");
-    }
+    // Keep the previous schema alive until libxml2 has detached it, and the candidate
+    // until reader teardown even if libxml2 only partially attaches the validator.
+    schema->setExceptionContext(nullptr);
+    reader_schema.swap(schema);
+    attachReaderSchema(xsink);
 }
 #endif
 
