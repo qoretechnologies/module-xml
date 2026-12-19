@@ -119,7 +119,7 @@ public:
 #endif
         if (http || ftp) {
             if (getProgram() && (getProgram()->getParseOptions() & PO_NO_NETWORK)) {
-                xsink->raiseException("ILLEGAL-NETWORK-ACCESS", "loading an XSD resource is not allowed "
+                xsink->raiseException("ILLEGAL-NETWORK-ACCESS", "loading a schema resource is not allowed "
                     "when PO_NO_NETWORK is set");
                 return true;
             }
@@ -174,7 +174,7 @@ public:
             return true;
         }
         if (getProgram() && (getProgram()->getParseOptions() & PO_NO_FILESYSTEM)) {
-            xsink->raiseException("ILLEGAL-FILESYSTEM-ACCESS", "loading an XSD resource is not allowed "
+            xsink->raiseException("ILLEGAL-FILESYSTEM-ACCESS", "loading a schema resource is not allowed "
                 "when PO_NO_FILESYSTEM is set");
             return true;
         }
@@ -195,7 +195,7 @@ public:
         char* path = escaped ? xmlURIUnescapeString(escaped, 0, nullptr) : nullptr;
         ON_BLOCK_EXIT(xmlFree, path);
         if (escaped && !path) {
-            xsink->raiseException("XSD-SYNTAX-ERROR", "could not decode an XSD resource file URI");
+            xsink->raiseException("XSD-SYNTAX-ERROR", "could not decode a schema resource file URI");
             return true;
         }
         QoreSandboxManagerHelper manager(QoreSandboxManagerHelper::Policy);

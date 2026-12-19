@@ -11,8 +11,8 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-xml-module
-Version: 2.3.0
-Release: 2%{?dist}
+Version: 2.4.0
+Release: 1%{?dist}
 Summary: XML, SOAP and WebDAV integration for Qore
 License: (LGPL-2.1-or-later OR MIT) AND MIT
 URL: https://github.com/qoretechnologies/module-xml
@@ -138,6 +138,9 @@ qore-data-provider-i18n --no-color --check-source-tree --require-standard-locale
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Sat Dec 19 2026 David Nichols <david@qore.org> - 2.4.0-1
+- Compile RELAX NG schema text in memory for XmlReader::relaxNGValidate() and load RELAX NG schema resources through the checked loader and the calling Program's sandbox policy.
+
 * Thu Dec 03 2026 David Nichols <david@qore.org> - 2.3.0-2
 - Compile the native XML options helper directly to retain its original debugger source.
 - Update Autotools probes and avoid false directory mismatches from trailing separators.
