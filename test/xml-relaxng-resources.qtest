@@ -1,0 +1,123 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# test-platform: macos - libxml2 resource callbacks and file access policy
+%modern
+%requires QUnit
+%requires FsUtil
+%requires xml
+%exec-class RelaxNGResourcesTest
+
+# The reader's xsd option installs xml_input_io for the duration of schema compilation.
+# Run the RELAX NG validation while that callback is active.
+class RelaxNGCallback inherits AbstractXmlIoInputCallback {
+    public {
+        int calls;
+        bool valid;
+    }
+    private {
+        code validate;
+        string grammar;
+    }
+
+    constructor(code validate, string grammar) {
+        self.validate = validate;
+        self.grammar = grammar;
+    }
+
+    *InputStream open(string location) {
+        if (location == "outer.xsd") {
+            valid = validate();
+            return new StringInputStream('<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+                '<xs:element name="value" type="xs:string"/></xs:schema>');
+        }
+        if (location == "memory.rng") {
+            ++calls;
+            return new StringInputStream(grammar);
+        }
+        return NOTHING;
+    }
+}
+
+class RelaxNGResourcesTest inherits QUnit::Test {
+    private {
+        const Namespace = "http://relaxng.org/ns/structure/1.0";
+        const Grammar = '<grammar xmlns="http://relaxng.org/ns/structure/1.0">'
+            '<start><element name="value"><text/></element></start></grammar>';
+    }
+
+    constructor() : QUnit::Test("RelaxNGResourcesTest", "1.0") {
+        addTestCase("XmlReader RELAX NG resources", \readerTest());
+        addTestCase("XmlDoc RELAX NG resources", \docTest());
+        addTestCase("parse_xml_with_relaxng resources", \parseTest());
+        set_return_value(main());
+    }
+
+    private static Program loader(int restrictions, *SandboxManager manager) {
+        Program p(PO_NEW_STYLE | PO_STRICT_ARGS | PO_REQUIRE_TYPES | restrictions);
+        if (manager) {
+            p.setSandboxManager(manager);
+        }
+        p.parse("%modern\n%requires xml\n"
+            "bool sub load(string api, string schema) {\n"
+            "    string xml = \"<value>ok</value>\";\n"
+            "    if (api == \"doc\") { XmlDoc doc(xml); doc.validateRelaxNG(schema); return True; }\n"
+            "    if (api == \"parse\") { return parse_xml_with_relaxng(xml, schema).value == \"ok\"; }\n"
+            "    XmlReader reader(xml);\n"
+            "    reader.relaxNGValidate(schema);\n"
+            "    while (reader.read()) {}\n"
+            "    return reader.isValid();\n"
+            "}\n"
+            "bool sub outer(AbstractXmlIoInputCallback callback, string xsd) {\n"
+            "    XmlReader reader(new StringInputStream(\"<value>ok</value>\"), "
+            "{\"xsd\": xsd, \"xml_input_io\": callback});\n"
+            "    while (reader.read()) {}\n"
+            "    return reader.isValid();\n"
+            "}\n", "relaxng-resource-loader");
+        return p;
+    }
+
+    private static string including(string location) {
+        return sprintf('<grammar xmlns="%s"><include href="%s"/></grammar>', Namespace, location);
+    }
+
+    readerTest() { resources("reader"); }
+    docTest() { resources("doc"); }
+    parseTest() { resources("parse"); }
+
+    private resources(string api) {
+        if (!Option::HAVE_PARSEXMLWITHRELAXNG || !Option::HAVE_PARSEXMLWITHSCHEMA) {
+            testSkip("libxml2 lacks RELAX NG or XSD resource support");
+            return;
+        }
+        TmpDir dir("xml-relaxng-");
+        string path = dir.path + DirSep + "included.rng";
+        File file();
+        file.open2(path, O_CREAT | O_EXCL | O_WRONLY, 0600);
+        file.write(Grammar);
+        file.close();
+        Program restricted = loader(PO_NO_FILESYSTEM | PO_NO_NETWORK);
+        assertTrue(restricted.callFunction("load", api, Grammar));
+        SandboxManager manager();
+        Program policy = loader(0, manager);
+        list<string> schemas = (including(path), sprintf('<externalRef xmlns="%s" href="%s"/>', Namespace, path));
+        foreach string schema in (schemas) {
+            assertThrows("ILLEGAL-FILESYSTEM-ACCESS", \restricted.callFunction(), ("load", api, schema));
+            assertThrows("FILESYSTEM-ACCESS-DENIED", \policy.callFunction(), ("load", api, schema));
+        }
+        manager.addFilesystemAllowedPath(path, QSEC_READ);
+        foreach string schema in (schemas) {
+            assertTrue(policy.callFunction("load", api, schema));
+        }
+        Program offline = loader(PO_NO_NETWORK);
+        assertThrows("ILLEGAL-NETWORK-ACCESS", \offline.callFunction(),
+            ("load", api, including("http://example.invalid/included.rng")));
+
+        RelaxNGCallback callback(bool sub () {
+            return restricted.callFunction("load", api, including("memory.rng"));
+        }, Grammar);
+        assertTrue(restricted.callFunction("outer", callback, '<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">'
+            '<xs:include schemaLocation="outer.xsd"/></xs:schema>'));
+        assertTrue(callback.valid);
+        assertEq(1, callback.calls);
+    }
+}

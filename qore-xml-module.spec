@@ -11,8 +11,8 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-xml-module
-Version: 2.3.0
-Release: 2%{?dist}
+Version: 2.4.0
+Release: 1%{?dist}
 Summary: XML, SOAP and WebDAV integration for Qore
 License: (LGPL-2.1-or-later OR MIT) AND MIT
 URL: https://github.com/qoretechnologies/module-xml

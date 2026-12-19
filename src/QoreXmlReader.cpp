@@ -258,8 +258,8 @@ void QoreXmlReader::relaxNGValidate(const QoreString& rng, ExceptionSink* xsink)
     // libxml2 borrows the compiled schema until replacement or reader teardown.
     int status = setRelaxNG(schema->getSchema());
     rng_schema = std::move(schema);
+    schema_attachment_failed = status < 0;
     if (status < 0) {
-        schema_attachment_failed = true;
         if (!*xsink) {
             xsink->raiseException("XMLREADER-RELAXNG-ERROR", "could not attach the compiled RelaxNG schema");
         }
