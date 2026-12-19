@@ -1,0 +1,206 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+# SAX iterator XML and element name encodings (qore#8849)
+%modern
+%requires QUnit
+%requires FsUtil
+%requires Util
+%requires xml
+
+%exec-class SaxIteratorEncodingsTest
+
+class SaxIteratorEncodingsTest inherits QUnit::Test {
+    public {
+        #! the document; its elements and values have non-ASCII characters
+        const Xml = "<r><bé>vé1</bé><bé>vé2</bé></r>";
+
+        #! the values of the <bé> elements
+        const Values = ("vé1", "vé2");
+
+        #! the element name
+        const Name = "bé";
+    }
+
+    private {
+        TmpDir dir("sax-encodings-");
+    }
+
+    constructor() : QUnit::Test("SaxIteratorEncodingsTest", "1.0") {
+        addTestCase("SaxIterator converts the XML string to UTF-8", \xmlStringTestCase());
+        addTestCase("the element name is converted to UTF-8", \elementNameTestCase());
+        addTestCase("corner cases", \cornerTestCase());
+        addTestCase("copies retain the converted XML", \copyTestCase());
+        set_return_value(main());
+    }
+
+    #! returns the text in the generic "UTF-16" encoding: the byte order mark given, then the text in its byte order
+    /** without a byte order mark, the text is big-endian
+    */
+    static string genericUtf16(string text, *binary bom) {
+        string order = (bom == <fffe>) ? "UTF-16LE" : "UTF-16BE";
+        return force_encoding(((bom ?? binary()) + binary(convert_encoding(text, order))).toString(), "UTF-16");
+    }
+
+    #! returns the string in each encoding that the tests read, by label
+    static hash<string, string> encodings(string text) {
+        return {
+            "UTF-8": text,
+            "ISO-8859-1": convert_encoding(text, "ISO-8859-1"),
+            "UTF-16LE": convert_encoding(text, "UTF-16LE"),
+            "UTF-16BE": convert_encoding(text, "UTF-16BE"),
+            "UTF-16 with a little-endian byte order mark": genericUtf16(text, <fffe>),
+            "UTF-16 with a big-endian byte order mark": genericUtf16(text, <feff>),
+            "UTF-16 without a byte order mark": genericUtf16(text),
+        };
+    }
+
+    #! returns the values that the iterator gives
+    static list<auto> values(AbstractIterator i) {
+        list<auto> rv = ();
+        while (i.next()) {
+            rv += i.getValue();
+        }
+        return rv;
+    }
+
+    #! writes the bytes to a new file in the test directory and returns its path
+    string writeFile(binary data) {
+        string fn = dir.path + DirSep + get_random_string() + ".xml";
+        File f();
+        f.open2(fn, O_CREAT | O_TRUNC | O_WRONLY);
+        f.write(data);
+        f.close();
+        return fn;
+    }
+
+    #! returns the iterators over the bytes in the encoding given, as each class and constructor creates one
+    hash<string, code> iterators(binary data, *string encoding, string name = Name) {
+        string fn = writeFile(data);
+        return {
+            "FileSaxIterator(string, string, *string)": AbstractIterator sub () {
+                return new FileSaxIterator(fn, name, encoding);
+            },
+            "FileSaxIterator(string, string, hash)": AbstractIterator sub () {
+                return new FileSaxIterator(fn, name, encoding ? {"encoding": encoding} : {});
+            },
+            "InputStreamSaxIterator(InputStream, string, *string)": AbstractIterator sub () {
+                return new InputStreamSaxIterator(new BinaryInputStream(data), name, encoding);
+            },
+            "InputStreamSaxIterator(InputStream, string, hash)": AbstractIterator sub () {
+                return new InputStreamSaxIterator(new BinaryInputStream(data), name,
+                    encoding ? {"encoding": encoding} : {});
+            },
+        };
+    }
+
+    xmlStringTestCase() {
+        foreach hash<auto> row in (encodings(Xml).pairIterator()) {
+            list<auto> l = values(new SaxIterator(row.value, Name));
+            assertEq(Values, l, row.key);
+            # the values are UTF-8 strings
+            assertEq("UTF-8", l[0].encoding(), row.key + ": value encoding");
+            # with an option hash
+            assertEq(Values, values(new SaxIterator(row.value, Name, {"xml_parse_options": XPF_NONE})),
+                row.key + ": with options");
+        }
+
+        # the XML declaration names the encoding of the bytes, not the encoding of the string that SaxIterator reads
+        string decl = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?>" + Xml;
+        foreach hash<auto> row in (encodings(decl).pairIterator()) {
+            assertEq(Values, values(new SaxIterator(row.value, Name)), "with a declaration: " + row.key);
+        }
+    }
+
+    elementNameTestCase() {
+        foreach hash<auto> row in (encodings(Name).pairIterator()) {
+            string name = row.value;
+            assertEq(Values, values(new SaxIterator(Xml, name)), "SaxIterator: " + row.key);
+            assertEq(Values, values(new SaxIterator(Xml, name, {})), "SaxIterator with options: " + row.key);
+            foreach hash<auto> i in (iterators(binary(Xml), NOTHING, name).pairIterator()) {
+                assertEq(Values, values(i.value()), i.key + ": " + row.key);
+            }
+        }
+        # both the XML string and the name in another encoding
+        foreach hash<auto> row in (encodings(Xml).pairIterator()) {
+            assertEq(Values, values(new SaxIterator(row.value, encodings(Name){row.key})), "both: " + row.key);
+        }
+        # File and stream encodings apply only to the bytes, independently of the name's encoding.
+        binary data = binary(convert_encoding(Xml, "ISO-8859-1"));
+        foreach hash<auto> i in (iterators(data, "ISO-8859-1", convert_encoding(Name, "UTF-16LE")).pairIterator()) {
+            assertEq(Values, values(i.value()), i.key + ": independent encodings");
+        }
+        # a name that is not in the document matches nothing
+        assertEq((), values(new SaxIterator(Xml, convert_encoding("bè", "ISO-8859-1"))), "another name");
+    }
+
+    cornerTestCase() {
+        # an empty string, in any encoding, or a string with only a byte order mark, has no document
+        foreach hash<auto> row in (encodings("").pairIterator()) {
+            assertThrows("PARSE-XML-EXCEPTION", \values(), (new SaxIterator(row.value, Name),), "empty: " + row.key);
+        }
+        foreach binary bom in (<fffe>, <feff>) {
+            string str = force_encoding(bom.toString(), "UTF-16");
+            assertThrows("PARSE-XML-EXCEPTION", \values(), (new SaxIterator(str, Name),),
+                "only a byte order mark: " + bom.toHex());
+        }
+
+        # a generic UTF-16 string that is not a whole number of UTF-16 code units cannot be converted
+        foreach hash<auto> row in (
+                {"label": "1 byte", "bytes": <3c>, "order": "UTF-16BE"},
+                {"label": "odd length after a little-endian byte order mark", "bytes": <fffe3c0072>,
+                    "order": "UTF-16LE"},
+                {"label": "odd length after a big-endian byte order mark", "bytes": <feff003c00>,
+                    "order": "UTF-16BE"},
+            ) {
+            string str = force_encoding(row.bytes.toString(), "UTF-16");
+            string desc = sprintf("input type \"%s\"", row.order);
+            # as the XML string
+            try {
+                new SaxIterator(str, Name);
+                assertTrue(False, "XML string: " + row.label + ": no exception");
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq("ENCODING-CONVERSION-ERROR", ex.err, "XML string: " + row.label);
+                assertTrue(ex.desc.find(desc) > 0, "XML string: " + row.label + ": " + ex.desc);
+            }
+            # as the element name
+            hash<string, code> calls = {
+                "SaxIterator(string, string, *hash)": AbstractIterator sub () { return new SaxIterator(Xml, str); },
+                "SaxIterator(string, string, *hash) with options": AbstractIterator sub () {
+                    return new SaxIterator(Xml, str, {});
+                },
+            } + iterators(binary(Xml), NOTHING, str);
+            foreach hash<auto> call in (calls.pairIterator()) {
+                try {
+                    call.value();
+                    assertTrue(False, call.key + ": name: " + row.label + ": no exception");
+                } catch (hash<ExceptionInfo> ex) {
+                    assertEq("ENCODING-CONVERSION-ERROR", ex.err, call.key + ": name: " + row.label);
+                    assertTrue(ex.desc.find(desc) > 0, call.key + ": name: " + row.label + ": " + ex.desc);
+                }
+            }
+        }
+
+        # an empty element name matches nothing
+        assertEq((), values(new SaxIterator(Xml, "")), "SaxIterator: empty name");
+        foreach hash<auto> i in (iterators(binary(Xml), NOTHING, "").pairIterator()) {
+            assertEq((), values(i.value()), i.key + ": empty name");
+        }
+        # an element name with only a byte order mark is an empty name
+        foreach binary bom in (<fffe>, <feff>) {
+            string name = force_encoding(bom.toString(), "UTF-16");
+            assertEq((), values(new SaxIterator(Xml, name)), "SaxIterator: name with only a byte order mark");
+        }
+    }
+
+    copyTestCase() {
+        # a copy of a SaxIterator reads the converted string
+        foreach hash<auto> row in (encodings(Xml).pairIterator()) {
+            SaxIterator i(row.value, encodings(Name){row.key});
+            assertTrue(i.next(), row.key);
+            SaxIterator c = i.copy();
+            assertEq(Values, values(c), "copy: " + row.key);
+            assertTrue(i.next(), "original: " + row.key);
+            assertEq(Values[1], i.getValue(), "original: " + row.key);
+        }
+    }
+}
