@@ -66,6 +66,8 @@ class Main inherits QUnit::Test {
         addTestCase("proxy constructors and mounted routes", \proxyRoutes());
         addTestCase("path traversal is refused", \pathTraversal());
         addTestCase("only the lock's owner can remove or refresh it", \lockOwnership());
+        addTestCase("GET and HEAD responses have only HTTP token field names", \responseFieldNames());
+        addTestCase("directories are listed and dates are given in UTC", \directoriesAndDates());
 
         set_return_value(main());
     }
@@ -95,6 +97,106 @@ class Main inherits QUnit::Test {
             rbody = s.readHTTPChunkedBody(10s).body;
         }
         return {"status": resp.status_code, "body": rbody};
+    }
+
+    #! sends a request and returns the header of its response, as read by Socket::readHTTPHeader()
+    private hash<auto> rawHeader(int port, string method, string path) {
+        Socket s();
+        s.connect("127.0.0.1:" + port);
+        on_exit s.close();
+        s.send(sprintf("%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            method, path, port));
+        return s.readHTTPHeader(10s);
+    }
+
+    #! a GET or HEAD response reaches the client with field names that are HTTP tokens (RFC 9110 section 5.1): the
+    #! WebDAV properties are not given as header fields, whose "DAV:" names a server refuses to send
+    private responseFieldNames() {
+        TmpDir root();
+        {
+            File f();
+            f.open2(root.path + "/doc.txt", O_CREAT | O_WRONLY | O_TRUNC);
+            f.write("doc");
+        }
+        Dir d();
+        d.chdir(root.path);
+        d.mkdir("dir");
+        {
+            File f();
+            f.open2(root.path + "/dir/x.txt", O_CREAT | O_WRONLY | O_TRUNC);
+            f.write("x");
+        }
+        WebDavHandler::FsWebDavHandler handler(root.path);
+        Server srv(<HttpServerOptionInfo>{"debug": True}, handler);
+        on_exit srv.stop();
+        int port = srv.getPort();
+
+        foreach string method in ("GET", "HEAD") {
+            foreach string path in ("/doc.txt", "/dir") {
+                string what = sprintf("%s %s", method, path);
+                hash<auto> hdr = rawHeader(port, method, path);
+                assertEq(200, hdr.status_code, what);
+                foreach string name in (keys hdr) {
+                    # the keys that readHTTPHeader() adds for the status line are not field names
+                    if (name =~ /^(status_code|status_message|http_version)$/) {
+                        continue;
+                    }
+                    assertTrue(name =~ /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/, sprintf("%s: %y is an HTTP token", what, name));
+                }
+                assertEq(NOTHING, hdr."dav:getcontenttype", what);
+                # Last-Modified is the file's time in the IMF-fixdate form
+                hash<StatInfo> st = hstat(root.path + path);
+                assertEq(gmtime(st.mtime).format("Dy, DD Mon YYYY HH:mm:SS") + " GMT", hdr."last-modified", what);
+                assertTrue(hdr."last-modified" =~ /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/,
+                    what);
+            }
+        }
+    }
+
+    #! a GET of a directory, empty or not, gives the list of its entries, and is never answered by opening the
+    #! directory as a file; the getlastmodified property and the Last-Modified header give the time of the resource
+    #! in UTC (qore#9485)
+    private directoriesAndDates() {
+        TmpDir root();
+        Dir d();
+        d.chdir(root.path);
+        d.mkdir("empty");
+        d.mkdir("full");
+        {
+            File f();
+            f.open2(root.path + "/full/x.txt", O_CREAT | O_WRONLY | O_TRUNC);
+            f.write("x");
+        }
+        WebDavHandler::FsWebDavHandler handler(root.path);
+        Server srv(<HttpServerOptionInfo>{"debug": True}, handler);
+        on_exit srv.stop();
+        int port = srv.getPort();
+
+        hash<auto> r = rawRequest(port, "GET", "/empty");
+        # an empty list: HttpServer answers a response without a body with 204 No Content
+        assertEq(204, r.status, "GET of an empty directory");
+        assertEq(NOTHING, r.body, "GET of an empty directory: no entries");
+        r = rawRequest(port, "GET", "/full");
+        assertEq(200, r.status, "GET of a directory");
+        assertEq("x.txt", r.body.toString(), "GET of a directory: its entries");
+
+        # the time of the resource, as an HTTP date in UTC, whatever the local time zone
+        TimeZone utc(0);
+        foreach string path in ("/full/x.txt", "/empty") {
+            hash<StatInfo> st = hstat(root.path + path);
+            date mtime = utc.date(gmtime(st.mtime).format("YYYY-MM-DD HH:mm:SS"), "YYYY-MM-DD HH:mm:SS");
+            string expected = gmtime(st.mtime).format("Dy, DD Mon YYYY HH:mm:SS") + " GMT";
+            assertEq(expected, rawHeader(port, "HEAD", path)."last-modified", path + ": Last-Modified");
+
+            string req = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:propfind xmlns:D=\"DAV:\"><D:prop>"
+                "<D:getlastmodified/></D:prop></D:propfind>";
+            r = rawRequest(port, "PROPFIND", path, {"Depth": "0", "Content-Type": "application/xml"}, req);
+            assertEq(207, r.status, path + ": PROPFIND");
+            *string prop = (r.body.toString() =~ x/getlastmodified>([^<]+)</)[0];
+            assertEq(expected, prop, path + ": DAV:getlastmodified");
+            # the same instant as the time of the file
+            assertEq(mtime, utc.date(prop.substr(5, 20), "DD Mon YYYY HH:mm:SS"), path + ": instant");
+        }
     }
 
     #! returns the headers of a request of the given user, with Basic authentication
