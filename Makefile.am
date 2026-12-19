@@ -157,6 +157,14 @@ dist_mod_DATA = $(USER_MODULES)
 dist_bin_SCRIPTS = bin/soaputil bin/webdav-server
 
 if COND_DOXYGEN
+
+# Doxygen 1.17 introduced graph batching. Render one graph per dot process to keep
+# graph_legend.svg reproducible with older Graphviz (qore#9535).
+DOXYGEN_DOT_BATCH = if version=$$("$(DOXYGEN_CMD)" --version 2>/dev/null); then \
+    printf '%s\n' "$$version" | $(AWK) -F. 'NR == 1 && $$1 ~ /^[[:space:]]*[0-9]/ && \
+        ($$1 + 0 > 1 || ($$1 + 0 == 1 && $$2 + 0 >= 17)) { print "DOT_BATCH_SIZE = 1" }' >> $@; \
+    fi
+
 USER_MODS = $(basename $(notdir $(USER_MODULES)))
 USER_SPLIT_MODS = $(basename $(notdir $(USER_SPLIT_MODULES)))
 DOXYGEN_OUTPUT = docs/xml/html $(addprefix docs/,$(addsuffix /html,$(USER_MODS) $(USER_SPLIT_MODS)))
@@ -189,8 +197,9 @@ $(TMP_MOD_HTML_TARG): docs/%/html: docs/qlib/%.qm docs/qlib/Doxyfile.%
 
 DX_CLEANFILES = ${DOXYFILES} $(QLIB_TMP_DOXYFILES) $(DOXYFILE_SPLIT_TARG) docs/qlib/Doxyfile.tmp
 
-docs/qlib/Doxyfile.tmp: docs/qlib/Doxyfile.tmpl
+docs/qlib/Doxyfile.tmp: docs/qlib/Doxyfile.tmpl Makefile
 	sed s:__USERMODDIR__:${usermoddir}: $< > $@
+	$(DOXYGEN_DOT_BATCH)
 
 docs/qlib/Doxyfile.SoapClient: docs/qlib/Doxyfile.tmp
 	$(QDX) -M=qlib/SoapClient.qm:qlib/SoapClient.qm.dox.h -txml.tag=../../xml/html -tWSDL.tag=../../WSDL/html $< $@
@@ -269,8 +278,9 @@ docs/xml/html: $(DOXYFILES)
 $(DOC_PAGES): docs/%.doxygen: docs/%.doxygen.tmpl
 	$(QDX) -d $< $@
 
-docs/doxyfile: docs/doxyfile.tmpl
+docs/doxyfile: docs/doxyfile.tmpl Makefile
 	sed -e s/__VERSION__/${VERSION}/ -e s:__USERMODDIR__:${usermoddir}: $< > $@
+	$(DOXYGEN_DOT_BATCH)
 
 doxygen-doc: $(DOXYGEN_OUTPUT)
 
