@@ -74,7 +74,6 @@ public:
       else if (xmlstr)
          QoreXmlReader::reset(xsink, xmlstr, QORE_XML_READER_OPTIONS, doc ? doc->getDocPtr() : 0);
       else {
-         assert(false);
          xsink->raiseException("XMLREADER-RESET-ERROR", "Unsupported operation");
       }
    }

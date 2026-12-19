@@ -282,6 +282,8 @@ protected:
             delete val;
             val = nullptr;
         }
+        // The exception context belongs to the previous read, not the next reader.
+        xs = nullptr;
         tree_reader = false;
         schema_attachment_failed = false;
         if (fd >= 0) {
