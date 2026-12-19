@@ -80,6 +80,10 @@ class QoreXmlReader {
 protected:
     xmlTextReader* reader = nullptr;
     const QoreString* xml = nullptr;
+#ifdef HAVE_XMLTEXTREADERRELAXNGSETSCHEMA
+    // the RelaxNG schema that validates the document; the reader uses it until it is freed
+    std::unique_ptr<QoreXmlRelaxNGContext> rng_schema;
+#endif
     ExceptionSink* xs = nullptr;
     int fd = -1;
     ReferenceHolder<InputStream> inputStream;
@@ -278,6 +282,9 @@ protected:
             xmlFreeTextReader(reader);
             reader = nullptr;
         }
+#ifdef HAVE_XMLTEXTREADERRELAXNGSETSCHEMA
+        rng_schema.reset();
+#endif
         if (val) {
             delete val;
             val = nullptr;
@@ -618,10 +625,8 @@ public:
     }
 
 #ifdef HAVE_XMLTEXTREADERRELAXNGSETSCHEMA
-    DLLLOCAL void relaxNGValidate(const char* rng, ExceptionSink* xsink) {
-        if (xmlTextReaderRelaxNGValidate(reader, rng))
-            xsink->raiseException("XMLREADER-RELAXNG-ERROR", "an error occurred setting the RelaxNG schema for validation; this function must be called before the first call to XmlReader::read()");
-    }
+    //! parses the RelaxNG schema text from memory and attaches it to validate the document while it is read
+    DLLLOCAL void relaxNGValidate(const QoreString& rng, ExceptionSink* xsink);
 #endif
 
 #ifdef HAVE_XMLTEXTREADERSETSCHEMA
