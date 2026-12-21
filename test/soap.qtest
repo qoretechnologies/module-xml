@@ -554,6 +554,8 @@ class SoapTest inherits QUnit::Test {
         addTestCase("named model groups", \modelGroupTest());
         addTestCase("empty complexType", \emptyTypeTest());
         addTestCase("xsi:nil attribute", \nilAttributeTest());
+        addTestCase("union member type restrictions", \unionMemberRestrictionTest());
+        addTestCase("XSD numeric types", \xsdNumericTest());
         addTestCase("XSD pattern facets", \xsdPatternTest());
         addTestCase("XSD regular expression dialect", \xsdRegexTest());
         addTestCase("XSD constraining facets", \xsdFacetTest());
@@ -1168,6 +1170,263 @@ class SoapTest inherits QUnit::Test {
     /** \c xsi:nil is an XML Schema instance attribute valid on every nillable element; it is never declared as an
         attribute of the element's type
     */
+    #! tests the lexical and value spaces of the numeric XSD built-in types (issue #9634)
+    xsdNumericTest() {
+        WebService ws = WSDLLib::getWebServiceFromUrl(get_script_dir() + "/xsd-numeric.wsdl");
+        WSOperation op = ws.getOperation("Op");
+        # returns the serialized value of the given element
+        code ser = auto sub (string elem, auto val) {
+            hash<auto> body = parse_xml(op.serializeRequest({"Req": {elem: val}}).body).firstValue()."soapenv:Body";
+            return body."ns:Req"{"ns:" + elem};
+        };
+        # deserializes an element with the given content
+        code deser = auto sub (string elem, string content) {
+            string xml = sprintf("<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\" "
+                "xmlns:ns=\"urn:qore:test:xsd-numeric\"><soapenv:Body><ns:Req><ns:%s>%s</ns:%s></ns:Req>"
+                "</soapenv:Body></soapenv:Envelope>", elem, content, elem);
+            hash<auto> rv = op.deserializeRequest(parse_xml(xml));
+            assertTrue(rv.hasKey(elem), elem + ": deserialized");
+            return rv{elem};
+        };
+
+        # values in the lexical space of the types are serialized as given and deserialized to their value
+        hash<string, hash<string, auto>> valid = {
+            "int": {"+5": 5, "-3": -3, "0": 0, " 42 ": 42, "2147483647": 2147483647},
+            "long": {"-9223372036854775807": -9223372036854775807, "007": 7},
+            "integer": {"+12": 12, "-1": -1, "007": 7, "-0": 0, "000": 0},
+            "byte": {"-128": -128, "127": 127},
+            "unsignedByte": {"255": 255},
+            "nonNegativeInteger": {"+0": 0, "10": 10},
+            "decimal": {"-.5": -0.5, "1.": 1.0, "+1.25": 1.25, "3": 3.0},
+            "float": {"1.5E3": 1500.0, ".5e-2": 0.005, "-0": 0.0, "12": 12.0},
+            "double": {"1e10": 1e10, "-2.5": -2.5},
+        };
+        foreach hash<auto> i in (valid.pairIterator()) {
+            foreach hash<auto> v in (i.value.pairIterator()) {
+                string lexical = trim(v.key);
+                assertEq(lexical, ser(i.key, v.key), sprintf("%s: serialize %y", i.key, v.key));
+                assertEq(v.value, deser(i.key, v.key), sprintf("%s: deserialize %y", i.key, v.key));
+            }
+        }
+
+        # strings not in the lexical space of the type are rejected; they were serialized as given and deserialized
+        # as zero
+        hash<string, list<string>> invalid = {
+            "int": ("abc", "12abc", "1.5", "0x10", "1e3", "+", "1 2"),
+            "long": ("abc", "--1"),
+            "integer": ("abc", "1.0"),
+            "byte": ("x",),
+            "unsignedByte": ("1,5",),
+            "nonNegativeInteger": ("ten",),
+            "decimal": ("abc", "1e3", "INF", "NaN", ".", "1.2.3"),
+            "float": ("abc", "inf", "nan", "-NaN", "1e", "1.5.5", "e5", "Infinity"),
+            "double": ("abc", "1,5"),
+        };
+        foreach hash<auto> i in (invalid.pairIterator()) {
+            foreach string v in (i.value) {
+                assertThrows("SOAP-SERIALIZATION-ERROR", "not a valid lexical representation", ser, (i.key, v),
+                    sprintf("%s: serialize %y", i.key, v));
+                assertThrows("SOAP-DESERIALIZATION-ERROR", "not a valid lexical representation", deser, (i.key, v),
+                    sprintf("%s: deserialize %y", i.key, v));
+            }
+        }
+
+        # the special values of xs:float and xs:double
+        float inf = XsdBaseType::Inf;
+        float nan = inf - inf;
+        assertTrue(inf.infp());
+        assertTrue(nan.nanp());
+        foreach string elem in ("float", "double") {
+            assertEq("INF", ser(elem, inf), elem + ": serialize inf");
+            assertEq("-INF", ser(elem, -inf), elem + ": serialize -inf");
+            assertEq("NaN", ser(elem, nan), elem + ": serialize nan");
+            assertEq("INF", ser(elem, @inf@n), elem + ": serialize inf number");
+            assertEq("NaN", ser(elem, @nan@n), elem + ": serialize nan number");
+            foreach string v in ("INF", "-INF", "+INF", "NaN") {
+                assertEq(v, ser(elem, v), sprintf("%s: serialize %y", elem, v));
+            }
+            float f = deser(elem, "INF");
+            assertTrue(f.infp() && f > 0, elem + ": deserialize INF");
+            f = deser(elem, "+INF");
+            assertTrue(f.infp() && f > 0, elem + ": deserialize +INF");
+            f = deser(elem, "-INF");
+            assertTrue(f.infp() && f < 0, elem + ": deserialize -INF");
+            f = deser(elem, "NaN");
+            assertTrue(f.nanp(), elem + ": deserialize NaN");
+        }
+        # xs:decimal and the integer types have no special values
+        assertThrows("SOAP-SERIALIZATION-ERROR", "does not accept the value", ser, ("decimal", inf));
+        assertThrows("SOAP-SERIALIZATION-ERROR", "does not accept the value", ser, ("decimal", nan));
+        assertThrows("SOAP-SERIALIZATION-ERROR", "does not accept the value", ser, ("int", inf));
+        assertThrows("SOAP-SERIALIZATION-ERROR", "does not accept the value", ser, ("long", @nan@n));
+
+        # integral floating-point values are serialized as integers for the integer types; other values are rejected
+        assertEq("5", ser("int", 5.0));
+        assertEq("-7", ser("integer", -7.0n));
+        assertThrows("SOAP-SERIALIZATION-ERROR", "non-integral value", ser, ("int", 5.5));
+        assertThrows("SOAP-SERIALIZATION-ERROR", "non-integral value", ser, ("long", 1.25n));
+        # floating-point values are serialized for the floating-point types
+        assertEq("1.5", ser("decimal", 1.5));
+        assertEq("2.5", ser("double", 2.5n));
+        # xs:integer values that cannot be represented as an integer are deserialized as strings
+        assertEq("123456789012345678901234567890", deser("integer", "123456789012345678901234567890"));
+        assertEq("-123456789012345678901234567890", deser("integer", "-123456789012345678901234567890"));
+        assertEq("+99999999999999999999", deser("integer", "+99999999999999999999"));
+        assertEq(9223372036854775807, deser("integer", "+09223372036854775807"));
+        # range checks still apply
+        assertThrows("SOAP-SERIALIZATION-ERROR", "out of range", ser, ("byte", "128"));
+        assertThrows("SOAP-DESERIALIZATION-ERROR", "out of range", deser, ("byte", "-129"));
+        # xs:byte is signed
+        assertThrows("SOAP-DESERIALIZATION-ERROR", "out of range", deser, ("byte", "128"));
+        assertThrows("SOAP-DESERIALIZATION-ERROR", "out of range", deser, ("byte", "255"));
+        assertThrows("SOAP-SERIALIZATION-ERROR", "out of range", ser, ("byte", 200));
+        assertEq("-1", ser("byte", -1));
+        assertThrows("SOAP-SERIALIZATION-ERROR", "out of range", ser, ("unsignedByte", 256));
+        assertThrows("SOAP-DESERIALIZATION-ERROR", "out of range", deser, ("unsignedByte", "-1"));
+        # the unsigned types accept values above the maximum of the corresponding signed type
+        assertEq("65535", ser("unsignedShort", 65535));
+        assertEq(65535, deser("unsignedShort", "65535"));
+        assertThrows("SOAP-SERIALIZATION-ERROR", "out of range", ser, ("unsignedShort", 65536));
+        assertEq("4294967295", ser("unsignedInt", "4294967295"));
+        assertEq(4294967295, deser("unsignedInt", "4294967295"));
+        assertThrows("SOAP-SERIALIZATION-ERROR", "out of range", ser, ("unsignedInt", 4294967296));
+        assertThrows("SOAP-SERIALIZATION-ERROR", "negative", ser, ("nonNegativeInteger", "-1"));
+
+        # an empty value has no numeric value; it was deserialized as zero
+        foreach string elem in ("int", "long", "integer", "decimal", "float", "double", "level", "count") {
+            assertEq(NOTHING, deser(elem, ""), elem + ": empty element");
+            assertEq(NOTHING, deser(elem, "  "), elem + ": empty element with whitespace");
+        }
+        # an empty string cannot be serialized as a number
+        assertThrows("SOAP-SERIALIZATION-ERROR", "not a valid lexical representation", ser, ("int", ""));
+        assertThrows("SOAP-SERIALIZATION-ERROR", "not a valid lexical representation", ser, ("float", " "));
+
+        # enumerations of numeric types
+        assertEq(2, deser("level", "2"));
+        assertThrows("SOAP-DESERIALIZATION-ERROR", "enumeration", deser, ("level", "3"));
+        assertThrows("SOAP-DESERIALIZATION-ERROR", "not a valid lexical representation", deser, ("level", "two"));
+
+        # a numeric union member type no longer accepts strings that are not numbers
+        assertEq("ALL", ser("count", "ALL"));
+        assertEq("ALL", deser("count", "ALL"));
+        assertEq("12", ser("count", 12));
+        assertEq(12, deser("count", "12"));
+        foreach string v in ("abc", "12x", "ALLX") {
+            assertThrows("SOAP-SERIALIZATION-ERROR", "union types", ser, ("count", v),
+                sprintf("count: serialize %y", v));
+            assertThrows("SOAP-DESERIALIZATION-ERROR", "union types", deser, ("count", v),
+                sprintf("count: deserialize %y", v));
+        }
+        assertThrows("SOAP-SERIALIZATION-ERROR", "union types", ser, ("count", "65535"));
+
+        # the data provider types of the numeric types check the lexical space of string values
+        SoapDataProvider dp(ws);
+        hash<string, AbstractDataField> fields = dp.getChildProvider("Op").getRequestType().getFields()
+            .parameters.getType().getFields();
+        code accepts = auto sub (string elem, auto val) {
+            return fields{elem}.getType().acceptsValue(val);
+        };
+        foreach string elem in ("int", "long", "integer", "byte", "unsignedByte", "nonNegativeInteger", "decimal",
+            "float", "double") {
+            # optional elements have the "or nothing" variant of the type
+            assertEq(elem, cast<XsdNumericDataType>(fields{elem}.getType()).getXsdType(), elem + ": data provider type");
+            assertEq(NOTHING, accepts(elem, ""), elem + ": data provider: empty string");
+            assertEq(NOTHING, accepts(elem, " "), elem + ": data provider: whitespace");
+            assertThrows("RUNTIME-TYPE-ERROR", "not a valid lexical representation", accepts, (elem, "abc"),
+                elem + ": data provider: invalid string");
+        }
+        assertEq(5, accepts("int", "+5"));
+        assertEq(12, accepts("int", " 12 "));
+        assertEq(3, accepts("int", 3));
+        assertEq(7, accepts("int", 7.0));
+        assertEq(1.5, accepts("decimal", "1.5"));
+        assertThrows("RUNTIME-TYPE-ERROR", "not a valid lexical representation", accepts, ("decimal", "1e3"));
+        assertEq(1000.0, accepts("float", "1e3"));
+        float f = accepts("double", "-INF");
+        assertTrue(f.infp() && f < 0, "data provider: -INF");
+        f = accepts("float", "NaN");
+        assertTrue(f.nanp(), "data provider: NaN");
+        assertThrows("RUNTIME-TYPE-ERROR", "not a valid lexical representation", accepts, ("int", "12abc"));
+        # the numeric data provider type constants
+        assertEq(16, XsdNumericTypes.size());
+        map assertEq($1.key, $1.value.getXsdType()), XsdNumericTypes.pairIterator();
+    }
+
+    #! tests simpleType unions with anonymous member types restricting types declared in the schema (issue #9633)
+    unionMemberRestrictionTest() {
+        string path = get_script_dir() + "/union-member-restriction.wsdl";
+        # parsing the schema failed with PSEUDO-METHOD-DOES-NOT-EXIST for getDataProviderType()
+        WebService ws = WSDLLib::getWebServiceFromUrl(path);
+        WSOperation op = ws.getOperation("Op");
+
+        # the expected data provider types of the members of each union
+        hash<string, list<string>> member_types = {
+            "addrType": ("softstring", "softstring", "softstring"),
+            "deepType": ("XsdUnionType",),
+            "nestedType": ("XsdUnionType", "softstring"),
+            "laterUnionType": ("softstring", "softint"),
+            "mixedType": ("softstring", "softstring"),
+        };
+        foreach hash<auto> i in (member_types.pairIterator()) {
+            XsdSimpleType st = ws.getType(i.key, NOTHING)."^type^";
+            # every union has its data provider type after parsing, and the member types are resolved exactly once
+            assertTrue(st.dataType instanceof UnionDataType, i.key + ": data provider type created");
+            assertEq(i.value.size(), st.unionTypes.size(), i.key + ": member types");
+            assertEq(0, st.union.size(), i.key + ": no unresolved member types left");
+            assertTrue(XsdSimpleType::hasDataProviderType(st), i.key + ": has data provider type");
+            assertEq(i.value, (map $1.getName(), cast<UnionDataType>(st.getDataProviderType()).types),
+                i.key + ": member data provider types");
+        }
+
+        code roundtrip = auto sub (hash<auto> req) {
+            hash<auto> h = op.serializeRequest({"Req": req});
+            return op.deserializeRequest(parse_xml(h.body));
+        };
+        # values are serialized and deserialized with the member types restricting types declared in the schema
+        foreach hash<auto> req in ({"addr": "10.0.0.1"}, {"addr": "fe80::1"}, {"addr": "ERASE"},
+            {"deep": "LAST"}, {"deep": 5}, {"nested": "LAST"}, {"nested": 99},
+            {"mixed": "1.2.3.4"}, {"mixed": "fe80::2"}) {
+            hash<auto> rv = roundtrip(req);
+            assertEq(req, rv{keys req}, sprintf("round trip: %y", req));
+        }
+        # the facets of the restricted types are applied to the member types restricting them
+        assertThrows("SOAP-SERIALIZATION-ERROR", "union types", roundtrip, {"addr": "x"});
+        assertThrows("SOAP-SERIALIZATION-ERROR", "union types", roundtrip, {"deep": 100});
+        assertThrows("SOAP-SERIALIZATION-ERROR", "union types", roundtrip, {"nested": -1});
+        assertThrows("SOAP-SERIALIZATION-ERROR", "union types", roundtrip, {"mixed": "ERASE"});
+
+        # the data provider for the operation can be created and describes the union elements
+        SoapDataProvider dp(ws);
+        AbstractDataProviderType req_type = dp.getChildProvider("Op").getRequestType();
+        hash<string, AbstractDataField> fields = req_type.getFields().parameters.getType().getFields();
+        assertEq(("addr", "deep", "nested", "mixed"), keys fields);
+        map assertEq("XsdUnionType", $1.getType().getName(), $1.getName() + ": union field"),
+            fields.iterator();
+
+        # example messages can be generated; the example value for a union comes from its first member type
+        WSMessageHelper mh(ws);
+        hash<auto> ex = mh.getMessage(op.input);
+        assertEq(Type::String, ex.Req.addr.type());
+        assertEq("LAST", ex.Req.deep);
+
+        # the same applies when the restricted types are declared before the unions
+        string wsdl = ReadOnlyFile::readTextFile(path);
+        *string later = (wsdl =~ x/(            <xs:simpleType name="ipv4Type">.*<\/xs:simpleType>\n)        <\/xs:schema>/s)[0];
+        assertEq(Type::String, later.type());
+        string reordered = replace(replace(wsdl, later, ""), "            <!-- anonymous member types", later
+            + "            <!-- anonymous member types");
+        assertNeq(wsdl, reordered);
+        ws = new WebService(reordered);
+        op = ws.getOperation("Op");
+        assertEq({"addr": "fe80::1"}, roundtrip({"addr": "fe80::1"}){"addr",});
+
+        # a member type restricting a type that is not declared at all is still an error
+        assertThrows("WSDL-ERROR", "no such type \"noSuchType\"", sub () {
+            new WebService(replace(wsdl, "<xs:restriction base=\"ipv6Type\"/>",
+                "<xs:restriction base=\"noSuchType\"/>"));
+        });
+    }
+
     nilAttributeTest() {
         WebService ws = WSDLLib::getWebServiceFromUrl(get_script_dir() + "/nil-attribute.wsdl");
         WSOperation op = ws.getOperation("Op");
