@@ -64,18 +64,25 @@ else()
             AND NOT EXISTS "${_qore_xml_libxml2_archive}")
         set(_qore_xml_libxml2_downloaded FALSE)
         foreach(_qore_xml_libxml2_attempt RANGE 1 4)
+            # EXPECTED_HASH makes a failed transfer a configure error even with STATUS.
+            # Verify each successful transfer before publishing the archive instead.
             file(DOWNLOAD "${_qore_xml_libxml2_url}" "${_qore_xml_libxml2_archive}.part"
-                EXPECTED_HASH SHA256=${_qore_xml_libxml2_sha256}
                 TLS_VERIFY ON
                 INACTIVITY_TIMEOUT 60
                 STATUS _qore_xml_libxml2_status)
             list(GET _qore_xml_libxml2_status 0 _qore_xml_libxml2_code)
             if(_qore_xml_libxml2_code EQUAL 0)
-                file(RENAME "${_qore_xml_libxml2_archive}.part" "${_qore_xml_libxml2_archive}")
-                set(_qore_xml_libxml2_downloaded TRUE)
-                break()
+                file(SHA256 "${_qore_xml_libxml2_archive}.part" _qore_xml_libxml2_actual)
+                if(_qore_xml_libxml2_actual STREQUAL _qore_xml_libxml2_sha256)
+                    file(RENAME "${_qore_xml_libxml2_archive}.part" "${_qore_xml_libxml2_archive}")
+                    set(_qore_xml_libxml2_downloaded TRUE)
+                    break()
+                endif()
+                set(_qore_xml_libxml2_error
+                    "SHA256 mismatch: expected ${_qore_xml_libxml2_sha256}, got ${_qore_xml_libxml2_actual}")
+            else()
+                list(GET _qore_xml_libxml2_status 1 _qore_xml_libxml2_error)
             endif()
-            list(GET _qore_xml_libxml2_status 1 _qore_xml_libxml2_error)
             message(STATUS "XML module: download attempt ${_qore_xml_libxml2_attempt} of ${_qore_xml_libxml2_url} "
                 "failed: ${_qore_xml_libxml2_error}")
             file(REMOVE "${_qore_xml_libxml2_archive}.part")
