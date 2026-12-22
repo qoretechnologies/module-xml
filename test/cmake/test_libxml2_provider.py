@@ -6,6 +6,7 @@ Run with python3 test/cmake/test_libxml2_provider.py -v. XML_LIBXML2_SOURCE
 may name an unpacked pinned archive for offline execution. Logs and build
 artifacts are retained in the printed temporary directory for diagnosis.
 """
+import hashlib
 import os
 import json
 import re
@@ -20,9 +21,58 @@ import unittest
 REPO = Path(__file__).resolve().parents[2]
 
 
+class DownloadRetryTest(unittest.TestCase):
+    good = b"pinned libxml2 fixture"
+    bad = b"corrupt fixture"
+
+    def configure(self, attempts):
+        # Run the provider's download block in project mode. Each attempt gets its
+        # own file URL, so a missing file simulates a failed transfer offline.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        for i, data in enumerate(attempts, 1):
+            if data is not None:
+                (root / str(i)).write_bytes(data)
+        provider = (REPO / "cmake/QoreXmlLibXml2.cmake").read_text()
+        block = provider[provider.index("set(_qore_xml_libxml2_archive "):
+                         provider.index("FetchContent_Declare(qore_xml_libxml2")]
+        block = block.replace('${_qore_xml_libxml2_url}', root.as_uri() + '/${_qore_xml_libxml2_attempt}')
+        (root / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.16)\nproject(retry NONE)\n"
+            f"set(_qore_xml_libxml2_sha256 {hashlib.sha256(self.good).hexdigest()})\n"
+            + block)
+        build = root / "build"
+        result = subprocess.run(["cmake", "-S", root, "-B", build], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, timeout=30)
+        self.assertFalse(list((build / "_deps").glob("*.part")), result.stdout)
+        if result.returncode == 0:
+            archive, = (build / "_deps").glob("*.tar.xz")
+            self.assertEqual(self.good, archive.read_bytes())
+        else:
+            self.assertFalse(list((build / "_deps").glob("*.tar.xz")), result.stdout)
+        return result
+
+    def test_failed_transfer_then_success(self):
+        result = self.configure([None, self.good])
+        self.assertEqual(0, result.returncode, result.stdout)
+        self.assertIn("download attempt 1", result.stdout)
+
+    def test_wrong_hash_then_success(self):
+        result = self.configure([self.bad, self.good])
+        self.assertEqual(0, result.returncode, result.stdout)
+        for data in (self.bad, self.good):
+            self.assertIn(hashlib.sha256(data).hexdigest(), result.stdout)
+
+    def test_exhausted(self):
+        result = self.configure([self.bad] * 4)
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual(4, result.stdout.count("download attempt"), result.stdout)
+        self.assertIn("XML module: could not download", result.stdout)
+
+
 class SourceDistributionTest(unittest.TestCase):
     def test_private_decimal_parser_provenance_and_license(self):
-        import hashlib
         root = REPO / "cmake/third-party/fast_float"
         for name, digest in {
             "fast_float.h": "f23d93a4d1adf052e7b50e2a55ac54feeef91e188b71d35ae3038597e2659b90",
