@@ -40,7 +40,7 @@ class CrawlCancellation {
         return exists cancel_check;
     }
 
-    #! returns True if the crawl is canceled; the caller's code is not called again after it has returned True
+    #! returns True if the crawl is canceled; the caller's code is not asked for a new decision after it has returned True
     bool isCanceled() {
         if (!canceled && cancel_check && cancel_check()) {
             canceled = True;
@@ -117,6 +117,9 @@ public class WebCrawler {
 
     #! Minimum text length to keep a page (characters)
     const MinTextLength = 50;
+
+    #! The maximum number of URLs that are kept in addition to the queue
+    const MaxLinksLeft = 200000;
 
     #! Slice size for cancellable sleeps — bounds the worst-case latency
     #! between a cancel_check returning True and the crawler observing it
@@ -252,8 +255,13 @@ public class WebCrawler {
         # Requests sent so far, guarded by state_mutex: also those of redirects, repeated requests, robots.txt files
         # and sitemaps
         int num_attempts = 0;
-        # if URLs were found that were not queued, as no request was left for them
-        bool urls_left = False;
+        # the lists of URLs that were not looked at to their end, as there were as many URLs in the queue as requests are
+        # left: hashes with "urls", "pos", "depth" and "scope"
+        list<hash<auto>> links_left = ();
+        # the number of URLs in links_left
+        int num_links_left = 0;
+        # if URLs were dropped, as links_left was full
+        bool links_dropped = False;
         # the sitemaps whose errors were reported: a sitemap can be read twice
         hash<string, bool> sitemap_errors = {};
 
@@ -504,26 +512,83 @@ public class WebCrawler {
             }
             sitemap_errors{url} = True;
         }
-        error_callback(url, ex);
+        try {
+            error_callback(url, ex);
+        } catch (hash<ExceptionInfo> ex1) {
+            # an error of the caller's code is no error of a sitemap, and does not end the reading of the others
+        }
     }
 
-    #! Internal: adds the URLs of a page or a sitemap to the queue
-    /** Not more than there are requests left; further ones are recorded as left.  It must not be called with
-        \c state_mutex held, as the filters call code of the caller and look up addresses.
+    #! Internal: adds the URLs of a page or a sitemap to the queue, as long as requests are left for them
+    /** The rest is kept for fillQueue(), as a queued URL does not need a request if \c should_fetch_callback or a
+        \c robots.txt file refuses it.  It must not be called with \c state_mutex held, as the filters call code of the
+        caller and look up addresses.
     */
     private queueUrls(list<string> urls, int depth, hash<auto> url_scope) {
+        hash<auto> links = {"urls": urls, "pos": 0, "depth": depth, "scope": url_scope};
+        {
+            AutoLock al(state_mutex);
+            if (links_left) {
+                # the URLs found first are requested first
+                keepLinks(links, False);
+                return;
+            }
+        }
+        queueLinks(links, False);
+    }
+
+    #! Internal: queues URLs that were left, if the queue is empty; called while no page is fetched
+    /** After the call, \c links_left is empty, or its first URL is one that would be requested if a request were left
+    */
+    private fillQueue() {
+        while (True) {
+            hash<auto> links;
+            {
+                AutoLock al(state_mutex);
+                if (queue || !links_left || num_fetched >= max_pages) {
+                    return;
+                }
+                links = shift links_left;
+                num_links_left -= links.urls.size() - links.pos;
+            }
+            if (!queueLinks(links, True)) {
+                return;
+            }
+        }
+    }
+
+    #! Internal: keeps URLs for fillQueue(); called with \c state_mutex held
+    private keepLinks(hash<auto> links, bool first) {
+        int num = links.urls.size() - links.pos;
+        if (!first && num_links_left + num > MaxLinksLeft) {
+            links_dropped = True;
+            return;
+        }
+        num_links_left += num;
+        if (first) {
+            unshift links_left, links;
+        } else {
+            push links_left, links;
+        }
+    }
+
+    #! Internal: queues the URLs of a page or a sitemap from the given position
+    /** @return False if URLs are left or the crawl is canceled
+    */
+    private bool queueLinks(hash<auto> links, bool first) {
         # the hosts whose address was checked; it is checked again before each request
         hash<string, bool> hosts = {};
         int next_check = clock_getmillis();
-        foreach string url in (urls) {
+        list<string> urls = links.urls;
+        for (int i = links.pos, int e = urls.size(); i < e; ++i) {
             # the caller's code is not called for every URL
             if (cancellation.hasCheck() && clock_getmillis() >= next_check) {
                 if (cancellation.isCanceled()) {
-                    return;
+                    return False;
                 }
                 next_check = clock_getmillis() + CancelSlice.durationMilliseconds();
             }
-            *string normalized = WebCrawler::getUrlInScope(url, url_scope);
+            *string normalized = WebCrawler::getUrlInScope(urls[i], links.scope);
             if (!normalized || isVisited(normalized) || !acceptUrl(normalized, \hosts)) {
                 continue;
             }
@@ -532,12 +597,14 @@ public class WebCrawler {
                 continue;
             }
             if (num_attempts + queue.size() >= max_attempts) {
-                urls_left = True;
-                return;
+                links.pos = i;
+                keepLinks(links, first);
+                return False;
             }
             visited{normalized} = True;
-            queue += {"url": normalized, "depth": depth};
+            queue += {"url": normalized, "depth": links.depth};
         }
+        return True;
     }
 
     private bool isVisited(string url) {
@@ -811,6 +878,7 @@ public class WebCrawler {
     */
     list<hash<auto>> run() {
         while (True) {
+            fillQueue();
             # Cancellation check at the top of every batch — gives the caller
             # a deterministic upper bound on how long after a cancel request
             # the crawl will keep running (one batch's fetches at most)
@@ -830,7 +898,7 @@ public class WebCrawler {
                 if (num_attempts >= max_attempts) {
                     waiting = queue.size();
                 }
-                left = waiting || (urls_left && !queue);
+                left = waiting || (!queue && (links_left || links_dropped));
                 while (!waiting && queue && batch.size() < concurrency) {
                     batch += shift queue;
                 }
@@ -838,7 +906,7 @@ public class WebCrawler {
             if (left && error_callback) {
                 try {
                     throw "WEBCRAWLER-LIMIT-ERROR", sprintf("the crawl ends with URLs that were not requested (%d%s), as "
-                        "it is limited to %d requests (\"max_attempts\")", waiting, urls_left ? " or more" : "",
+                        "it is limited to %d requests (\"max_attempts\")", waiting, links_left || links_dropped ? " or more" : "",
                         max_attempts);
                 } catch (hash<ExceptionInfo> ex) {
                     error_callback(seed, ex);
@@ -923,8 +991,8 @@ return c.run();
           - \c max_attempts (int, default 4 * \c max_pages, at least 20): hard cap on the requests sent, whatever their
             outcome (a page, an error, an HTTP status other than 200, a file that is not HTML); redirects, requests
             that are sent again after a 429 or 503, \c robots.txt files and sitemaps count too, and sitemaps can use at
-            most half of the requests.  Not more URLs are queued than requests are left; if URLs are left when the
-            crawl ends, \c error_callback is called with \c WEBCRAWLER-LIMIT-ERROR
+            most half of the requests.  If URLs are left when the crawl ends, \c error_callback is called with
+            \c WEBCRAWLER-LIMIT-ERROR
           - \c page_domains (\c *softlist&lt;string&gt;): further domains whose pages are crawled: each stands for itself
             and its sub-domains, with \c http or \c https and the default port.  \c headers and cookies are never sent
             there, and the \c robots.txt file of each host is honored

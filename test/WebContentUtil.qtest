@@ -1217,10 +1217,107 @@ public class WebContentUtilTest inherits QUnit::Test {
             }};
         crawler = new PagesCrawler("http://www.example.com/", opts, pages, {});
         assertEq(1, crawler.run().size());
-        # one page, 19 links that are missing, and one more that is left; nine are refused
-        assertEq((29, 0), (calls, locked), "only the links that can be requested are looked at, without the lock");
+        # one page, 19 links that are missing, and one more that is left, which is looked at again at the end; nine are
+        # refused
+        assertEq((30, 0), (calls, locked), "only the links that can be requested are looked at, without the lock");
         assertEq((map sprintf("http://www.example.com/p%s WEBCRAWLER-HTTP-STATUS-ERROR", $1), ("0",) + (map $1,
             xrange(10, 28))) + "http://www.example.com/ WEBCRAWLER-LIMIT-ERROR", errors);
+
+        # a URL that is refused just before its request takes no place of others
+        foreach int num in ((50, 3000)) {
+            errors = ();
+            links = (map "known" + $1, xrange(num)) + (map "new" + $1, xrange(30));
+            pages = {"http://www.example.com/": longBody("Home", links)} + (map {"http://www.example.com/new"
+                + $1: longBody($1.toString(), ())}, xrange(30));
+            # one request at a time: otherwise the order of the answers decides which page is the last one
+            hash<auto> known_opts = {"allow_private_ips": True, "concurrency": 1, "error_callback": opts.error_callback,
+                "should_fetch_callback": bool sub (string u) { return u !~ /known/; }};
+            crawler = new PagesCrawler("http://www.example.com/", known_opts + {"max_pages": 10}, pages, {});
+            assertEq(("http://www.example.com/",) + (map "http://www.example.com/new" + $1, xrange(9)),
+                sort(map $1.url, crawler.run()), num + " known links");
+            assertEq((), errors);
+            # all requests are used, and the rest is reported
+            crawler = new PagesCrawler("http://www.example.com/", known_opts + {"max_attempts": 21}, pages, {});
+            assertEq(21, crawler.run().size());
+            assertEq(("http://www.example.com/ WEBCRAWLER-LIMIT-ERROR",), errors);
+            errors = ();
+            crawler = new PagesCrawler("http://www.example.com/", known_opts + {"max_attempts": 31}, pages, {});
+            assertEq((31, ()), (crawler.run().size(), errors), "no request is left, and no URL");
+            # more than one request at a time
+            crawler = new PagesCrawler("http://www.example.com/", known_opts + {"concurrency": 8}, pages, {});
+            assertEq((31, ()), (crawler.run().size(), errors));
+            # all links are refused: each is asked about once
+            int asked = 0;
+            crawler = new PagesCrawler("http://www.example.com/", known_opts + {"max_pages": 10,
+                "should_fetch_callback": bool sub (string u) {
+                    if (u =~ /example.com\/$/) {
+                        return True;
+                    }
+                    ++asked;
+                    return False;
+                }}, pages, {});
+            assertEq((1, num + 30, ()), (crawler.run().size(), asked, errors), "all links are refused");
+        }
+
+        # the rest of the links is not kept without a limit, which is reported
+        foreach int num in ((WebCrawler::MaxLinksLeft - 100, WebCrawler::MaxLinksLeft)) {
+            errors = ();
+            pages = {"http://www.example.com/": longBody("Home", ("a",) + (map "known" + $1, xrange(100))),
+                "http://www.example.com/a": longBody("A", (map "known", xrange(num)))};
+            crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "concurrency": 1,
+                "max_attempts": 20, "error_callback": opts.error_callback,
+                "should_fetch_callback": bool sub (string u) { return u !~ /known/; }}, pages, {});
+            assertEq(2, crawler.run().size());
+            assertEq(num == WebCrawler::MaxLinksLeft ? ("http://www.example.com/ WEBCRAWLER-LIMIT-ERROR",) : (), errors);
+        }
+
+        # links that were looked at do not count any more
+        errors = ();
+        list<string> many = map "known", xrange(WebCrawler::MaxLinksLeft - 50000);
+        pages = {"http://www.example.com/": longBody("Home", ("a",) + (map "known" + $1, xrange(100))),
+            "http://www.example.com/a": longBody("A", many + "b"),
+            "http://www.example.com/b": longBody("B", ("c",) + (map "known-b" + $1, xrange(100)) + many),
+            "http://www.example.com/c": longBody("C", ("d",)), "http://www.example.com/d": longBody("D", ())};
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "concurrency": 1,
+            "max_attempts": 20, "max_depth": 9, "error_callback": opts.error_callback,
+            "should_fetch_callback": bool sub (string u) { return u !~ /known/; }}, pages, {});
+        assertEq((5, ()), (crawler.run().size(), errors));
+
+        # the links found first are requested first
+        errors = ();
+        pages = {"http://www.example.com/": longBody("Home", ("a",) + (map "known" + $1, xrange(100)) + "z"),
+            "http://www.example.com/a": longBody("A", ("later",)), "http://www.example.com/z": longBody("Z", ()),
+            "http://www.example.com/later": longBody("L", ())};
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "concurrency": 1,
+            "max_attempts": 20, "error_callback": opts.error_callback,
+            "should_fetch_callback": bool sub (string u) { return u !~ /known/; }}, pages, {});
+        assertEq((map "http://www.example.com/" + $1, ("", "a", "z", "later")), (map $1.url, crawler.run()));
+        assertEq((), errors);
+
+        # canceled while the rest of the links is looked at: no error for the links of the other page
+        pages = {"http://www.example.com/": longBody("Home", ("a",) + (map "known" + $1, xrange(100))),
+            "http://www.example.com/a": longBody("A", (map "other" + $1, xrange(100)))};
+        bool cancel = False;
+        int asked = 0;
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "concurrency": 1,
+            "max_attempts": 20, "error_callback": opts.error_callback, "cancel_check": bool sub () { return cancel; },
+            "url_filter": bool sub (string u) {
+                if (asked < 18) {
+                    return True;
+                }
+                # the time after which the crawler asks again
+                cancel = True;
+                usleep(WebCrawler::CancelSlice + 50ms);
+                return False;
+            },
+            "should_fetch_callback": bool sub (string u) {
+                if (u !~ /known/) {
+                    return True;
+                }
+                ++asked;
+                return False;
+            }}, pages, {});
+        assertEq((2, (), 18, True), (crawler.run().size(), errors, asked, cancel), "canceled");
 
         # no URL is left if the others are refused
         errors = ();
@@ -1279,6 +1376,13 @@ public class WebContentUtilTest inherits QUnit::Test {
         list<string> expected = ("/s1.xml SITEMAP-HTTP-STATUS-ERROR", "http://127.0.0.1:1/s.xml SITEMAP-ORIGIN-ERROR",
             "/s2.xml XMLDOC-CONSTRUCTOR-ERROR");
         assertEq((url + "/", url + "/p"), (map $1.url, WebCrawler::crawl(url, opts)));
+        assertEq(expected, errors);
+        # an error of the caller's code changes nothing
+        errors = ();
+        assertEq(2, WebCrawler::crawl(url, opts + {"error_callback": sub (string u, hash<ExceptionInfo> ex) {
+            push errors, replace(u, url, "") + " " + ex.err;
+            throw "CALLBACK-ERROR", "error";
+        }}).size());
         assertEq(expected, errors);
         # once if the sitemap is read again as the seed is redirected
         errors = ();
