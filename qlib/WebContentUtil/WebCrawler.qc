@@ -24,6 +24,40 @@
 #! Main namespace
 public namespace WebContentUtil {
 
+#! Internal: the cancellation of a crawl
+class CrawlCancellation {
+    private {
+        *code<bool()> cancel_check;
+        bool canceled = False;
+    }
+
+    constructor(*code<bool()> cancel_check) {
+        self.cancel_check = cancel_check;
+    }
+
+    #! returns True if the crawl can be canceled
+    bool hasCheck() {
+        return exists cancel_check;
+    }
+
+    #! returns True if the crawl is canceled; the caller's code is not called again after it has returned True
+    bool isCanceled() {
+        if (!canceled && cancel_check && cancel_check()) {
+            canceled = True;
+        }
+        return canceled;
+    }
+
+    #! called before each request
+    /** @throw WEBCRAWLER-CANCELED the crawl is canceled
+    */
+    check(*string url) {
+        if (isCanceled()) {
+            throw "WEBCRAWLER-CANCELED", "the crawl was canceled";
+        }
+    }
+}
+
 #! Parallel BFS web crawler
 /** Crawls a website starting from a seed URL using breadth-first traversal with
     parallel HTTP requests via @ref HttpClientIo::HttpClientConnectionManager. Features:
@@ -32,7 +66,7 @@ public namespace WebContentUtil {
       single connection); automatic protocol auto-selection via Alt-Svc discovery upgrades
       from HTTP/2 to HTTP/3 when available
     - HTTP/1.1 fallback with multiple connections per host
-    - Redirect following (via \c request() method)
+    - Redirect following with a check of each target (see @ref WebContentUtil::WebFetcher "WebFetcher")
     - Automatic rate limiting detection and throttling on 429/503 responses
     - URL normalization and deduplication
     - SSRF protection (default-deny private/internal addresses)
@@ -68,6 +102,9 @@ public class WebCrawler {
 
     #! The default cap on requests sent is this many times max_pages
     const DefaultAttemptsFactor = 4;
+
+    #! The default cap on requests sent is at least this number
+    const MinDefaultAttempts = 20;
 
     #! Default number of concurrent requests per batch
     const DefaultConcurrency = 10;
@@ -121,7 +158,7 @@ public class WebCrawler {
 
     #! URL schemes the crawler can fetch
     /** The crawler is an HTTP client: it fetches with
-        @ref HttpClientIo::HttpClientConnectionManager "HttpClientConnectionManager"
+        @ref WebContentUtil::WebFetcher "WebFetcher"
         and discovers further URLs from HTML responses.  A seed using any other
         scheme cannot be crawled at all — see @ref checkCrawlableScheme().
     */
@@ -151,10 +188,11 @@ public class WebCrawler {
         *code<bool(string)> url_filter;
         #! Optional thread launcher — required under PO_NO_THREAD_CONTROL
         *code<int(code<nothing()>)> start_thread;
-        #! Optional cancellation hook — polled between batches and inside
-        #! rate-limit / crawl-delay sleeps; when it returns True the run
-        #! exits gracefully and returns whatever pages were collected so far
-        *code<bool()> cancel_check;
+        #! Optional cancellation hook — polled between batches, before each
+        #! request and inside rate-limit / crawl-delay sleeps; when it returns
+        #! True the run exits gracefully and returns whatever pages were
+        #! collected so far
+        CrawlCancellation cancellation;
         #! Optional pre-fetch filter — called with each URL just before the
         #! HTTP request; return False to skip the fetch entirely (no body,
         #! no link extraction, no page recorded).  Use cases: external
@@ -174,28 +212,30 @@ public class WebCrawler {
         *code<nothing(string, hash<ExceptionInfo>)> error_callback;
 
         # Derived configuration
-        string url_prefix;
-        *RobotsTxt robots;
+        # the origin and path that the crawled pages are below; guarded by state_mutex once the crawl runs, as the
+        # redirect of the seed can change it
+        hash<auto> scope;
+        # the seed; the caller's headers are sent only to its origin
+        string seed;
+        # further origins of robots.txt files and sitemaps
+        list<string> allowed_origins;
+        # if sitemaps are read
+        bool use_sitemap;
+        # the sitemap of the caller; otherwise that of the origin of the scope is read
+        *string sitemap_url;
+        # the robots.txt files by origin; one that does not exist is an empty one
+        hash<string, RobotsTxt> robots = {};
+        # the origins whose robots.txt file is being read by a thread
+        hash<string, Counter> robots_loading = {};
 
         # HTTP client
-        HttpClientIo::HttpClientConnectionManager mgr;
-        hash<auto> req_headers;
+        WebFetcher fetcher;
 
         # Caller-supplied extra headers (auth tokens, custom User-Agent
         # overrides, X-Forwarded-For for testing, etc.) merged into every
         # request after the built-in headers so callers can override
         # anything except the User-Agent default
         *hash<string, string> extra_headers;
-
-        # DNS pinning state — when dns_pin is True we resolve each unique
-        # host once via SsrfFilter::resolveAndValidate and cache the
-        # validated IP, then rewrite subsequent fetch URLs to use the IP
-        # directly (with Host header set to the original hostname).  This
-        # closes the TOCTOU window between SSRF check and HTTP fetch where
-        # a DNS-rebinding attack could flip the resolution to a private IP.
-        bool dns_pin;
-        Mutex dns_pin_mutex();
-        hash<string, *string> dns_pin_cache = {};
 
         # Shared crawl state — guarded by state_mutex
         Mutex state_mutex();
@@ -209,9 +249,13 @@ public class WebCrawler {
         # In non-streaming mode num_fetched == pages.size(), so behaviour is
         # unchanged for callers that accumulate results.
         int num_fetched = 0;
-        # Requests sent so far, guarded by state_mutex; a rate-limited request that is queued again is taken back, as
-        # it is sent again and is one attempt
+        # Requests sent so far, guarded by state_mutex: also those of redirects, repeated requests, robots.txt files
+        # and sitemaps
         int num_attempts = 0;
+        # if URLs were found that were not queued, as no request was left for them
+        bool urls_left = False;
+        # the sitemaps whose errors were reported: a sitemap can be read twice
+        hash<string, bool> sitemap_errors = {};
 
         # Per-batch state (reset each batch)
         int rate_limited;
@@ -241,7 +285,7 @@ public class WebCrawler {
             interrupted by a cancel_check returning True
     */
     private bool sleepDuration(date duration) {
-        if (!cancel_check) {
+        if (!cancellation.hasCheck()) {
             sleep_mutex.lock();
             on_exit sleep_mutex.unlock();
             sleep_cond.wait(sleep_mutex, duration);
@@ -251,7 +295,7 @@ public class WebCrawler {
         # cancel_check between slices.
         date remaining = duration;
         while (remaining > 0s) {
-            if (cancel_check()) {
+            if (cancellation.isCanceled()) {
                 return False;
             }
             date wait_dur = remaining < CancelSlice ? remaining : CancelSlice;
@@ -262,7 +306,7 @@ public class WebCrawler {
             }
             remaining -= wait_dur;
         }
-        return !cancel_check();
+        return !cancellation.isCanceled();
     }
 
     #! Construct a crawler from a seed URL and an options hash
@@ -274,11 +318,13 @@ public class WebCrawler {
             @ref CrawlableSchemes "http:// or https:// URL"
         @throw SSRF-BLOCKED if the seed URL targets a private/internal address
             and \c allow_private_ips is not True
+        @throw WEBCRAWLER-ROBOTS-ERROR if \c respect_robots is True and the robots.txt file of the seed is unreachable
+        @throw WEBCRAWLER-OPTION-ERROR an element of \c page_domains is not a domain
     */
     constructor(string seed_url, *hash<auto> opts) {
         max_depth = opts.max_depth ?? DefaultMaxDepth;
         max_pages = opts.max_pages ?? DefaultMaxPages;
-        max_attempts = opts.max_attempts ?? (max_pages * DefaultAttemptsFactor);
+        max_attempts = opts.max_attempts ?? max(max_pages * DefaultAttemptsFactor, MinDefaultAttempts);
         concurrency = opts.concurrency ?? DefaultConcurrency;
         delay_ms = opts.delay_ms ?? 0;
         progress = opts.progress;
@@ -287,6 +333,7 @@ public class WebCrawler {
         # Phase A options
         allow_private_ips = opts.allow_private_ips ?? False;
         blocked_hostnames = opts.blocked_hostnames;
+        allowed_origins = cast<list<string>>(map WebFetcher::getOrigin($1), opts.allowed_origins ?? ());
         list<string> skip_extensions = opts.skip_extensions ?? DefaultSkipExtensions;
         foreach string ext in (skip_extensions) {
             skip_ext_set{ext.lwr()} = True;
@@ -305,7 +352,7 @@ public class WebCrawler {
         extra_headers = opts.headers;
 
         # Caller-supplied cancellation hook
-        cancel_check = opts.cancel_check;
+        cancellation = new CrawlCancellation(opts.cancel_check);
 
         # Caller-supplied pre-fetch filter
         should_fetch_callback = opts.should_fetch_callback;
@@ -317,11 +364,11 @@ public class WebCrawler {
         error_callback = opts.error_callback;
 
         # Sitemap pre-seeding (Phase 5 feature 5)
-        bool use_sitemap = opts.use_sitemap ?? False;
-        *string sitemap_url = opts.sitemap_url;
+        use_sitemap = opts.use_sitemap ?? False;
+        sitemap_url = opts.sitemap_url;
 
         # DNS pinning (Phase 5 feature 6)
-        dns_pin = opts.dns_pin ?? False;
+        bool dns_pin = opts.dns_pin ?? False;
 
         # Reject a seed the crawler could never fetch before validating the
         # target: otherwise the failure surfaces from the SSRF check, which
@@ -334,155 +381,417 @@ public class WebCrawler {
             "blocked_hostnames": blocked_hostnames,
         });
 
+        seed = seed_url;
+
+        scope = WebCrawler::getScope(seed_url) + {"domains": WebCrawler::getDomains(opts.page_domains)};
+
         # Phase C: fetch robots.txt for the seed origin
         if (respect_robots) {
-            robots = RobotsTxt::fetch(seed_url, user_agent, NOTHING, extra_headers);
-            if (robots) {
-                *int rdelay = robots.getCrawlDelay();
-                if (rdelay && rdelay * 1000 > delay_ms) {
-                    delay_ms = rdelay * 1000;
+            try {
+                requireRobots(seed_url);
+            } catch (hash<ExceptionInfo> ex) {
+                # run() returns no page if the crawl was canceled
+                if (ex.err != "WEBCRAWLER-CANCELED") {
+                    rethrow;
                 }
             }
         }
 
-        # Determine the URL prefix for same-site filtering
-        *string up = (seed_url =~ x/^(https?:\/\/[^\/]+\/[^?#]*)/)[0];
-        if (!up) {
-            up = seed_url;
-        }
-        if (up =~ /\.[a-z]+$/i) {
-            up = dirname(up) + "/";
-        }
-        url_prefix = up;
-
         # Seed the crawl atomically
         string seed_norm = UrlNormalizer::normalize(seed_url);
         visited{seed_norm} = True;
-        queue += {"url": seed_norm, "depth": 0};
+        queue += {"url": seed_norm, "depth": 0, "is_seed": True};
 
         # HTTP client
-        mgr = new HttpClientIo::HttpClientConnectionManager(
-            <HttpClientIo::HttpClientConnectionManagerOptions>{
-                "connect_timeout": DefaultConnectTimeout,
-                "request_timeout": DefaultRequestTimeout,
-            });
-        req_headers = {
-            "User-Agent": user_agent,
-        };
-        # Merge caller-supplied headers; caller wins over the built-in
-        # User-Agent so e.g. an Authorization header doesn't get clobbered
-        # but a custom UA does override the constructor default
-        if (extra_headers) {
-            req_headers += extra_headers;
-        }
+        fetcher = new WebFetcher({
+            "allow_private": allow_private_ips,
+            "blocked_hostnames": blocked_hostnames,
+            "dns_pin": dns_pin,
+            "connect_timeout": DefaultConnectTimeout,
+            "request_timeout": DefaultRequestTimeout,
+            "max_response_bytes": max_response_bytes,
+            # the crawler is not referred to, as it holds the fetcher
+            "before_request": \cancellation.check(),
+        });
 
         # Pre-seed the queue from sitemap.xml if requested.  Sitemap URLs
         # are subject to the same scope/dedup/SSRF filters as URLs
         # discovered through link extraction during the BFS — see the
         # filter chain in fetchOne() at the link-claim step.
         if (use_sitemap) {
-            seedFromSitemap(sitemap_url ?? sprintf("%s/sitemap.xml", originOf(seed_url)));
+            seedFromSitemap();
         }
+    }
+
+    #! Internal: returns the domains of the \c page_domains option in the form in which hosts are compared
+    private static list<string> getDomains(*softlist<string> domains) {
+        list<string> rv = ();
+        foreach string domain in (domains ?? ()) {
+            if (!SsrfFilter::isValidHost(domain) || domain.startsWith(".")) {
+                throw "WEBCRAWLER-OPTION-ERROR", sprintf("%y in \"page_domains\" is not a domain", domain);
+            }
+            rv += SsrfFilter::normalizeHost(domain);
+        }
+        return rv;
+    }
+
+    #! Internal: counts a request
+    /** @param limit the number of requests that can be sent
+
+        @throw WEBCRAWLER-LIMIT-ERROR the limit is reached
+    */
+    private countRequest(int limit) {
+        AutoLock al(state_mutex);
+        if (num_attempts >= limit) {
+            throw "WEBCRAWLER-LIMIT-ERROR", sprintf("the crawl has sent %d requests; \"max_attempts\" is %d",
+                num_attempts, max_attempts);
+        }
+        ++num_attempts;
     }
 
     #! Internal: pre-seed the queue with URLs discovered from a sitemap.xml
     /** Fetches the sitemap via @ref SitemapParser::fetchAndParse(), normalizes
         each URL, and adds those that pass the same filter chain the BFS link
-        extractor uses (URL prefix, dedup against \c visited, scheme/extension
-        filters, robots.txt, SSRF).  Failures are logged silently — sitemap
+        extractor uses (scope, dedup against \c visited, scheme/extension
+        filters, url_filter, robots.txt, SSRF).  Failures are logged silently — sitemap
         seeding is best-effort and the crawl falls back to BFS-only.
 
-        @param url the URL of the sitemap or sitemap-index file to fetch
+        Sitemaps can use half of the requests of the crawl, so that some are left for pages.
     */
-    private seedFromSitemap(string url) {
+    private seedFromSitemap() {
+        string url = sitemap_url ?? scope.origin + "/sitemap.xml";
         list<string> sitemap_urls;
         try {
             sitemap_urls = SitemapParser::fetchAndParse(url, {
                 "user_agent": user_agent,
                 "headers": extra_headers,
+                "origin_url": seed,
+                "allowed_origins": (scope.origin,) + allowed_origins,
+                "allow_private": allow_private_ips,
+                "blocked_hostnames": blocked_hostnames,
+                "before_request": sub (string request_url) {
+                    cancellation.check();
+                    countRequest(max_attempts / 2);
+                },
+                "error_callback": sub (string error_url, hash<ExceptionInfo> ex) {
+                    reportSitemapError(url, error_url, ex);
+                },
             });
         } catch (hash<ExceptionInfo> ex) {
             return;
         }
-        foreach string surl in (sitemap_urls) {
-            string normalized = UrlNormalizer::normalize(surl);
+        hash<auto> current_scope;
+        {
+            AutoLock al(state_mutex);
+            current_scope = scope;
+        }
+        queueUrls(sitemap_urls, 0, current_scope);
+    }
+
+    #! Internal: reports a sitemap that was not read, once
+    /** @param main_url the first sitemap; if the caller has not named it, a site without one (status 404 or 410) is not
+        an error
+    */
+    private reportSitemapError(string main_url, string url, hash<ExceptionInfo> ex) {
+        if (!error_callback || ex.err == "WEBCRAWLER-CANCELED"
+                || (!sitemap_url && url == main_url && ex.err == "SITEMAP-HTTP-STATUS-ERROR" && ex.desc =~ /^HTTP (404|410) /)) {
+            return;
+        }
+        {
+            AutoLock al(state_mutex);
+            if (sitemap_errors{url}) {
+                return;
+            }
+            sitemap_errors{url} = True;
+        }
+        error_callback(url, ex);
+    }
+
+    #! Internal: adds the URLs of a page or a sitemap to the queue
+    /** Not more than there are requests left; further ones are recorded as left.  It must not be called with
+        \c state_mutex held, as the filters call code of the caller and look up addresses.
+    */
+    private queueUrls(list<string> urls, int depth, hash<auto> url_scope) {
+        # the hosts whose address was checked; it is checked again before each request
+        hash<string, bool> hosts = {};
+        int next_check = clock_getmillis();
+        foreach string url in (urls) {
+            # the caller's code is not called for every URL
+            if (cancellation.hasCheck() && clock_getmillis() >= next_check) {
+                if (cancellation.isCanceled()) {
+                    return;
+                }
+                next_check = clock_getmillis() + CancelSlice.durationMilliseconds();
+            }
+            *string normalized = WebCrawler::getUrlInScope(url, url_scope);
+            if (!normalized || isVisited(normalized) || !acceptUrl(normalized, \hosts)) {
+                continue;
+            }
+            AutoLock al(state_mutex);
             if (visited{normalized}) {
                 continue;
             }
-            # Same-site filter: only seed URLs under the seed prefix
-            if (normalized.find(url_prefix) != 0) {
-                continue;
-            }
-            # Extension and scheme filters
-            if (WebCrawler::hasBlockedExtension(normalized, skip_ext_set)) {
-                continue;
-            }
-            # robots.txt
-            if (robots) {
-                hash<auto> link_parts = parse_url(normalized);
-                string link_path = link_parts.path ?? "/";
-                if (!robots.isAllowed(link_path)) {
-                    continue;
-                }
-            }
-            # SSRF
-            try {
-                SsrfFilter::checkUrl(normalized, {
-                    "allow_private": allow_private_ips,
-                    "blocked_hostnames": blocked_hostnames,
-                });
-            } catch (hash<ExceptionInfo> ex) {
-                continue;
+            if (num_attempts + queue.size() >= max_attempts) {
+                urls_left = True;
+                return;
             }
             visited{normalized} = True;
-            queue += {"url": normalized, "depth": 0};
+            queue += {"url": normalized, "depth": depth};
         }
     }
 
-    #! Internal: extract scheme://host[:port] from a URL
-    private static string originOf(string url) {
-        *string origin = (url =~ x/^(https?:\/\/[^\/?#]+)/)[0];
-        return origin ?? url;
+    private bool isVisited(string url) {
+        AutoLock al(state_mutex);
+        return visited{url} ?? False;
     }
 
-    #! Internal: look up or compute the pinned IP for a host
-    /** Cache key is the bare hostname (no scheme/port).  On first sight,
-        calls @ref SsrfFilter::resolveAndValidate to validate AND get the
-        first public IP, then caches the result for the rest of the crawl.
-        On subsequent lookups returns the cached value without re-resolving
-        — DNS pinning means once we've validated a host, we don't ask DNS
-        about it again.
-
-        SSRF rejections from resolveAndValidate are cached as NOTHING-with-
-        a-tombstone-marker so subsequent fetches for the same host are
-        skipped without re-attempting DNS.
-
-        @param host the hostname to resolve and pin
-        @return the validated public IP, or NOTHING if the host is already
-            an IP literal (no pinning needed) or DNS resolution failed
-            (caller should fall back to the unpinned hostname)
-        @throw SSRF-BLOCKED if the host resolves to a private/blocked address
+    #! Internal: returns the robots.txt file of the origin of a URL
+    /** The file is read by the first thread that needs it; it must not hold \c state_mutex.
     */
-    private *string resolvePinnedIp(string host) {
-        dns_pin_mutex.lock();
-        on_exit dns_pin_mutex.unlock();
-        if (dns_pin_cache.hasKey(host)) {
-            return dns_pin_cache{host};
+    private RobotsTxt getRobots(string url) {
+        string origin = WebFetcher::getOrigin(url);
+        while (True) {
+            *Counter other;
+            {
+                AutoLock al(state_mutex);
+                if (*RobotsTxt known = robots{origin}) {
+                    return known;
+                }
+                other = robots_loading{origin};
+                if (!other) {
+                    robots_loading{origin} = new Counter(1);
+                }
+            }
+            if (other) {
+                other.waitForZero();
+                continue;
+            }
+            on_exit {
+                AutoLock al(state_mutex);
+                Counter done = remove robots_loading{origin};
+                done.dec();
+            }
+            RobotsTxt loaded = readRobots(origin) ?? new RobotsTxt("", user_agent);
+            {
+                AutoLock al(state_mutex);
+                robots{origin} = loaded;
+                # the target of a redirect to another site does not delay the crawl
+                if (origin == scope.origin || WebCrawler::inDomains(origin, scope.domains ?? ())) {
+                    setCrawlDelay(loaded);
+                }
+            }
+            return loaded;
         }
-        *string ip;
+    }
+
+    #! Internal: applies the delay of a robots.txt file; called with \c state_mutex held
+    private setCrawlDelay(RobotsTxt file) {
+        *int rdelay = file.getCrawlDelay();
+        if (rdelay && rdelay * 1000 > delay_ms) {
+            delay_ms = rdelay * 1000;
+        }
+    }
+
+    #! Internal: reads the robots.txt file of an origin
+    private *RobotsTxt readRobots(string origin) {
+        return RobotsTxt::fetch(origin, user_agent, NOTHING, extra_headers, {
+            "origin_url": seed,
+            "allow_private": allow_private_ips,
+            "blocked_hostnames": blocked_hostnames,
+            "before_request": sub (string request_url) {
+                cancellation.check();
+                countRequest(max_attempts);
+            },
+        });
+    }
+
+    #! Internal: reads the robots.txt file of the origin of the scope
+    /** @throw WEBCRAWLER-ROBOTS-ERROR the file is unreachable, so that nothing can be crawled
+        @throw WEBCRAWLER-CANCELED the crawl is canceled
+    */
+    private requireRobots(string url) {
+        if (*string error = getRobots(url).getError()) {
+            cancellation.check();
+            throw "WEBCRAWLER-ROBOTS-ERROR", sprintf("the site is not crawled, as %y cannot be read: %s",
+                WebFetcher::getOrigin(url) + "/robots.txt", error);
+        }
+    }
+
+    #! Internal: returns True if robots.txt allows a URL
+    /** @throw WEBCRAWLER-ROBOTS-ERROR the file is unreachable
+    */
+    private bool isAllowedByRobots(string url) {
+        if (!respect_robots) {
+            return True;
+        }
+        requireRobots(url);
+        return getRobots(url).isAllowed(parse_url(url).path ?? "/");
+    }
+
+    #! Internal: returns the scope of a crawl that starts at a URL
+    /** The scope is the origin of the URL and everything below its path; the last segment of a path with a file
+        extension is the name of a page and not part of it, unless a slash follows it.
+
+        @param url the URL
+
+        @return a hash with the keys \c origin and \c path; the path does not end with a slash
+    */
+    private static hash<auto> getScope(string url) {
+        bool directory = WebCrawler::getPath(UrlNormalizer::normalize(url, {"preserve_trailing_slash": True}))
+            .endsWith("/");
+        url = UrlNormalizer::normalize(url);
+        string path = WebCrawler::getPath(url);
+        if (!directory && path =~ /\.[a-z]+$/i) {
+            path = regex_subst(path, "/[^/]*$", "");
+        }
+        return {"origin": WebFetcher::getOrigin(url), "path": path == "/" ? "" : path};
+    }
+
+    #! Internal: returns the path of a normalized URL without its query
+    private static string getPath(string url) {
+        return regex_subst(parse_url(url).path ?? "/", "[?#].*$", "", RE_DotAll);
+    }
+
+    #! Internal: returns True if a normalized URL is in a scope
+    private static bool inScope(string url, hash<auto> scope) {
+        if (url !~ /^https?:\/\//) {
+            return False;
+        }
+        string path = WebCrawler::getPath(url);
+        return (WebFetcher::getOrigin(url) == scope.origin
+                && (path == scope.path || path.startsWith(scope.path + "/"))
+                && (scope.path == "" || !WebCrawler::hasHiddenParent(path)))
+            || WebCrawler::inDomains(url, scope.domains ?? ());
+    }
+
+    #! Internal: returns True if a server can read a ".." segment in a normalized path
+    /** That is, one next to an encoded slash, to a backslash, or before path parameters
+    */
+    private static bool hasHiddenParent(string path) {
+        path = regex_subst(path, "%2[fF]|%5[cC]|\\\\", "/", RE_Global);
+        return path =~ /\/\.\.(;|\/|$)/;
+    }
+
+    #! Internal: returns True if the host of a URL is one of the domains or a sub-domain, and the port is the default
+    private static bool inDomains(string url, list<string> domains) {
+        if (!domains) {
+            return False;
+        }
+        # an origin has no default port
+        hash<auto> parts = parse_url(WebFetcher::getOrigin(url));
+        if (exists parts.port) {
+            return False;
+        }
+        string host = SsrfFilter::normalizeHost(parts.host);
+        bool is_ip = ip_address_type(host) != "invalid";
+        return (select domains, host == $1 || (!is_ip && host.endsWith("." + $1))) ? True : False;
+    }
+
+    #! Internal: returns the normalized form of a URL; @ref nothing if it is invalid or not in the scope
+    /** An invalid URL of a page or a sitemap does not end the processing of the others
+    */
+    private static *string getUrlInScope(string url, hash<auto> scope) {
         try {
-            ip = SsrfFilter::resolveAndValidate("http://" + host + "/", {
+            string normalized = UrlNormalizer::normalize(url);
+            return WebCrawler::inScope(normalized, scope) ? normalized : NOTHING;
+        } catch (hash<ExceptionInfo> ex) {
+            return NOTHING;
+        }
+    }
+
+    #! Internal: returns True if a URL that a page or a sitemap names can be crawled
+    /** Must not be called with \c state_mutex held.
+
+        Filters in order:
+        -# URL extension blacklist (Phase A)
+        -# caller-supplied url_filter
+        -# robots.txt Disallow (Phase C), if the file of the origin was read; otherwise it is read and checked before
+           the request
+        -# SSRF check (Phase A) — DNS-resolved
+
+        Cheap filters first; SSRF is last because it's a DNS lookup.
+
+        @param url the normalized URL
+        @param hosts the results of the last check by host
+    */
+    private bool acceptUrl(string url, reference<hash<string, bool>> hosts) {
+        if (WebCrawler::hasBlockedExtension(url, skip_ext_set) || (url_filter && !url_filter(url))) {
+            return False;
+        }
+        *RobotsTxt known;
+        {
+            AutoLock al(state_mutex);
+            known = robots{WebFetcher::getOrigin(url)};
+        }
+        hash<auto> parts = parse_url(url);
+        if (known && !known.isAllowed(parts.path ?? "/")) {
+            return False;
+        }
+        if (hosts.hasKey(parts.host)) {
+            return hosts{parts.host};
+        }
+        hosts{parts.host} = False;
+        try {
+            SsrfFilter::checkUrl(url, {
                 "allow_private": allow_private_ips,
                 "blocked_hostnames": blocked_hostnames,
             });
         } catch (hash<ExceptionInfo> ex) {
-            # Cache the rejection as NOTHING so we don't re-resolve next time;
-            # the caller's exception handler in fetchOne will skip this URL
-            dns_pin_cache{host} = NOTHING;
-            rethrow;
+            return False;
         }
-        dns_pin_cache{host} = ip;
-        return ip;
+        hosts{parts.host} = True;
+        return True;
+    }
+
+    #! Internal: returns True if the redirect of a page to a URL is followed
+    /** The filters of the caller apply to the target as to the URL of a page, and the robots.txt file of its origin,
+        also if it is not in the scope. The address of the target is checked by the fetcher.  The request is counted.
+
+        @param url the target of the redirect
+        @param is_seed if the page is the seed: \c url_filter is not asked if the target is of the same site
+    */
+    private bool acceptRedirect(string url, bool is_seed) {
+        string normalized = UrlNormalizer::normalize(url);
+        bool same_site = is_seed && WebFetcher::isSameSite(seed, normalized);
+        if ((!same_site && (WebCrawler::hasBlockedExtension(normalized, skip_ext_set)
+                || (url_filter && !url_filter(normalized))))
+                || (should_fetch_callback && !should_fetch_callback(normalized))) {
+            return False;
+        }
+        if (!isAllowedByRobots(normalized)) {
+            return False;
+        }
+        countRequest(max_attempts);
+        return True;
+    }
+
+    #! Internal: moves the scope to another origin that the seed was redirected to
+    /** The path of the scope is kept if the seed was redirected to a page below it, such as from
+        \c "http://example.com/docs" to \c "https://www.example.com/docs/"; otherwise it is that of the target.
+
+        The scope moves on the same site, and to any other target that \c url_filter accepted.
+    */
+    private moveScope(string url) {
+        hash<auto> new_scope = scope + WebCrawler::getScope(url);
+        if (new_scope.origin == scope.origin || (!url_filter && !WebFetcher::isSameSite(seed, url))) {
+            return;
+        }
+        if (WebCrawler::inScope(UrlNormalizer::normalize(url), {"origin": new_scope.origin, "path": scope.path})) {
+            new_scope.path = scope.path;
+        }
+        # it was read before the redirect was followed
+        *RobotsTxt file = respect_robots ? getRobots(url) : NOTHING;
+        {
+            AutoLock al(state_mutex);
+            scope = new_scope;
+            if (file) {
+                setCrawlDelay(file);
+            }
+        }
+        # the URLs of the sitemap that were not in the scope before can be now
+        if (use_sitemap) {
+            seedFromSitemap();
+        }
     }
 
     #! Run the crawl and return the collected pages
@@ -494,25 +803,45 @@ public class WebCrawler {
           - \c url (string): the page URL
           - \c title (string): the page title (from HTML &lt;title&gt; tag, or URL if none)
           - \c content (string): extracted plain text content
+          - \c requested_url (string): only if the request was redirected to another page: the URL requested; \c url
+            is the URL of the page that was received
+          - \c redirect_codes (list of ints): only if the request was redirected: the status code of each redirect; the
+            page has moved for good only if all are 301 or 308 (a redirect to a login page is usually a 302 or 303)
+          - \c out_of_scope (bool): only if the page is not in the scope of the crawl: @ref True
     */
     list<hash<auto>> run() {
         while (True) {
             # Cancellation check at the top of every batch — gives the caller
             # a deterministic upper bound on how long after a cancel request
             # the crawl will keep running (one batch's fetches at most)
-            if (cancel_check && cancel_check()) {
+            if (cancellation.isCanceled()) {
                 break;
             }
             # Drain a batch from the queue atomically
             list<hash<auto>> batch;
+            int waiting = 0;
+            bool left = False;
             {
                 state_mutex.lock();
                 on_exit state_mutex.unlock();
-                if (num_fetched >= max_pages || num_attempts >= max_attempts) {
+                if (num_fetched >= max_pages) {
                     break;
                 }
-                while (queue && batch.size() < concurrency) {
+                if (num_attempts >= max_attempts) {
+                    waiting = queue.size();
+                }
+                left = waiting || (urls_left && !queue);
+                while (!waiting && queue && batch.size() < concurrency) {
                     batch += shift queue;
+                }
+            }
+            if (left && error_callback) {
+                try {
+                    throw "WEBCRAWLER-LIMIT-ERROR", sprintf("the crawl ends with URLs that were not requested (%d%s), as "
+                        "it is limited to %d requests (\"max_attempts\")", waiting, urls_left ? " or more" : "",
+                        max_attempts);
+                } catch (hash<ExceptionInfo> ex) {
+                    error_callback(seed, ex);
                 }
             }
             if (!batch) {
@@ -591,42 +920,56 @@ return c.run();
         @param opts crawl options hash:
           - \c max_depth (int, default 3): maximum link-follow depth
           - \c max_pages (int, default 500): hard page cap
-          - \c max_attempts (int, default 4 * \c max_pages): hard cap on the requests sent, whatever their outcome
-            (a page, an error, an HTTP status other than 200, a file that is not HTML); a request that is sent again
-            after a 429 or 503 counts once
+          - \c max_attempts (int, default 4 * \c max_pages, at least 20): hard cap on the requests sent, whatever their
+            outcome (a page, an error, an HTTP status other than 200, a file that is not HTML); redirects, requests
+            that are sent again after a 429 or 503, \c robots.txt files and sitemaps count too, and sitemaps can use at
+            most half of the requests.  Not more URLs are queued than requests are left; if URLs are left when the
+            crawl ends, \c error_callback is called with \c WEBCRAWLER-LIMIT-ERROR
+          - \c page_domains (\c *softlist&lt;string&gt;): further domains whose pages are crawled: each stands for itself
+            and its sub-domains, with \c http or \c https and the default port.  \c headers and cookies are never sent
+            there, and the \c robots.txt file of each host is honored
           - \c concurrency (int, default 10): parallel requests per batch
           - \c delay_ms (int, default 0): delay between batches in milliseconds
           - \c progress (\c *code<nothing(int, int)>): progress callback (pages, queued)
-          - \c url_filter (\c *code<bool(string)>): return True to accept a URL
+          - \c url_filter (\c *code<bool(string)>): return True to accept a URL; called with the URLs of
+            links and sitemaps and with the target of each redirect of a page, but for a redirect of the seed on the
+            same site (see the note below).  It can be called in several threads at the same time
           - \c skip_extensions (\c *list&lt;string&gt;): URL extensions to skip pre-fetch
           - \c allow_private_ips (bool, default False): allow private/internal targets
           - \c blocked_hostnames (\c *list&lt;string&gt;): additional blocked hostnames
           - \c user_agent (\c *string): User-Agent header
-          - \c max_response_bytes (int, default 10485760): skip pages larger than this
+          - \c max_response_bytes (int, default 10485760): skip pages larger than this; they are reported with
+            \c error_callback, as their links are missing
           - \c min_text_length (int, default 50): drop pages whose extracted text is
             shorter than this many characters; set to 0 to keep every fetched page
             regardless of size (callers that store HTML and let downstream stages
             handle small content should pass 0)
-          - \c respect_robots (bool, default True): honor robots.txt
+          - \c respect_robots (bool, default True): honor robots.txt; as in RFC 9309, a file that does not exist (a 4xx
+            status) allows everything, and a site whose file is unreachable is not crawled.  The file is read from
+            the target of a redirect, also at another host.  The target of each redirect of a page is checked against
+            the file of its own origin, also for the seed
           - \c headers (\c *hash<string, string>): extra HTTP request headers added
-            to every request — typically auth credentials (\c Authorization,
-            \c Cookie), session tokens, or custom \c X- headers
+            to every request to the origin (scheme, host and port) of \a seed_url — typically auth
+            credentials (\c Authorization, \c Cookie), session tokens, or custom \c X- headers;
+            they are never sent to another origin
           - \c cancel_check (\c *code<bool()>): cancellation hook polled between
-            batches and inside rate-limit / crawl-delay sleeps; return True to
+            batches, before each request, also of a redirect, and inside rate-limit / crawl-delay sleeps; return True to
             cause the run to exit gracefully and return whatever pages were
-            collected so far.  Worst-case latency between cancel and return is
-            ~250 ms regardless of \c delay_ms
+            collected so far.  A request that has been sent is not interrupted: it can take up to 10 seconds for the
+            connection and 30 seconds for the response; otherwise the latency between cancel and return is
+            ~250 ms regardless of \c delay_ms.  It can be called in several threads at the same time
           - \c should_fetch_callback (\c *code<bool(string)>): pre-fetch filter
             called with each URL just before the HTTP round trip; return False
             to skip the fetch entirely (no body, no link extraction, no page
-            recorded).  Use cases: external denylists, cache-based dedup,
+            recorded); also called with the target of each redirect.  Use cases: external denylists, cache-based dedup,
             per-tenant URL policies that change between crawls.  Note that
             this is a *pre*-fetch hook; for *post*-fetch decisions (e.g.
             content-hash change detection where the body is needed) use
             \c page_callback instead
           - \c page_callback (\c *code<*hash&lt;auto&gt;(hash&lt;auto&gt;)>): post-fetch
             hook called with a rich page hash containing \c url, \c title,
-            \c content, \c raw_body, \c response_headers, \c depth.  Return
+            \c content, \c raw_body, \c response_headers, \c depth, and \c requested_url,
+            \c redirect_codes and \c out_of_scope as in the result of @ref run().  Return
             either a (possibly modified) page hash to include in the result
             list, or @ref nothing to skip accumulation entirely (streaming /
             memory-pressure mode where the caller already persisted the page
@@ -635,35 +978,49 @@ return c.run();
             The callback is invoked outside the state mutex to avoid deadlocks
             when it acquires its own locks (e.g. DB transactions)
           - \c error_callback (\c *code<nothing(string, hash<ExceptionInfo>)>):
-            called when a page fetch fails, with the URL and exception info.
+            called when a page fetch fails, with the URL and exception info; also for a page that is too large or is
+            not HTML (\c WEBCRAWLER-CONTENT-TYPE-ERROR), and with \c use_sitemap for a sitemap that cannot be read,
+            but for a \c /sitemap.xml that does not exist (status 404 or 410).
             Without this callback, fetch errors are silent (the URL is skipped)
           - \c use_sitemap (bool, default False): pre-seed the BFS queue from
             \c /sitemap.xml at the seed origin (or from \c sitemap_url if set).
             Sitemap-index files are recursively followed up to 3 levels deep.
             Discovered URLs are subject to the same scope/dedup/SSRF/robots.txt
-            filters as URLs found via link extraction.  Sitemap fetch failures
-            are silent — the crawl falls back to BFS-only
+            filters as URLs found via link extraction.  A sitemap that cannot be read is reported with
+            \c error_callback, and the crawl goes on without it
           - \c sitemap_url (\c *string): explicit sitemap URL to use when
             \c use_sitemap is True; defaults to \c {seed_origin}/sitemap.xml
-          - \c dns_pin (bool, default False): SSRF TOCTOU hardening — when
-            True, each unique hostname is resolved once via SsrfFilter and
-            the validated public IP is cached for the rest of the crawl.
-            Subsequent fetches connect directly to the pinned IP with the
-            \c Host header set to the original hostname, eliminating the
-            window where a DNS-rebinding attack could flip the resolution
-            to a private address between SSRF check and HTTP fetch.
-            **Caveat**: HTTPS targets may fail TLS hostname verification
-            since the connection is made to an IP rather than the hostname;
-            use this primarily for HTTP crawling or in combination with an
-            HTTP client configured to use the original hostname for SNI
+          - \c allowed_origins (\c *list&lt;string&gt;): URLs of further origins that
+            sitemaps can be read from, by a redirect or an entry of a sitemap index; any other origin
+            than those of the site of the seed (or of \c sitemap_url) is refused
+          - \c dns_pin (bool, default False): keep the checked address of each host for
+            the \c http requests of the rest of the crawl. Without it, the host is resolved
+            and checked again for each request. In both cases an \c http connection is made
+            to the address that was checked, unless \c allow_private_ips is set without
+            \c dns_pin; an \c https connection is made to the host name, and the certificate
+            of the server is verified for it (see @ref WebContentUtil::WebFetcher "WebFetcher")
           - \c start_thread (\c *code<int(code<nothing()>)>): thread launcher; REQUIRED
             when imported into a context with @ref Qore::PO_NO_THREAD_CONTROL set
-        @return list of page hashes
+        @return list of page hashes; see @ref run()
+
+        @note
+        - The scope of a crawl is the origin of the seed and everything below its path, and \c page_domains. Before
+          %WebContentUtil 1.2, a seed without a path, such as \c "https://example.com", had every host in its scope;
+          to crawl its sub-domains, set \c page_domains to \c "example.com". If the seed is redirected on
+          the same site (from \c http to \c https, or with or without the prefix \c "www."), or to a target that
+          \c url_filter accepts, the scope moves there. \c headers are still sent only to the origin of \a seed_url.
+        - A redirect is followed, up to @ref WebContentUtil::WebFetcher::MaxRedirects "5" times, if each target
+          passes the check of private addresses, \c blocked_hostnames, \c url_filter (not for the seed on the same
+          site) and \c should_fetch_callback; a page of another host is reported with \c out_of_scope, and links to its
+          own site are not followed. Any other redirect is reported with \c error_callback.
+
         @throw WEBCRAWLER-UNSUPPORTED-SCHEME if \a seed_url is not an
             @ref CrawlableSchemes "http:// or https:// URL"; local documentation
             belongs to @ref WebContentUtil::LocalDocReader "LocalDocReader"
         @throw SSRF-BLOCKED if \a seed_url targets a private/internal address
             and \c allow_private_ips is not True
+        @throw WEBCRAWLER-ROBOTS-ERROR if \c respect_robots is True and the \c robots.txt file of the seed is unreachable
+        @throw WEBCRAWLER-OPTION-ERROR an element of \c page_domains is not a domain
     */
     static list<hash<auto>> crawl(string seed_url, *hash<auto> opts) {
         WebCrawler c(seed_url, opts);
@@ -706,60 +1063,34 @@ return c.run();
             if (should_fetch_callback && !should_fetch_callback(citem.url)) {
                 return;
             }
-            hash<auto> url_parts = parse_url(citem.url);
-            string original_host = url_parts.host;
-            string fetch_host = original_host;
-            hash<auto> fetch_headers = req_headers;
-            # DNS pinning: substitute the validated IP for the hostname in
-            # the connect URL so the HTTP client connects to the pinned IP
-            # rather than re-resolving the host (which could now point to a
-            # private address).  Set Host header to the original hostname
-            # so virtual-hosted servers route correctly.
-            if (dns_pin) {
-                *string pinned_ip = resolvePinnedIp(original_host);
-                if (pinned_ip.val()) {
-                    # For HTTPS, substituting the IP in the URL breaks TLS SNI
-                    # (the HTTP client sets SNI to the IP literal instead of the
-                    # hostname, causing handshake failures with CDNs like
-                    # Cloudflare).  The SSRF protection is still effective: we
-                    # validated all resolved IPs above and would have thrown
-                    # SSRF-BLOCKED if any was private.  For HTTP, we can safely
-                    # pin since there's no SNI concern.
-                    if ((url_parts.protocol ?? "https") == "http") {
-                        fetch_host = pinned_ip;
-                        fetch_headers = req_headers + {"Host": original_host};
-                    }
-                }
+            if (!citem.is_seed && !isAllowedByRobots(citem.url)) {
+                return;
             }
-            # IPv6 literal addresses must be enclosed in brackets in URLs
-            string url_host = ip_address_type(fetch_host) == "IPv6"
-                ? sprintf("[%s]", fetch_host) : fetch_host;
-            string base_url = sprintf("%s://%s%s",
-                url_parts.protocol ?? "https",
-                url_host,
-                url_parts.port ? sprintf(":%d", url_parts.port) : "");
-            string req_path = url_parts.path ?? "/";
             {
                 # one attempt per request sent; the cap holds against a batch that was drained before it was reached
                 state_mutex.lock();
                 on_exit state_mutex.unlock();
                 if (num_attempts >= max_attempts) {
+                    # left in the queue, so that it is reported
+                    queue += citem;
                     return;
                 }
                 ++num_attempts;
             }
-            hash<auto> resp = mgr.request(base_url, "GET", req_path, fetch_headers);
+            hash<auto> resp = fetcher.get(citem.url, {"User-Agent": user_agent}, extra_headers, seed,
+                bool sub (string url) { return acceptRedirect(url, citem.is_seed ?? False); });
 
             if (resp.status_code == 429 || resp.status_code == 503) {
                 # Atomic re-queue for retry: re-clear visited so the URL
-                # can be re-queued and re-processed
+                # can be re-queued and re-processed; if no request is left, the status is reported
                 state_mutex.lock();
                 on_exit state_mutex.unlock();
-                ++rate_limited;
-                --num_attempts;
-                remove visited{citem.url};
-                queue += {"url": citem.url, "depth": citem.depth};
-                return;
+                if (num_attempts < max_attempts) {
+                    ++rate_limited;
+                    remove visited{citem.url};
+                    queue += citem;
+                    return;
+                }
             }
 
             if (resp.status_code != 200) {
@@ -781,16 +1112,11 @@ return c.run();
                 }
                 return;
             }
-            # A successful response that is not HTML is skipped without comment:
-            # images, archives and documents are linked from ordinary pages and
-            # are not failures.
+            # A successful response that is not HTML has no links that can be followed: it is reported, so that the
+            # caller can tell it from a page that was not requested
             if (resp.headers."content-type" !~ /text\/html/i) {
-                return;
-            }
-            # Phase C: enforce max response size
-            int body_size = resp.body.size();
-            if (body_size > max_response_bytes) {
-                return;
+                throw "WEBCRAWLER-CONTENT-TYPE-ERROR", sprintf("%y is not an HTML page (content-type %y)", citem.url,
+                    resp.headers."content-type" ?? "<none>");
             }
             *string html = resp.body.typeCode() == NT_BINARY
                 ? resp.body.toString("UTF-8") : resp.body;
@@ -800,7 +1126,7 @@ return c.run();
 
             *string title = HtmlExtractor::extractTitle(html);
             if (!title) {
-                title = citem.url;
+                title = UrlNormalizer::normalize(resp.final_url);
             }
 
             string text = HtmlExtractor::extractText(html);
@@ -808,34 +1134,57 @@ return c.run();
                 return;
             }
 
+            # the page is that of the target of a redirect
+            string page_url = UrlNormalizer::normalize(resp.final_url);
+            if (citem.is_seed && page_url != citem.url) {
+                moveScope(resp.final_url);
+            }
+            hash<auto> page_scope;
+            {
+                AutoLock al(state_mutex);
+                page_scope = scope;
+            }
+            hash<auto> page_info = {};
+            page_info += {"url": page_url};
+            if (page_url != citem.url) {
+                page_info += {"requested_url": citem.url};
+            }
+            if (resp.redirect_codes) {
+                page_info += {"redirect_codes": resp.redirect_codes};
+            }
+            if (!WebCrawler::inScope(page_url, page_scope)) {
+                page_info += {"out_of_scope": True};
+            }
+
             # Extract links into a local list (no lock held during regex work).
             # Resolve relative links against the effective (post-redirect) URL,
             # like a browser, so a directory-canonicalisation redirect (e.g.
             # /docs -> /docs/) doesn't make relative links resolve against the
-            # parent directory and fall outside the crawl scope.  Skip the
-            # effective URL when dns-pinning substituted an IP for the host (it
-            # would then carry the IP rather than the hostname links must
-            # resolve against), and when the HTTP client is too old to report it.
-            string link_base = (fetch_host == original_host && resp.effective_url.val())
-                ? resp.effective_url
-                : citem.url;
-            list<hash<auto>> new_links = ();
+            # parent directory and fall outside the crawl scope.
+            list<string> new_links = ();
             if (citem.depth < max_depth) {
-                new_links = WebCrawler::extractLinksForUrl(html, link_base, citem.depth,
-                    url_prefix);
+                new_links = WebCrawler::extractLinksForUrl(html, resp.final_url);
             }
 
             # Build the rich page hash for the post-fetch hook.  Includes
             # raw_body and response_headers so the callback can compute
             # content hashes, parse Last-Modified / ETag headers, etc.
-            hash<auto> page = {
-                "url": citem.url,
+            hash<auto> page = page_info + {
                 "title": title,
                 "content": text,
                 "raw_body": html,
                 "response_headers": resp.headers,
                 "depth": citem.depth,
             };
+
+            # the target of a redirect can be a page of its own in the crawl: it is reported once
+            if (page_url != citem.url) {
+                AutoLock al(state_mutex);
+                if (visited{page_url}) {
+                    return;
+                }
+                visited{page_url} = True;
+            }
 
             # Run page_callback OUTSIDE the state mutex to avoid deadlocks
             # when the callback acquires its own locks (DB transaction, etc.).
@@ -846,63 +1195,31 @@ return c.run();
                 # No callback — use the lean default schema {url, title, content}
                 # to keep the in-memory pages list small for callers that just
                 # want to collect everything at the end.
-                result_page = {
-                    "url": citem.url,
+                result_page = page_info + {
                     "title": title,
                     "content": text,
                 };
             }
 
-            # Atomically commit the page result and any new link claims
-            state_mutex.lock();
-            on_exit state_mutex.unlock();
-            if (num_fetched >= max_pages) {
+            # Atomically commit the page result
+            {
+                AutoLock al(state_mutex);
+                if (num_fetched >= max_pages) {
+                    return;
+                }
+                # count this fetch against the cap regardless of whether the caller
+                # accumulates it (streaming callers return NOTHING from page_callback)
+                ++num_fetched;
+                if (result_page) {
+                    pages += result_page;
+                }
+            }
+            queueUrls(new_links, citem.depth + 1, page_scope);
+        } catch (hash<ExceptionInfo> ex) {
+            # the crawl ends without this page
+            if (ex.err == "WEBCRAWLER-CANCELED") {
                 return;
             }
-            # count this fetch against the cap regardless of whether the caller
-            # accumulates it (streaming callers return NOTHING from page_callback)
-            ++num_fetched;
-            if (result_page) {
-                pages += result_page;
-            }
-            # Atomic check-and-claim for each discovered link.
-            # Filters in order:
-            #   1. dedup against visited
-            #   2. URL extension blacklist (Phase A)
-            #   3. caller-supplied url_filter
-            #   4. robots.txt Disallow (Phase C)
-            #   5. SSRF check (Phase A) — DNS-resolved
-            # Cheap filters first; SSRF is last because it's a DNS lookup.
-            foreach hash<auto> link in (new_links) {
-                if (visited{link.url}) {
-                    continue;
-                }
-                if (WebCrawler::hasBlockedExtension(link.url, skip_ext_set)) {
-                    continue;
-                }
-                if (url_filter && !url_filter(link.url)) {
-                    continue;
-                }
-                if (robots) {
-                    hash<auto> link_parts = parse_url(link.url);
-                    string link_path = link_parts.path ?? "/";
-                    if (!robots.isAllowed(link_path)) {
-                        continue;
-                    }
-                }
-                try {
-                    SsrfFilter::checkUrl(link.url, {
-                        "allow_private": allow_private_ips,
-                        "blocked_hostnames": blocked_hostnames,
-                    });
-                } catch (hash<ExceptionInfo> ex) {
-                    # SSRF rejected — skip this link silently
-                    continue;
-                }
-                visited{link.url} = True;
-                queue += link;
-            }
-        } catch (hash<ExceptionInfo> ex) {
             # Request failed — drop this URL (already claimed in visited
             # so we won't retry it).  Log the error via the error_callback
             # if one was provided; otherwise the failure is silent.
@@ -912,36 +1229,22 @@ return c.run();
         }
     }
 
-    #! Extract crawlable links from HTML, filtered to the same URL prefix
-    /** Pure function — does not touch the visited index or queue. Returns a list of
-        candidate links that the caller can atomically claim under the state mutex.
+    #! Extract links from HTML
+    /** Pure function — does not touch the visited index or queue.
         Delegates HTML parsing to @ref HtmlExtractor::extractLinks() which uses
         @ref Qore::Xml::parse_html() (libxml2's lenient parser) for proper DOM handling
         including \c rel="nofollow" filtering and non-HTTP scheme exclusion.
 
         @param html the HTML content to parse for links
         @param page_url the URL of the page containing the links
-        @param depth the current crawl depth
-        @param url_prefix the URL prefix for same-site filtering
-        @return list of \c {"url", "depth"} hashes for links matching the prefix
+        @return the URLs of the links
     */
-    private static list<hash<auto>> extractLinksForUrl(string html, string page_url, int depth,
-            string url_prefix) {
-        list<hash<auto>> links = ();
-        hash<LinkInfo> info;
+    private static list<string> extractLinksForUrl(string html, string page_url) {
         try {
-            info = HtmlExtractor::extractLinks(html, page_url);
+            return HtmlExtractor::extractLinks(html, page_url).hrefs;
         } catch (hash<ExceptionInfo> ex) {
-            return links;
+            return ();
         }
-
-        foreach string href in (info.hrefs) {
-            string normalized = UrlNormalizer::normalize(href);
-            if (normalized =~ /^https?:\/\//i && normalized.find(url_prefix) == 0) {
-                links += {"url": normalized, "depth": depth + 1};
-            }
-        }
-        return links;
     }
 
     #! Returns True if the URL uses a scheme that should never be crawled

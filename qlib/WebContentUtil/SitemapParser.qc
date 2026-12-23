@@ -68,6 +68,9 @@ public class SitemapParser {
     */
     const DefaultMaxUrls = 100000;
 
+    #! The maximum size of a sitemap file in bytes, as in the protocol; a larger one is skipped
+    const MaxResponseBytes = 52428800;
+
     #! Parse a sitemap or sitemap-index XML document and return all discovered URLs
     /** Detects whether the document is a regular sitemap (\c &lt;urlset&gt;) or an
         index (\c &lt;sitemapindex&gt;) by inspecting the root element.  For regular
@@ -85,26 +88,14 @@ public class SitemapParser {
             for index files); empty if the document is malformed
     */
     static list<string> parseUrls(string xml) {
-        list<string> urls = ();
         XmlDoc doc;
         try {
             doc = new XmlDoc(xml);
         } catch (hash<ExceptionInfo> ex) {
-            return urls;
+            return ();
         }
 
-        # Use a namespace-agnostic XPath that matches both <loc> in
-        # <urlset><url> and in <sitemapindex><sitemap>.  local-name()
-        # ignores any namespace prefix the document might use.
-        list<auto> loc_nodes = doc.evalXPath(
-            "//*[local-name()='loc']");
-        foreach auto node in (loc_nodes) {
-            string text = trim(node.getContent());
-            if (text.val() && text =~ /^https?:\/\//i) {
-                urls += text;
-            }
-        }
-        return urls;
+        return SitemapParser::getUrls(doc);
     }
 
     #! Returns True if the parsed sitemap document is a sitemap-index
@@ -123,8 +114,7 @@ public class SitemapParser {
         } catch (hash<ExceptionInfo> ex) {
             return False;
         }
-        list<auto> idx = doc.evalXPath("//*[local-name()='sitemapindex']");
-        return idx ? True : False;
+        return SitemapParser::isIndexDoc(doc);
     }
 
     #! Fetch a sitemap from a URL and recursively parse sitemap-index entries
@@ -137,11 +127,22 @@ public class SitemapParser {
         @param sitemap_url the URL of the sitemap or sitemap-index to fetch
         @param opts options hash:
           - \c user_agent (\c *string): User-Agent header
-          - \c headers (\c *hash<string, string>): extra HTTP headers (auth, etc.)
+          - \c headers (\c *hash<string, string>): extra HTTP headers (auth, etc.), sent only to the origin of
+            \c origin_url
+          - \c origin_url (\c *string): a URL of the origin that \c headers are for; default: \a sitemap_url
+          - \c allowed_origins (\c *softlist&lt;string&gt;): URLs of further origins that a redirect
+            or an entry of a sitemap index can lead to; those of the same site as \a sitemap_url are always allowed
+            (see @ref WebFetcher::isSameSite())
+          - \c before_request (\c *code<nothing(string)>): called with the URL before each request; an exception
+            ends the reading of further sitemaps
+          - \c error_callback (\c *code<nothing(string, hash<ExceptionInfo>)>): called with the URL of each sitemap that
+            cannot be read, or is not read because of its origin or depth, also of an entry of a sitemap index
+          - \c allow_private (bool, default @ref True): allow private and internal targets
+          - \c blocked_hostnames (\c *list&lt;string&gt;): hostnames to reject
           - \c request_timeout (\c *timeout): per-request HTTP timeout
           - \c max_index_depth (int, default 3): maximum sitemap-index recursion depth
           - \c max_urls (int, default 100000): hard cap on returned URL count
-        @return list of page URLs discovered (empty on any failure)
+        @return list of page URLs discovered; a sitemap that cannot be read is skipped
     */
     static list<string> fetchAndParse(string sitemap_url, *hash<auto> opts) {
         int max_depth = opts.max_index_depth ?? DefaultMaxIndexDepth;
@@ -150,108 +151,140 @@ public class SitemapParser {
         string user_agent = opts.user_agent ?? "Qore-WebContentUtil-Sitemap/1.0";
         *hash<string, string> extra_headers = opts.headers;
 
-        HttpClientIo::HttpClientConnectionManager mgr(
-            <HttpClientIo::HttpClientConnectionManagerOptions>{
-                "connect_timeout": 5s,
-                "request_timeout": request_timeout,
-            });
-
-        # Avoid revisits when an index file points back at itself or
-        # cross-references already-seen sub-sitemaps
-        hash<string, bool> visited_sitemaps = {};
-        return SitemapParser::fetchRecursive(mgr, sitemap_url, user_agent,
-            extra_headers, 0, max_depth, max_urls, \visited_sitemaps);
+        *code<nothing(string)> before_request = opts.before_request;
+        *code<nothing(string, hash<ExceptionInfo>)> error_callback = opts.error_callback;
+        SitemapReader reader({
+            "user_agent": user_agent,
+            "headers": extra_headers,
+            "origin_url": opts.origin_url ?? sitemap_url,
+            "max_depth": max_depth,
+            "max_urls": max_urls,
+        }, (sitemap_url,) + (opts.allowed_origins ?? ()), error_callback);
+        reader.fetcher = new WebFetcher({
+            "allow_private": opts.allow_private ?? True,
+            "blocked_hostnames": opts.blocked_hostnames,
+            "connect_timeout": 5s,
+            "request_timeout": request_timeout,
+            "max_response_bytes": MaxResponseBytes,
+            "before_request": sub (string url) {
+                on_error reader.stop = True;
+                if (before_request) {
+                    before_request(url);
+                }
+            },
+        });
+        # the fetcher refers to the reader
+        on_exit remove reader.fetcher;
+        reader.read(sitemap_url, 0);
+        return reader.urls;
     }
 
-    #! Internal recursive helper for fetchAndParse
-    private static list<string> fetchRecursive(
-            HttpClientIo::HttpClientConnectionManager mgr,
-            string sitemap_url, string user_agent, *hash<string, string> extra_headers,
-            int depth, int max_depth, int max_urls,
-            reference<hash<string, bool>> visited_sitemaps) {
-        list<string> result = ();
-        if (depth > max_depth) {
-            return result;
+    #! Internal: returns the URLs of a sitemap or a sitemap index
+    static list<string> getUrls(XmlDoc doc) {
+        # Use a namespace-agnostic XPath that matches both <loc> in
+        # <urlset><url> and in <sitemapindex><sitemap>.  local-name()
+        # ignores any namespace prefix the document might use.
+        list<string> urls = ();
+        list<auto> loc_nodes = doc.evalXPath(
+            "//*[local-name()='loc']");
+        foreach auto node in (loc_nodes) {
+            string text = trim(node.getContent());
+            if (text.val() && text =~ /^https?:\/\//i) {
+                urls += text;
+            }
         }
-        # a URL with a NUL character, such as a Sitemap line of a robots.txt file, is invalid, as parse_url() also
-        # finds below, and cannot be a key
-        if (sitemap_url.contains(chr(0))) {
-            return result;
-        }
-        if (visited_sitemaps{sitemap_url}) {
-            return result;
-        }
-        visited_sitemaps{sitemap_url} = True;
+        return urls;
+    }
 
-        # Parse the URL into origin + path for HttpClientConnectionManager
-        hash<auto> parts;
+    #! Internal: returns True if the document is a sitemap index
+    static bool isIndexDoc(XmlDoc doc) {
+        return doc.evalXPath("//*[local-name()='sitemapindex']") ? True : False;
+    }
+}
+
+#! Internal: reads a sitemap and the sitemaps that it names
+class SitemapReader {
+    public {
+        WebFetcher fetcher;
+        #! the URLs found
+        list<string> urls = ();
+        #! set when no more requests can be sent
+        bool stop = False;
+    }
+
+    private {
+        hash<auto> opts;
+        list<string> origins;
+        *code<nothing(string, hash<ExceptionInfo>)> error_callback;
+        # Avoid revisits when an index file points back at itself or
+        # cross-references already-seen sub-sitemaps
+        hash<string, bool> visited = {};
+    }
+
+    constructor(hash<auto> opts, list<string> origins, *code<nothing(string, hash<ExceptionInfo>)> error_callback) {
+        self.opts = opts;
+        self.origins = origins;
+        self.error_callback = error_callback;
+    }
+
+    #! reads a sitemap; an error is reported and ends only the reading of this one
+    read(string url, int depth) {
+        # a URL with a NUL character, such as a Sitemap line of a robots.txt file, is invalid and cannot be a key
+        if (url.contains(chr(0)) || visited{url}) {
+            return;
+        }
+        visited{url} = True;
         try {
-            parts = parse_url(sitemap_url);
+            readIntern(url, depth);
         } catch (hash<ExceptionInfo> ex) {
-            return result;
+            if (error_callback) {
+                error_callback(url, ex);
+            }
         }
-        if (!parts.host.val()) {
-            return result;
-        }
-        string origin = sprintf("%s://%s%s",
-            parts.protocol ?? "https",
-            parts.host,
-            parts.port ? sprintf(":%d", parts.port) : "");
-        string req_path = parts.path ?? "/";
-        if (parts.query.val()) {
-            req_path += "?" + parts.query;
-        }
+    }
 
-        hash<auto> req_headers = {
-            "User-Agent": user_agent,
+    private bool accept(string url) {
+        try {
+            return WebFetcher::hasOrigin(url, origins) || WebFetcher::isSameSite(origins[0], url);
+        } catch (hash<ExceptionInfo> ex) {
+            # not a valid URL
+            return False;
+        }
+    }
+
+    private readIntern(string url, int depth) {
+        if (depth > opts.max_depth) {
+            throw "SITEMAP-DEPTH-ERROR", sprintf("sitemap %y is not read, as it is more than %d levels below the first "
+                "one", SsrfFilter::maskUrl(url), opts.max_depth);
+        }
+        if (depth && !accept(url)) {
+            throw "SITEMAP-ORIGIN-ERROR", sprintf("sitemap %y is not read, as it has another origin",
+                SsrfFilter::maskUrl(url));
+        }
+        hash<auto> resp = fetcher.get(url, {
+            "User-Agent": opts.user_agent,
             "Accept": "application/xml, text/xml, */*",
-        };
-        if (extra_headers) {
-            req_headers += extra_headers;
-        }
-
-        hash<auto> resp;
-        try {
-            resp = mgr.request(origin, "GET", req_path, req_headers);
-        } catch (hash<ExceptionInfo> ex) {
-            return result;
-        }
+        }, opts.headers, opts.origin_url, \accept());
         if (resp.status_code != 200) {
-            return result;
+            throw "SITEMAP-HTTP-STATUS-ERROR", sprintf("HTTP %d received fetching sitemap %y", resp.status_code,
+                SsrfFilter::maskUrl(url));
         }
 
-        string body;
-        if (resp.body.typeCode() == NT_BINARY) {
-            body = resp.body.toString("UTF-8");
-        } else {
-            body = string(resp.body ?? "");
-        }
-        if (!body.val()) {
-            return result;
-        }
-
-        # Index file: recurse into sub-sitemaps; regular file: collect URLs
-        if (SitemapParser::isIndex(body)) {
-            list<string> sub_sitemaps = SitemapParser::parseUrls(body);
-            foreach string sub_url in (sub_sitemaps) {
-                if (result.size() >= max_urls) {
-                    break;
-                }
-                list<string> sub_urls = SitemapParser::fetchRecursive(mgr,
-                    sub_url, user_agent, extra_headers, depth + 1, max_depth,
-                    max_urls - result.size(), \visited_sitemaps);
-                result += sub_urls;
+        XmlDoc doc(resp.body.typeCode() == NT_BINARY ? resp.body.toString("UTF-8") : string(resp.body ?? ""));
+        list<string> found = SitemapParser::getUrls(doc);
+        bool index = SitemapParser::isIndexDoc(doc);
+        delete doc;
+        foreach string entry in (found) {
+            if (stop || urls.size() >= opts.max_urls) {
+                break;
             }
-        } else {
-            list<string> page_urls = SitemapParser::parseUrls(body);
-            foreach string url in (page_urls) {
-                if (result.size() >= max_urls) {
-                    break;
-                }
-                result += url;
+            # Index file: recurse into sub-sitemaps; regular file: collect URLs
+            if (index) {
+                read(entry, depth + 1);
+            } else {
+                urls += entry;
             }
         }
-        return result;
     }
 }
 
