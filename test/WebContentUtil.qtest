@@ -98,6 +98,11 @@ class PagesCrawler inherits WebCrawler {
         requireRobots(seed);
     }
 
+    # returns the number and the size of the URLs that are left
+    list<int> getLinksLeft() {
+        return (num_links_left, size_links_left);
+    }
+
     # returns True if the calling thread holds the lock of the crawl
     bool isLocked() {
         return state_mutex.lockOwner();
@@ -223,6 +228,8 @@ public class WebContentUtilTest inherits QUnit::Test {
         addTestCase("WebCrawler max_attempts defaults to four times max_pages",
             \testWebCrawlerMaxAttemptsDefault());
         addTestCase("WebCrawler max_attempts counts every request", \testWebCrawlerEveryRequest());
+        addTestCase("WebCrawler and long URLs", \testWebCrawlerUrlLength());
+        addTestCase("limits of the links of a page", \testLinkLimits());
         addTestCase("WebCrawler and an unreachable robots.txt", \testWebCrawlerRobotsUnreachable());
         addTestCase("WebCrawler and a robots.txt at another host", \testWebCrawlerRobotsMoved());
         addTestCase("WebCrawler checks the robots.txt of the target of a redirect", \testWebCrawlerRobotsTarget());
@@ -1068,6 +1075,100 @@ public class WebContentUtilTest inherits QUnit::Test {
         assertEq(("/sitemap.xml", "/s1.xml"), handler.take());
     }
 
+    testWebCrawlerUrlLength() {
+        list<string> errors = ();
+        hash<auto> opts = {"allow_private_ips": True, "error_callback": sub (string u, hash<ExceptionInfo> ex) {
+            push errors, sprintf("%s %s %s", u, ex.err, ex.desc);
+        }};
+        string site = "http://www.example.com/";
+        string ok = strmul("a", WebCrawler::MaxUrlLength - site.size());
+        # the longest URL is requested; longer ones are reported once for a page
+        hash<auto> pages = {site: longBody("Home", (ok, ok + "b", ok + "c", "p")),
+            site + ok: longBody("Long", (ok + "d",)), site + ok + "b": longBody("B", ()),
+            site + "p": longBody("P", ())};
+        PagesCrawler crawler(site, opts, pages, {});
+        assertEq((site, site + ok, site + "p"), sort(map $1.url, crawler.run()));
+        assertEq((site + " WEBCRAWLER-URL-LENGTH-ERROR 2 links of the page are longer than 2048 bytes and not "
+            "requested",
+            site + ok + " WEBCRAWLER-URL-LENGTH-ERROR 1 link of the page is longer than 2048 bytes and not requested"),
+            sort(errors));
+        # an error of the caller's code changes nothing
+        crawler = new PagesCrawler(site, opts + {"error_callback": sub (string u, hash<ExceptionInfo> ex) {
+            throw "CALLBACK-ERROR", "error"; }}, pages, {});
+        assertEq(3, crawler.run().size());
+        # no callback
+        crawler = new PagesCrawler(site, {"allow_private_ips": True}, pages, {});
+        assertEq(3, crawler.run().size());
+
+        # the target of a redirect
+        errors = ();
+        foreach string path in ((ok, ok + "b")) {
+            pages{site} = site + path;
+            crawler = new PagesCrawler(site, opts + {"max_depth": 0}, pages, {});
+            assertEq(path == ok ? (site + ok,) : (), (map $1.url, crawler.run()));
+        }
+        assertEq((site + " WEB-FETCH-REDIRECT-ERROR refused",), errors);
+
+        # the seed
+        assertThrows("WEBCRAWLER-URL-LENGTH-ERROR", "2049 bytes", sub () { new WebCrawler(site + ok + "b", opts); });
+        assertEq(site + ok, (new PagesCrawler(site + ok, opts, pages, {})).run()[0].url);
+
+        # sitemaps
+        AnswerHandler handler();
+        hash<auto> http = startHandler(handler);
+        on_exit http.server.stop();
+        string url = sprintf("http://localhost:%d", http.port);
+        errors = ();
+        string long_path = strmul("a", WebCrawler::MaxUrlLength - url.size() - 1);
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sprintf("<sitemapindex><sitemap><loc>%s/%sb</loc></sitemap><sitemap>"
+                "<loc>%s/s1.xml</loc></sitemap></sitemapindex>", url, long_path, url)},
+            "/s1.xml": {"code": 200, "body": sprintf("<urlset><url><loc>%s/%sc</loc></url><url><loc>%s/%s</loc></url>"
+                "</urlset>", url, long_path, url, long_path)},
+        };
+        hash<auto> sitemap_opts = {"error_callback": opts.error_callback};
+        assertEq((url + "/" + long_path,), SitemapParser::fetchAndParse(url + "/sitemap.xml", sitemap_opts
+            + {"max_url_length": WebCrawler::MaxUrlLength}));
+        assertEq(("/sitemap.xml", "/s1.xml"), handler.take());
+        assertEq((url + "/s1.xml SITEMAP-URL-LENGTH-ERROR 1 URL of sitemap \"" + url
+            + "/s1.xml\" is longer than 2048 bytes and not used",
+            url + "/sitemap.xml SITEMAP-URL-LENGTH-ERROR 1 URL of sitemap \"" + url
+            + "/sitemap.xml\" is longer than 2048 bytes and not used"), errors);
+        errors = ();
+        # no limit by default: the sitemap with the long URL is requested
+        assertEq((url + "/" + long_path + "c", url + "/" + long_path),
+            SitemapParser::fetchAndParse(url + "/sitemap.xml", sitemap_opts));
+        assertEq(("/sitemap.xml", "/" + long_path + "b", "/s1.xml"), handler.take());
+        errors = ();
+        WebCrawler::crawl(url, opts + {"use_sitemap": True, "respect_robots": False});
+        assertEq(("/", "/" + long_path, "/s1.xml", "/sitemap.xml"), sort(handler.take()));
+        assertEq(2, (select errors, $1 =~ /SITEMAP-URL-LENGTH-ERROR/).size());
+    }
+
+    testLinkLimits() {
+        string base = "http://www.example.com/dir/";
+        string html = "<html><head><link rel='canonical' href='c'><link rel='sitemap' href='s1'><link rel='sitemap' "
+            "href='long-s'></head><body><a href='a'>a</a><a href='long-a'>b</a><a href='b'>b</a></body></html>";
+        hash<LinkInfo> all = HtmlExtractor::extractLinks(html, base);
+        assertEq(((base + "a", base + "long-a", base + "b"), base + "c", (base + "s1", base + "long-s"), 0, False),
+            (all.hrefs, all.canonical, all.sitemaps, all.long_urls, all.truncated));
+        hash<LinkInfo> info = HtmlExtractor::extractLinks(html, base, {"max_url_length": base.size() + 2});
+        assertEq(((base + "a", base + "b"), base + "c", (base + "s1",), 2, False),
+            (info.hrefs, info.canonical, info.sitemaps, info.long_urls,
+            info.truncated));
+        info = HtmlExtractor::extractLinks(html, base, {"max_url_length": base.size()});
+        assertEq(((), NOTHING, (), 6, False), (info.hrefs, info.canonical, info.sitemaps, info.long_urls,
+            info.truncated));
+        # the size of all links and sitemaps: 3 links and 2 sitemaps
+        int size = 5 * base.size() + "along-ab".size() + "s1long-s".size();
+        info = HtmlExtractor::extractLinks(html, base, {"max_total_size": size});
+        assertEq(all, info);
+        info = HtmlExtractor::extractLinks(html, base, {"max_total_size": size - 1});
+        assertEq((all.hrefs, (base + "s1",), True), (info.hrefs, info.sitemaps, info.truncated));
+        info = HtmlExtractor::extractLinks(html, base, {"max_total_size": base.size() + 1});
+        assertEq(((base + "a",), (), True), (info.hrefs, info.sitemaps, info.truncated));
+    }
+
     testWebCrawlerRobotsUnreachable() {
         AnswerHandler handler();
         hash<auto> site = startHandler(handler);
@@ -1270,6 +1371,38 @@ public class WebContentUtilTest inherits QUnit::Test {
             assertEq(2, crawler.run().size());
             assertEq(num == WebCrawler::MaxLinksLeft ? ("http://www.example.com/ WEBCRAWLER-LIMIT-ERROR",) : (), errors);
         }
+
+        # nor without a limit of their size: 19 links of the first page are queued and 82 left, which count with the
+        # links of the other page; links that were refused or queued do not count
+        string long_path = strmul("x", 1900);
+        int fit = WebCrawler::MaxLinksLeftSize / ("http://www.example.com/" + long_path + "/known00").size();
+        foreach int num in ((fit - 82, fit - 81)) {
+            errors = ();
+            pages = {
+                "http://www.example.com/": longBody("Home", (map sprintf("%s/refused%d", long_path, $1), xrange(5))
+                    + "a" + (map sprintf("%s/known%02d", long_path, $1), xrange(100))),
+                "http://www.example.com/a": longBody("A", (map long_path + "/known00", xrange(num))),
+            };
+            crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "concurrency": 1,
+                "max_attempts": 20, "error_callback": opts.error_callback,
+                "url_filter": bool sub (string u) { return u !~ /refused/; },
+                "should_fetch_callback": bool sub (string u) { return u !~ /known/; }}, pages, {});
+            assertEq(2, crawler.run().size());
+            assertEq(num == fit - 81 ? ("http://www.example.com/ WEBCRAWLER-LIMIT-ERROR",) : (), errors,
+                "links: " + num);
+            assertEq((0, 0), crawler.getLinksLeft());
+        }
+
+        # a page with more links than are kept: the first ones are requested, and the missing ones are reported
+        string dir = "http://www.example.com/" + strmul("y", 2000) + "/";
+        errors = ();
+        string first = dir + "i.html";
+        pages = {first: longBody("Home", ("a",) + (map "a", xrange(WebCrawler::MaxLinksLeftSize / dir.size())) + "b"),
+            dir + "a": longBody("A", ()), dir + "b": longBody("B", ())};
+        crawler = new PagesCrawler(first, {"allow_private_ips": True, "error_callback": opts.error_callback}, pages,
+            {});
+        assertEq((first, dir + "a"), (map $1.url, crawler.run()));
+        assertEq((first + " WEBCRAWLER-LIMIT-ERROR",), errors);
 
         # links that were looked at do not count any more
         errors = ();

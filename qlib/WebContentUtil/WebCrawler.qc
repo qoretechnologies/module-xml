@@ -121,6 +121,12 @@ public class WebCrawler {
     #! The maximum number of URLs that are kept in addition to the queue
     const MaxLinksLeft = 200000;
 
+    #! The maximum size in bytes of the URLs that are kept in addition to the queue, and of those of one page
+    const MaxLinksLeftSize = 32 * 1024 * 1024;
+
+    #! The maximum length of a URL in bytes: longer ones are reported and not requested
+    const MaxUrlLength = 2048;
+
     #! Slice size for cancellable sleeps — bounds the worst-case latency
     #! between a cancel_check returning True and the crawler observing it
     const CancelSlice = 250ms;
@@ -256,11 +262,14 @@ public class WebCrawler {
         # and sitemaps
         int num_attempts = 0;
         # the lists of URLs that were not looked at to their end, as there were as many URLs in the queue as requests are
-        # left: hashes with "urls", "pos", "depth" and "scope"
+        # left: hashes with "urls", "pos", "depth", "scope" and
+        # "size", the size of the URLs from "pos" in bytes
         list<hash<auto>> links_left = ();
         # the number of URLs in links_left
         int num_links_left = 0;
-        # if URLs were dropped, as links_left was full
+        # their size in bytes
+        int size_links_left = 0;
+        # if URLs were dropped, as links_left was full or as a page had too many
         bool links_dropped = False;
         # the sitemaps whose errors were reported: a sitemap can be read twice
         hash<string, bool> sitemap_errors = {};
@@ -328,8 +337,13 @@ public class WebCrawler {
             and \c allow_private_ips is not True
         @throw WEBCRAWLER-ROBOTS-ERROR if \c respect_robots is True and the robots.txt file of the seed is unreachable
         @throw WEBCRAWLER-OPTION-ERROR an element of \c page_domains is not a domain
+        @throw WEBCRAWLER-URL-LENGTH-ERROR the seed URL is longer than @ref MaxUrlLength
     */
     constructor(string seed_url, *hash<auto> opts) {
+        if (seed_url.size() > MaxUrlLength) {
+            throw "WEBCRAWLER-URL-LENGTH-ERROR", sprintf("the seed URL has %d bytes; the maximum is %d",
+                seed_url.size(), MaxUrlLength);
+        }
         max_depth = opts.max_depth ?? DefaultMaxDepth;
         max_pages = opts.max_pages ?? DefaultMaxPages;
         max_attempts = opts.max_attempts ?? max(max_pages * DefaultAttemptsFactor, MinDefaultAttempts);
@@ -477,6 +491,7 @@ public class WebCrawler {
                 "allowed_origins": (scope.origin,) + allowed_origins,
                 "allow_private": allow_private_ips,
                 "blocked_hostnames": blocked_hostnames,
+                "max_url_length": MaxUrlLength,
                 "before_request": sub (string request_url) {
                     cancellation.check();
                     countRequest(max_attempts / 2);
@@ -519,13 +534,31 @@ public class WebCrawler {
         }
     }
 
+    #! Internal: reports links of a page that are not requested, as they are too long
+    private reportLongUrls(string url, int count) {
+        if (!count || !error_callback) {
+            return;
+        }
+        try {
+            throw "WEBCRAWLER-URL-LENGTH-ERROR", sprintf("%d link%s of the page %s longer than %d bytes and not "
+                "requested", count, count == 1 ? "" : "s", count == 1 ? "is" : "are", MaxUrlLength);
+        } catch (hash<ExceptionInfo> ex) {
+            try {
+                error_callback(url, ex);
+            } catch (hash<ExceptionInfo> ex1) {
+                # an error of the caller's code does not end the processing of the other links
+            }
+        }
+    }
+
     #! Internal: adds the URLs of a page or a sitemap to the queue, as long as requests are left for them
     /** The rest is kept for fillQueue(), as a queued URL does not need a request if \c should_fetch_callback or a
         \c robots.txt file refuses it.  It must not be called with \c state_mutex held, as the filters call code of the
         caller and look up addresses.
     */
     private queueUrls(list<string> urls, int depth, hash<auto> url_scope) {
-        hash<auto> links = {"urls": urls, "pos": 0, "depth": depth, "scope": url_scope};
+        hash<auto> links = {"urls": urls, "pos": 0, "depth": depth, "scope": url_scope,
+            "size": (foldl $1 + $2, (map $1.size(), urls)) ?? 0};
         {
             AutoLock al(state_mutex);
             if (links_left) {
@@ -550,6 +583,7 @@ public class WebCrawler {
                 }
                 links = shift links_left;
                 num_links_left -= links.urls.size() - links.pos;
+                size_links_left -= links.size;
             }
             if (!queueLinks(links, True)) {
                 return;
@@ -560,11 +594,12 @@ public class WebCrawler {
     #! Internal: keeps URLs for fillQueue(); called with \c state_mutex held
     private keepLinks(hash<auto> links, bool first) {
         int num = links.urls.size() - links.pos;
-        if (!first && num_links_left + num > MaxLinksLeft) {
+        if (!first && (num_links_left + num > MaxLinksLeft || size_links_left + links.size > MaxLinksLeftSize)) {
             links_dropped = True;
             return;
         }
         num_links_left += num;
+        size_links_left += links.size;
         if (first) {
             unshift links_left, links;
         } else {
@@ -588,12 +623,16 @@ public class WebCrawler {
                 }
                 next_check = clock_getmillis() + CancelSlice.durationMilliseconds();
             }
+            # the size of the URLs after this one
+            int rest = links.size - urls[i].size();
             *string normalized = WebCrawler::getUrlInScope(urls[i], links.scope);
             if (!normalized || isVisited(normalized) || !acceptUrl(normalized, \hosts)) {
+                links.size = rest;
                 continue;
             }
             AutoLock al(state_mutex);
             if (visited{normalized}) {
+                links.size = rest;
                 continue;
             }
             if (num_attempts + queue.size() >= max_attempts) {
@@ -601,6 +640,7 @@ public class WebCrawler {
                 keepLinks(links, first);
                 return False;
             }
+            links.size = rest;
             visited{normalized} = True;
             queue += {"url": normalized, "depth": links.depth};
         }
@@ -819,6 +859,10 @@ public class WebCrawler {
     */
     private bool acceptRedirect(string url, bool is_seed) {
         string normalized = UrlNormalizer::normalize(url);
+        # the URLs of its links would be as long
+        if (url.size() > MaxUrlLength) {
+            return False;
+        }
         bool same_site = is_seed && WebFetcher::isSameSite(seed, normalized);
         if ((!same_site && (WebCrawler::hasBlockedExtension(normalized, skip_ext_set)
                 || (url_filter && !url_filter(normalized))))
@@ -905,6 +949,10 @@ public class WebCrawler {
             }
             if (left && error_callback) {
                 try {
+                    if (!waiting && !links_left) {
+                        throw "WEBCRAWLER-LIMIT-ERROR", "the crawl ends with URLs that were not requested, as its "
+                            "pages have too many links";
+                    }
                     throw "WEBCRAWLER-LIMIT-ERROR", sprintf("the crawl ends with URLs that were not requested (%d%s), as "
                         "it is limited to %d requests (\"max_attempts\")", waiting, links_left || links_dropped ? " or more" : "",
                         max_attempts);
@@ -991,8 +1039,10 @@ return c.run();
           - \c max_attempts (int, default 4 * \c max_pages, at least 20): hard cap on the requests sent, whatever their
             outcome (a page, an error, an HTTP status other than 200, a file that is not HTML); redirects, requests
             that are sent again after a 429 or 503, \c robots.txt files and sitemaps count too, and sitemaps can use at
-            most half of the requests.  If URLs are left when the crawl ends, \c error_callback is called with
-            \c WEBCRAWLER-LIMIT-ERROR
+            most half of the requests.  If URLs are left when the crawl ends, also as a page has too many links,
+            \c error_callback is called with \c WEBCRAWLER-LIMIT-ERROR.  URLs longer than 2048 bytes are never
+            requested: \c error_callback is called once for each page that has such links
+            (\c WEBCRAWLER-URL-LENGTH-ERROR) and for each sitemap (\c SITEMAP-URL-LENGTH-ERROR)
           - \c page_domains (\c *softlist&lt;string&gt;): further domains whose pages are crawled: each stands for itself
             and its sub-domains, with \c http or \c https and the default port.  \c headers and cookies are never sent
             there, and the \c robots.txt file of each host is honored
@@ -1229,7 +1279,7 @@ return c.run();
             # like a browser, so a directory-canonicalisation redirect (e.g.
             # /docs -> /docs/) doesn't make relative links resolve against the
             # parent directory and fall outside the crawl scope.
-            list<string> new_links = ();
+            hash<LinkInfo> new_links = <LinkInfo>{};
             if (citem.depth < max_depth) {
                 new_links = WebCrawler::extractLinksForUrl(html, resp.final_url);
             }
@@ -1282,7 +1332,12 @@ return c.run();
                     pages += result_page;
                 }
             }
-            queueUrls(new_links, citem.depth + 1, page_scope);
+            reportLongUrls(citem.url, new_links.long_urls);
+            if (new_links.truncated) {
+                AutoLock al(state_mutex);
+                links_dropped = True;
+            }
+            queueUrls(new_links.hrefs, citem.depth + 1, page_scope);
         } catch (hash<ExceptionInfo> ex) {
             # the crawl ends without this page
             if (ex.err == "WEBCRAWLER-CANCELED") {
@@ -1305,13 +1360,16 @@ return c.run();
 
         @param html the HTML content to parse for links
         @param page_url the URL of the page containing the links
-        @return the URLs of the links
+        @return the URLs of the links, as far as they are within the limits for a page
     */
-    private static list<string> extractLinksForUrl(string html, string page_url) {
+    private static hash<LinkInfo> extractLinksForUrl(string html, string page_url) {
         try {
-            return HtmlExtractor::extractLinks(html, page_url).hrefs;
+            return HtmlExtractor::extractLinks(html, page_url, {
+                "max_url_length": MaxUrlLength,
+                "max_total_size": MaxLinksLeftSize,
+            });
         } catch (hash<ExceptionInfo> ex) {
-            return ();
+            return <LinkInfo>{};
         }
     }
 

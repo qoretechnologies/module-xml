@@ -142,6 +142,9 @@ public class SitemapParser {
           - \c request_timeout (\c *timeout): per-request HTTP timeout
           - \c max_index_depth (int, default 3): maximum sitemap-index recursion depth
           - \c max_urls (int, default 100000): hard cap on returned URL count
+          - \c max_url_length (\c *int): longer URLs, in bytes, are neither returned nor read, and \c error_callback is
+            called with \c SITEMAP-URL-LENGTH-ERROR once for each sitemap that has some; no limit by default
+
         @return list of page URLs discovered; a sitemap that cannot be read is skipped
     */
     static list<string> fetchAndParse(string sitemap_url, *hash<auto> opts) {
@@ -159,6 +162,7 @@ public class SitemapParser {
             "origin_url": opts.origin_url ?? sitemap_url,
             "max_depth": max_depth,
             "max_urls": max_urls,
+            "max_url_length": opts.max_url_length,
         }, (sitemap_url,) + (opts.allowed_origins ?? ()), error_callback);
         reader.fetcher = new WebFetcher({
             "allow_private": opts.allow_private ?? True,
@@ -274,9 +278,14 @@ class SitemapReader {
         list<string> found = SitemapParser::getUrls(doc);
         bool index = SitemapParser::isIndexDoc(doc);
         delete doc;
+        int long_urls = 0;
         foreach string entry in (found) {
             if (stop || urls.size() >= opts.max_urls) {
                 break;
+            }
+            if (exists opts.max_url_length && entry.size() > opts.max_url_length) {
+                ++long_urls;
+                continue;
             }
             # Index file: recurse into sub-sitemaps; regular file: collect URLs
             if (index) {
@@ -284,6 +293,11 @@ class SitemapReader {
             } else {
                 urls += entry;
             }
+        }
+        if (long_urls) {
+            throw "SITEMAP-URL-LENGTH-ERROR", sprintf("%d URL%s of sitemap %y %s longer than %d bytes and not used",
+                long_urls, long_urls == 1 ? "" : "s", SsrfFilter::maskUrl(url), long_urls == 1 ? "is" : "are",
+                opts.max_url_length);
         }
     }
 }
