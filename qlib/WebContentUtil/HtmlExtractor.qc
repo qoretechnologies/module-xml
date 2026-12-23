@@ -42,6 +42,8 @@ public hashdecl LinkInfo {
     list<string> sitemaps = ();
 
     #! The number of URLs that are not in the result, as they are longer than the option \c max_url_length
+    /** With the option \c long_url_filter only those that it accepts
+    */
     int long_urls = 0;
 
     #! @ref True if URLs are missing, as the option \c max_total_size was reached
@@ -244,6 +246,8 @@ public class HtmlExtractor {
         @param base_url base URL for resolving relative links
         @param opts the following options; the URLs have no limits without them:
           - \c max_url_length (int): longer URLs, in bytes, are not returned, but counted in \c long_urls
+          - \c long_url_filter (\c code<bool(string)>): if given, only longer URLs of anchors are counted, and only
+            those for which it returns @ref True
           - \c max_total_size (int): the maximum size of all URLs of the result in bytes; a short document can have many
             relative links, each of which is returned with the whole base URL
 
@@ -252,6 +256,7 @@ public class HtmlExtractor {
     static hash<LinkInfo> extractLinks(string html, string base_url, *hash<auto> opts) {
         hash<LinkInfo> info = <LinkInfo>{};
         *int max_url_length = opts.max_url_length;
+        *code<bool(string)> long_url_filter = opts.long_url_filter;
         *int max_total_size = opts.max_total_size;
         int total_size = 0;
         XmlDoc doc;
@@ -278,7 +283,9 @@ public class HtmlExtractor {
             }
             string url = HtmlExtractor::resolveUrl(href, base_url);
             if (exists max_url_length && url.size() > max_url_length) {
-                ++info.long_urls;
+                if (!long_url_filter || long_url_filter(url)) {
+                    ++info.long_urls;
+                }
                 continue;
             }
             total_size += url.size();
@@ -297,7 +304,9 @@ public class HtmlExtractor {
             if (href.val()) {
                 string url = HtmlExtractor::resolveUrl(trim(href), base_url);
                 if (exists max_url_length && url.size() > max_url_length) {
-                    ++info.long_urls;
+                    if (!long_url_filter) {
+                        ++info.long_urls;
+                    }
                 } else {
                     info.canonical = url;
                 }
@@ -312,7 +321,9 @@ public class HtmlExtractor {
             if (href.val()) {
                 string url = HtmlExtractor::resolveUrl(trim(href), base_url);
                 if (exists max_url_length && url.size() > max_url_length) {
-                    ++info.long_urls;
+                    if (!long_url_filter) {
+                        ++info.long_urls;
+                    }
                     continue;
                 }
                 total_size += url.size();

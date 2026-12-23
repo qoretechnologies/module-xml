@@ -136,14 +136,19 @@ public class SitemapParser {
           - \c before_request (\c *code<nothing(string)>): called with the URL before each request; an exception
             ends the reading of further sitemaps
           - \c error_callback (\c *code<nothing(string, hash<ExceptionInfo>)>): called with the URL of each sitemap that
-            cannot be read, or is not read because of its origin or depth, also of an entry of a sitemap index
+            cannot be read.  Entries of a sitemap index for which no request is sent, for example because of their
+            origin or depth, are reported together, with the URL of the index and their number, once for each kind of
+            error
           - \c allow_private (bool, default @ref True): allow private and internal targets
           - \c blocked_hostnames (\c *list&lt;string&gt;): hostnames to reject
           - \c request_timeout (\c *timeout): per-request HTTP timeout
           - \c max_index_depth (int, default 3): maximum sitemap-index recursion depth
-          - \c max_urls (int, default 100000): hard cap on returned URL count
+          - \c max_urls (int, default 100000): hard cap on returned URL count, and on the number of entries of all
+            sitemap indexes together that are looked at (\c SITEMAP-LIMIT-ERROR)
           - \c max_url_length (\c *int): longer URLs, in bytes, are neither returned nor read, and \c error_callback is
             called with \c SITEMAP-URL-LENGTH-ERROR once for each sitemap that has some; no limit by default
+          - \c long_url_filter (\c *code<bool(string)>): called with each longer URL of a page; those for which it
+            returns @ref False are not reported.  Longer entries of a sitemap index that have another origin never are
 
         @return list of page URLs discovered; a sitemap that cannot be read is skipped
     */
@@ -163,6 +168,7 @@ public class SitemapParser {
             "max_depth": max_depth,
             "max_urls": max_urls,
             "max_url_length": opts.max_url_length,
+            "long_url_filter": opts.long_url_filter,
         }, (sitemap_url,) + (opts.allowed_origins ?? ()), error_callback);
         reader.fetcher = new WebFetcher({
             "allow_private": opts.allow_private ?? True,
@@ -175,6 +181,7 @@ public class SitemapParser {
                 if (before_request) {
                     before_request(url);
                 }
+                ++reader.num_requests;
             },
         });
         # the fetcher refers to the reader
@@ -214,6 +221,8 @@ class SitemapReader {
         list<string> urls = ();
         #! set when no more requests can be sent
         bool stop = False;
+        #! the number of requests sent
+        int num_requests = 0;
     }
 
     private {
@@ -223,6 +232,10 @@ class SitemapReader {
         # Avoid revisits when an index file points back at itself or
         # cross-references already-seen sub-sitemaps
         hash<string, bool> visited = {};
+        # the number of entries of sitemap indexes that were looked at
+        int num_entries = 0;
+        # if it was reported that there are more
+        bool limit_reported = False;
     }
 
     constructor(hash<auto> opts, list<string> origins, *code<nothing(string, hash<ExceptionInfo>)> error_callback) {
@@ -232,18 +245,37 @@ class SitemapReader {
     }
 
     #! reads a sitemap; an error is reported and ends only the reading of this one
-    read(string url, int depth) {
+    /** @return the error, if it is an entry of a sitemap index for which no request was sent: it is not reported, as an
+        index can have any number of them
+    */
+    *hash<ExceptionInfo> read(string url, int depth) {
         # a URL with a NUL character, such as a Sitemap line of a robots.txt file, is invalid and cannot be a key
         if (url.contains(chr(0)) || visited{url}) {
-            return;
+            return NOTHING;
         }
         visited{url} = True;
+        int requests = num_requests;
+        list<hash<ExceptionInfo>> errors = ();
         try {
-            readIntern(url, depth);
+            readIntern(url, depth, \errors);
         } catch (hash<ExceptionInfo> ex) {
-            if (error_callback) {
-                error_callback(url, ex);
+            if (depth && !stop && num_requests == requests) {
+                remove visited{url};
+                return ex;
             }
+            errors += ex;
+        }
+        if (error_callback) {
+            map error_callback(url, $1), errors;
+        }
+        return NOTHING;
+    }
+
+    private static hash<ExceptionInfo> getError(string err, string desc) {
+        try {
+            throw err, desc;
+        } catch (hash<ExceptionInfo> ex) {
+            return ex;
         }
     }
 
@@ -256,7 +288,7 @@ class SitemapReader {
         }
     }
 
-    private readIntern(string url, int depth) {
+    private readIntern(string url, int depth, reference<list<hash<ExceptionInfo>>> errors) {
         if (depth > opts.max_depth) {
             throw "SITEMAP-DEPTH-ERROR", sprintf("sitemap %y is not read, as it is more than %d levels below the first "
                 "one", SsrfFilter::maskUrl(url), opts.max_depth);
@@ -279,25 +311,48 @@ class SitemapReader {
         bool index = SitemapParser::isIndexDoc(doc);
         delete doc;
         int long_urls = 0;
+        # the first error and the number of the entries that were refused, by error code
+        hash<string, hash<auto>> refused = {};
         foreach string entry in (found) {
             if (stop || urls.size() >= opts.max_urls) {
                 break;
             }
+            if (index && ++num_entries > opts.max_urls) {
+                if (!limit_reported) {
+                    limit_reported = True;
+                    errors += SitemapReader::getError("SITEMAP-LIMIT-ERROR", sprintf("sitemap %y is not read to its "
+                        "end, as the sitemap indexes have more than %d entries", SsrfFilter::maskUrl(url), opts.max_urls));
+                }
+                break;
+            }
             if (exists opts.max_url_length && entry.size() > opts.max_url_length) {
-                ++long_urls;
+                if (index ? accept(entry) : (!opts.long_url_filter || opts.long_url_filter(entry))) {
+                    ++long_urls;
+                }
                 continue;
             }
             # Index file: recurse into sub-sitemaps; regular file: collect URLs
             if (index) {
-                read(entry, depth + 1);
+                if (*hash<ExceptionInfo> ex = read(entry, depth + 1)) {
+                    if (!refused{ex.err}) {
+                        refused{ex.err} = {"ex": ex, "count": 0};
+                    }
+                    ++refused{ex.err}.count;
+                }
             } else {
                 urls += entry;
             }
         }
+        foreach hash<auto> i in (refused.pairIterator()) {
+            errors += SitemapReader::getError(i.key, sprintf("%d entr%s of sitemap %y %s not read; the first error: %s",
+                i.value.count, i.value.count == 1 ? "y" : "ies", SsrfFilter::maskUrl(url),
+                i.value.count == 1 ? "is" : "are", i.value.ex.desc));
+        }
         if (long_urls) {
-            throw "SITEMAP-URL-LENGTH-ERROR", sprintf("%d URL%s of sitemap %y %s longer than %d bytes and not used",
+            errors += SitemapReader::getError("SITEMAP-URL-LENGTH-ERROR", sprintf("%d URL%s of sitemap %y %s longer than %d "
+                "bytes and not used",
                 long_urls, long_urls == 1 ? "" : "s", SsrfFilter::maskUrl(url), long_urls == 1 ? "is" : "are",
-                opts.max_url_length);
+                opts.max_url_length));
         }
     }
 }

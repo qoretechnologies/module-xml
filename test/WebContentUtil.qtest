@@ -103,6 +103,17 @@ class PagesCrawler inherits WebCrawler {
         return (num_links_left, size_links_left);
     }
 
+    # returns the number and the size of the URLs that are left of a list, after 20 of them were queued
+    list<int> getLinksLeft(list<string> urls) {
+        queueUrls(urls, 0, scope);
+        return getLinksLeft();
+    }
+
+    # returns the number and the size of the sitemap errors that are kept
+    list<int> getSitemapErrors() {
+        return (sitemap_errors.size(), (foldl $1 + $2, (map $1.size(), keys sitemap_errors)) ?? 0);
+    }
+
     # returns True if the calling thread holds the lock of the crawl
     bool isLocked() {
         return state_mutex.lockOwner();
@@ -1065,8 +1076,13 @@ public class WebContentUtilTest inherits QUnit::Test {
         string index = "<sitemapindex>" + (foldl $1 + $2, (map sprintf("<sitemap><loc>%s/s%d.xml</loc></sitemap>", url,
             $1), xrange(1, 20))) + "</sitemapindex>";
         handler.answers = {"/sitemap.xml": {"code": 200, "body": index}};
-        WebCrawler::crawl(url, opts + {"use_sitemap": True, "max_attempts": 6});
+        hash<string, string> sitemap_errors = {};
+        WebCrawler::crawl(url, opts + {"use_sitemap": True, "max_attempts": 6,
+            "error_callback": sub (string u, hash<ExceptionInfo> ex) { sitemap_errors{u} = ex.err; }});
         assertEq(("/sitemap.xml", "/s1.xml", "/s2.xml", "/"), handler.take());
+        # the first one for which no request is left is named
+        assertEq("WEBCRAWLER-LIMIT-ERROR", sitemap_errors{url + "/s3.xml"});
+        assertNothing(sitemap_errors{url + "/s4.xml"});
 
         # they are not read after the crawl was canceled
         int checks = 0;
@@ -1092,6 +1108,23 @@ public class WebContentUtilTest inherits QUnit::Test {
             "requested",
             site + ok + " WEBCRAWLER-URL-LENGTH-ERROR 1 link of the page is longer than 2048 bytes and not requested"),
             sort(errors));
+        # long links that would not be requested anyway are no error
+        errors = ();
+        hash<auto> other_pages = {site: longBody("Home", ("http://other.example.org/?return=" + ok, ok + ".png",
+            "refused" + ok, "p")), site + "p": longBody("P", ("http://other.example.org/?return=" + ok,))};
+        crawler = new PagesCrawler(site, opts + {"url_filter": bool sub (string u) { return u !~ /refused/; }},
+            other_pages, {});
+        assertEq((site, site + "p"), sort(map $1.url, crawler.run()));
+        assertEq((), errors);
+        # nor does an error of the filter of the caller for one of them end the processing of the others
+        crawler = new PagesCrawler(site, opts + {"url_filter": bool sub (string u) {
+            if (u =~ /refused/) {
+                throw "FILTER-ERROR", "error";
+            }
+            return True;
+        }}, other_pages, {});
+        assertEq((site, site + "p"), sort(map $1.url, crawler.run()));
+        assertEq((), errors);
         # an error of the caller's code changes nothing
         crawler = new PagesCrawler(site, opts + {"error_callback": sub (string u, hash<ExceptionInfo> ex) {
             throw "CALLBACK-ERROR", "error"; }}, pages, {});
@@ -1143,6 +1176,24 @@ public class WebContentUtilTest inherits QUnit::Test {
         WebCrawler::crawl(url, opts + {"use_sitemap": True, "respect_robots": False});
         assertEq(("/", "/" + long_path, "/s1.xml", "/sitemap.xml"), sort(handler.take()));
         assertEq(2, (select errors, $1 =~ /SITEMAP-URL-LENGTH-ERROR/).size());
+        # long URLs of other sites are no error
+        errors = ();
+        string other_url = "http://other.example.org/" + long_path;
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sprintf("<sitemapindex><sitemap><loc>%s</loc></sitemap><sitemap>"
+                "<loc>%s/s1.xml</loc></sitemap></sitemapindex>", other_url, url)},
+            "/s1.xml": {"code": 200, "body": sprintf("<urlset><url><loc>%s</loc></url><url><loc>%s/p</loc></url>"
+                "</urlset>", other_url, url)},
+        };
+        handler.take();
+        WebCrawler::crawl(url, opts + {"use_sitemap": True, "respect_robots": False});
+        assertEq(("/", "/p", "/s1.xml", "/sitemap.xml"), sort(handler.take()));
+        assertEq((), (select errors, $1 =~ /LENGTH|ORIGIN/));
+        # the sitemap client reports those of pages without a filter
+        errors = ();
+        assertEq((url + "/p",), SitemapParser::fetchAndParse(url + "/sitemap.xml", sitemap_opts
+            + {"max_url_length": WebCrawler::MaxUrlLength}));
+        assertEq((url + "/s1.xml SITEMAP-URL-LENGTH-ERROR",), (map regex_extract($1, "^(\\S+ \\S+)")[0], errors));
     }
 
     testLinkLimits() {
@@ -1159,6 +1210,19 @@ public class WebContentUtilTest inherits QUnit::Test {
         info = HtmlExtractor::extractLinks(html, base, {"max_url_length": base.size()});
         assertEq(((), NOTHING, (), 6, False), (info.hrefs, info.canonical, info.sitemaps, info.long_urls,
             info.truncated));
+        # with a filter only the links that it accepts are counted
+        list<string> asked = ();
+        foreach bool accept in ((True, False)) {
+            info = HtmlExtractor::extractLinks(html, base, {"max_url_length": base.size() + 1,
+                "long_url_filter": bool sub (string u) { push asked, u; return accept; }});
+            assertEq(((base + "a", base + "b"), base + "c", (), accept ? 1 : 0),
+                (info.hrefs, info.canonical, info.sitemaps, info.long_urls));
+        }
+        assertEq((base + "long-a", base + "long-a"), asked);
+        # all URLs are too long: only the 3 anchors count
+        info = HtmlExtractor::extractLinks(html, base, {"max_url_length": base.size(),
+            "long_url_filter": bool sub (string u) { return True; }});
+        assertEq(((), NOTHING, (), 3), (info.hrefs, info.canonical, info.sitemaps, info.long_urls));
         # the size of all links and sitemaps: 3 links and 2 sitemaps
         int size = 5 * base.size() + "along-ab".size() + "s1long-s".size();
         info = HtmlExtractor::extractLinks(html, base, {"max_total_size": size});
@@ -1393,6 +1457,39 @@ public class WebContentUtilTest inherits QUnit::Test {
             assertEq((0, 0), crawler.getLinksLeft());
         }
 
+        # as many of a list are kept as there is room for, from its start; the seed is one of the 20 requests
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "max_attempts": 20}, {}, {});
+        list<string> list_urls = map sprintf("http://www.example.com/%s/%06d", long_path, $1), xrange(fit + 100);
+        int url_size = list_urls[0].size();
+        int room = WebCrawler::MaxLinksLeftSize / url_size;
+        assertEq((room, room * url_size), crawler.getLinksLeft(list_urls));
+        # there is room for one short URL
+        string short_url = "http://www.example.com/s";
+        assertTrue(WebCrawler::MaxLinksLeftSize - room * url_size >= short_url.size());
+        assertEq((room + 1, room * url_size + short_url.size()), crawler.getLinksLeft((short_url, list_urls[0])));
+        assertEq((room + 1, room * url_size + short_url.size()), crawler.getLinksLeft((list_urls[0], short_url)));
+        # the first URL of a list fills the room to the last byte
+        string last_url = "http://www.example.com/" + strmul("z", WebCrawler::MaxLinksLeftSize - room * url_size
+            - short_url.size() - "http://www.example.com/".size());
+        assertEq((room + 1, room * url_size + short_url.size()), crawler.getLinksLeft((last_url + "z", short_url)));
+        assertEq((room + 2, WebCrawler::MaxLinksLeftSize), crawler.getLinksLeft((last_url, short_url)));
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "max_attempts": 20}, {}, {});
+        list_urls = map sprintf("http://www.example.com/%06d", $1), xrange(WebCrawler::MaxLinksLeft + 100);
+        url_size = list_urls[0].size();
+        assertEq((WebCrawler::MaxLinksLeft, WebCrawler::MaxLinksLeft * url_size), crawler.getLinksLeft(list_urls));
+        # the last URL that fits is requested, and the rest is reported: 19 URLs are queued before
+        foreach int last in ((room + 18, room + 19)) {
+            errors = ();
+            list_urls = map sprintf("http://www.example.com/%s/%06d", long_path, $1), xrange(fit + 100);
+            pages = {"http://www.example.com/": longBody("Home", ()), (list_urls[last]): longBody("Last", ())};
+            crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "max_attempts": 20,
+                "error_callback": opts.error_callback,
+                "should_fetch_callback": bool sub (string u) { return pages{u}.val(); }}, pages, {});
+            crawler.getLinksLeft(list_urls);
+            assertEq(last == room + 18 ? 2 : 1, crawler.run().size());
+            assertEq(("http://www.example.com/ WEBCRAWLER-LIMIT-ERROR",), errors);
+        }
+
         # a page with more links than are kept: the first ones are requested, and the missing ones are reported
         string dir = "http://www.example.com/" + strmul("y", 2000) + "/";
         errors = ();
@@ -1506,8 +1603,9 @@ public class WebContentUtilTest inherits QUnit::Test {
             "/s2.xml": {"code": 200, "body": "no XML"},
             "/s3.xml": {"code": 200, "body": sitemap("urlset", (url + "/p",))},
         };
-        list<string> expected = ("/s1.xml SITEMAP-HTTP-STATUS-ERROR", "http://127.0.0.1:1/s.xml SITEMAP-ORIGIN-ERROR",
-            "/s2.xml XMLDOC-CONSTRUCTOR-ERROR");
+        # an entry that is not requested is reported with the URL of the index
+        list<string> expected = ("/s1.xml SITEMAP-HTTP-STATUS-ERROR", "/s2.xml XMLDOC-CONSTRUCTOR-ERROR",
+            "/sitemap.xml SITEMAP-ORIGIN-ERROR");
         assertEq((url + "/", url + "/p"), (map $1.url, WebCrawler::crawl(url, opts)));
         assertEq(expected, errors);
         # an error of the caller's code changes nothing
@@ -1529,7 +1627,76 @@ public class WebContentUtilTest inherits QUnit::Test {
         handler.answers = map {sprintf("/i%d.xml", $1): {"code": 200, "body": sitemap("sitemapindex",
             (sprintf("%s/i%d.xml", url, $1 + 1),))}}, xrange(6);
         WebCrawler::crawl(url, opts + {"sitemap_url": url + "/i0.xml"});
-        assertEq(("/i4.xml SITEMAP-DEPTH-ERROR",), errors);
+        assertEq(("/i3.xml SITEMAP-DEPTH-ERROR",), errors);
+
+        # entries that are not requested are reported once for each index and kind of error, and are not kept
+        list<string> descs = ();
+        hash<auto> many_opts = opts + {"error_callback": sub (string u, hash<ExceptionInfo> ex) {
+            push descs, sprintf("%s %s %s", replace(u, url, ""), ex.err, replace(ex.desc, url, ""));
+        }};
+        code<list<string>(string, int)> foreign = list<string> sub (string name, int num) {
+            return map sprintf("http://127.0.0.1:1/%s%d.xml", name, $1), xrange(num);
+        };
+        list<string> index_urls = (url + "/i1.xml", url + "/i2.xml", url + "/i3.xml");
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sitemap("sitemapindex", index_urls)},
+            "/i1.xml": {"code": 200, "body": sitemap("sitemapindex", foreign("a", 500) + foreign("a", 1))},
+            "/i2.xml": {"code": 200, "body": sitemap("sitemapindex", foreign("b", 300) + "http://[::1/x"
+                + (url + "/s3.xml"))},
+            "/i3.xml": {"code": 200, "body": sitemap("sitemapindex", foreign("c", 1))},
+            "/s3.xml": {"code": 200, "body": sitemap("urlset", (url + "/p",))},
+        };
+        PagesCrawler crawler(url + "/", many_opts, {(url + "/"): longBody("Home", ()), (url + "/p"): longBody("P", ())},
+            {});
+        assertEq(2, crawler.run().size());
+        assertEq((
+            "/i1.xml SITEMAP-ORIGIN-ERROR 501 entries of sitemap \"/i1.xml\" are not read; the first error: sitemap "
+            "\"http://127.0.0.1:1/a0.xml\" is not read, as it has another origin",
+            "/i2.xml SITEMAP-ORIGIN-ERROR 301 entries of sitemap \"/i2.xml\" are not read; the first error: sitemap "
+            "\"http://127.0.0.1:1/b0.xml\" is not read, as it has another origin",
+            "/i3.xml SITEMAP-ORIGIN-ERROR 1 entry of sitemap \"/i3.xml\" is not read; the first error: sitemap "
+            "\"http://127.0.0.1:1/c0.xml\" is not read, as it has another origin"), descs);
+        assertEq((3, 3 * ("SITEMAP-ORIGIN-ERROR " + index_urls[0]).size()), crawler.getSitemapErrors());
+
+        # hosts that are refused before the request, together with other errors of the same index
+        descs = ();
+        handler.take();
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sitemap("sitemapindex", ("http://a.example.org/1.xml",
+                "http://127.0.0.1:1/x.xml", "http://b.example.org/2.xml", url + "/s3.xml"))},
+            "/s3.xml": {"code": 200, "body": sitemap("urlset", (url + "/p",))},
+        };
+        hash<auto> client_opts = {"error_callback": many_opts.error_callback,
+            "allowed_origins": ("http://a.example.org", "http://b.example.org"),
+            "blocked_hostnames": ("a.example.org", "b.example.org")};
+        assertEq((url + "/p",), SitemapParser::fetchAndParse(url + "/sitemap.xml", client_opts));
+        assertEq(("/sitemap.xml SSRF-BLOCKED-HOSTNAME 2", "/sitemap.xml SITEMAP-ORIGIN-ERROR 1"),
+            (map regex_extract($1, "^(\\S+ \\S+ \\d+)")[0], descs));
+        assertEq(("/sitemap.xml", "/s3.xml"), handler.take());
+
+        # the entries of all index files count
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sitemap("sitemapindex", index_urls + (url + "/s3.xml"))},
+            "/i1.xml": {"code": 200, "body": sitemap("sitemapindex", foreign("a", 5))},
+            "/i2.xml": {"code": 200, "body": sitemap("sitemapindex", (url + "/s4.xml",) + foreign("b", 3))},
+            "/i3.xml": {"code": 200, "body": sitemap("sitemapindex", (url + "/s3.xml",))},
+            "/s3.xml": {"code": 200, "body": sitemap("urlset", (url + "/p",))},
+            "/s4.xml": {"code": 200, "body": sitemap("urlset", (url + "/q",))},
+        };
+        list<string> all_paths = ("/sitemap.xml", "/i1.xml", "/i2.xml", "/s4.xml", "/i3.xml", "/s3.xml");
+        # 4 entries of the first file, and 5, 4 and 1 of the others
+        hash<auto> limits = {14: "", 13: "/sitemap.xml", 12: "/i3.xml", 8: "/i2.xml", 7: "/i2.xml"};
+        foreach hash<auto> i in (limits.pairIterator()) {
+            descs = ();
+            int max_urls = i.key.toInt();
+            list<string> found = SitemapParser::fetchAndParse(url + "/sitemap.xml", {"max_urls": max_urls,
+                "error_callback": many_opts.error_callback});
+            list<string> limit_errors = map regex_extract($1, "^(\\S+)")[0], descs, $1 =~ / SITEMAP-LIMIT-ERROR /;
+            assertEq(i.value ? (i.value,) : (), limit_errors, "limit: " + max_urls);
+            assertEq(max_urls >= 13 ? all_paths : max_urls == 12 ? all_paths[0..4] : max_urls == 8 ? all_paths[0..3]
+                : all_paths[0..2], handler.take(), "limit: " + max_urls);
+            assertEq(max_urls >= 13 ? (url + "/q", url + "/p") : max_urls >= 8 ? (url + "/q",) : (), found);
+        }
 
         # a site without a sitemap is no error, unless the caller names it
         errors = ();

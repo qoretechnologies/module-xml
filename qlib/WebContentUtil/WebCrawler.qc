@@ -271,7 +271,7 @@ public class WebCrawler {
         int size_links_left = 0;
         # if URLs were dropped, as links_left was full or as a page had too many
         bool links_dropped = False;
-        # the sitemaps whose errors were reported: a sitemap can be read twice
+        # the errors of sitemaps that were reported: a sitemap can be read twice
         hash<string, bool> sitemap_errors = {};
 
         # Per-batch state (reset each batch)
@@ -492,6 +492,9 @@ public class WebCrawler {
                 "allow_private": allow_private_ips,
                 "blocked_hostnames": blocked_hostnames,
                 "max_url_length": MaxUrlLength,
+                "long_url_filter": bool sub (string long_url) {
+                    return isLongUrlWanted(long_url, getScope());
+                },
                 "before_request": sub (string request_url) {
                     cancellation.check();
                     countRequest(max_attempts / 2);
@@ -503,12 +506,26 @@ public class WebCrawler {
         } catch (hash<ExceptionInfo> ex) {
             return;
         }
-        hash<auto> current_scope;
-        {
-            AutoLock al(state_mutex);
-            current_scope = scope;
+        queueUrls(sitemap_urls, 0, getScope());
+    }
+
+    private hash<auto> getScope() {
+        AutoLock al(state_mutex);
+        return scope;
+    }
+
+    #! Internal: returns True if a URL would be requested if it were not too long
+    /** The \c robots.txt file and the address of the host are not checked
+    */
+    private bool isLongUrlWanted(string url, hash<auto> url_scope) {
+        *string normalized = WebCrawler::getUrlInScope(url, url_scope);
+        try {
+            return normalized && !WebCrawler::hasBlockedExtension(normalized, skip_ext_set)
+                && (!url_filter || url_filter(normalized));
+        } catch (hash<ExceptionInfo> ex) {
+            # an error of the caller's code does not end the processing of the other links
+            return False;
         }
-        queueUrls(sitemap_urls, 0, current_scope);
     }
 
     #! Internal: reports a sitemap that was not read, once
@@ -522,10 +539,11 @@ public class WebCrawler {
         }
         {
             AutoLock al(state_mutex);
-            if (sitemap_errors{url}) {
+            string key = ex.err + " " + url;
+            if (sitemap_errors{key}) {
                 return;
             }
-            sitemap_errors{url} = True;
+            sitemap_errors{key} = True;
         }
         try {
             error_callback(url, ex);
@@ -592,11 +610,26 @@ public class WebCrawler {
     }
 
     #! Internal: keeps URLs for fillQueue(); called with \c state_mutex held
+    /** If there is no room for all of them, the first ones are kept
+    */
     private keepLinks(hash<auto> links, bool first) {
         int num = links.urls.size() - links.pos;
         if (!first && (num_links_left + num > MaxLinksLeft || size_links_left + links.size > MaxLinksLeftSize)) {
             links_dropped = True;
-            return;
+            int max_num = min(num, MaxLinksLeft - num_links_left);
+            int max_size = MaxLinksLeftSize - size_links_left;
+            int size = 0;
+            for (num = 0; num < max_num; ++num) {
+                int url_size = links.urls[links.pos + num].size();
+                if (size + url_size > max_size) {
+                    break;
+                }
+                size += url_size;
+            }
+            if (!num) {
+                return;
+            }
+            links += {"urls": links.urls[links.pos..(links.pos + num - 1)], "pos": 0, "size": size};
         }
         num_links_left += num;
         size_links_left += links.size;
@@ -1041,7 +1074,7 @@ return c.run();
             that are sent again after a 429 or 503, \c robots.txt files and sitemaps count too, and sitemaps can use at
             most half of the requests.  If URLs are left when the crawl ends, also as a page has too many links,
             \c error_callback is called with \c WEBCRAWLER-LIMIT-ERROR.  URLs longer than 2048 bytes are never
-            requested: \c error_callback is called once for each page that has such links
+            requested: \c error_callback is called once for each page that has such links in the scope of the crawl
             (\c WEBCRAWLER-URL-LENGTH-ERROR) and for each sitemap (\c SITEMAP-URL-LENGTH-ERROR)
           - \c page_domains (\c *softlist&lt;string&gt;): further domains whose pages are crawled: each stands for itself
             and its sub-domains, with \c http or \c https and the default port.  \c headers and cookies are never sent
@@ -1281,7 +1314,7 @@ return c.run();
             # parent directory and fall outside the crawl scope.
             hash<LinkInfo> new_links = <LinkInfo>{};
             if (citem.depth < max_depth) {
-                new_links = WebCrawler::extractLinksForUrl(html, resp.final_url);
+                new_links = extractLinksForUrl(html, resp.final_url, page_scope);
             }
 
             # Build the rich page hash for the post-fetch hook.  Includes
@@ -1353,19 +1386,21 @@ return c.run();
     }
 
     #! Extract links from HTML
-    /** Pure function — does not touch the visited index or queue.
+    /** Does not touch the visited index or queue.
         Delegates HTML parsing to @ref HtmlExtractor::extractLinks() which uses
         @ref Qore::Xml::parse_html() (libxml2's lenient parser) for proper DOM handling
         including \c rel="nofollow" filtering and non-HTTP scheme exclusion.
 
         @param html the HTML content to parse for links
         @param page_url the URL of the page containing the links
+        @param url_scope the scope of the links: longer ones are counted only if they would be requested
         @return the URLs of the links, as far as they are within the limits for a page
     */
-    private static hash<LinkInfo> extractLinksForUrl(string html, string page_url) {
+    private hash<LinkInfo> extractLinksForUrl(string html, string page_url, hash<auto> url_scope) {
         try {
             return HtmlExtractor::extractLinks(html, page_url, {
                 "max_url_length": MaxUrlLength,
+                "long_url_filter": bool sub (string url) { return isLongUrlWanted(url, url_scope); },
                 "max_total_size": MaxLinksLeftSize,
             });
         } catch (hash<ExceptionInfo> ex) {
