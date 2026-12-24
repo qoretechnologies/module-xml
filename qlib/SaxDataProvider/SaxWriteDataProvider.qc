@@ -26,7 +26,8 @@ public namespace SaxDataProvider {
 
 #! Provides a data provider for writing XML files from records
 /** Records are accumulated as child elements under a configurable root element.
-    The XML is written when commit() is called or the provider is destroyed.
+    Call commit() or finishCreate() to write the XML once. Dropping the provider discards pending records.
+    A supplied output stream stays open.
 
     @since %SaxDataProvider 1.11
 */
@@ -96,6 +97,8 @@ public class SaxWriteDataProvider inherits DataProvider::AbstractDataProvider {
         string root_element_name;
         string element_name;
         string encoding;
+
+        bool finished = False;
 
         #! accumulated records
         list<hash<auto>> records = ();
@@ -178,13 +181,26 @@ public class SaxWriteDataProvider inherits DataProvider::AbstractDataProvider {
 
     #! Adds a record to the write buffer
     private *hash<auto> createRecordImpl(hash<auto> rec, *hash<auto> create_options) {
+        if (finished) {
+            throw "SAX-WRITE-ERROR", "writer has already finished";
+        }
         push records, rec;
         return rec;
     }
 
+    #! Complete a create operation through the standard data provider API
+    private auto finishCreateImpl() {
+        commit();
+    }
+
     #! Writes accumulated records as XML to the output destination
     commit() {
+        if (finished) {
+            return;
+        }
         binary data = getData();
+        # An output failure may already have written bytes. Never replay them.
+        finished = True;
         if (path) {
             OutputStreamWrapper os = FileLocationHandler::getOutputStreamForLocation(path);
             on_exit {
