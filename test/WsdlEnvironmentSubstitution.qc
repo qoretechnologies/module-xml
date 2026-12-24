@@ -1225,9 +1225,16 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             + "/changed.xsd'); return s.getElementNames('urn:own')[0]; } catch (hash<ExceptionInfo> ex) { "
             "return ex.err + ': ' + ex.desc; } }\n"
             "const Other = 'x-test://c/other/x.xsd';\n"
+            "const Service = '<definitions xmlns=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:tns=\"urn:x\" "
+            "targetNamespace=\"urn:x\"><message name=\"M\"/><portType name=\"P\"><operation name=\"op\">"
+            "<input message=\"tns:M\"/></operation></portType></definitions>';\n"
             # the code that the objects are lent to sets a member, and the creator of the object adds the document
             "Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO); p.loadModule('WSDL');\n"
-            "p.parse('sub set(XsdSchema s, string name, *string l) { s{name} = l; }', 'lent');\n"
+            "p.parse('sub set(XsdSchema s, string name, *string l) { s{name} = l; } "
+            "sub options(XsdSchema s, hash<auto> o) { s.document_location = o.document_location; s.def_path = o.def_path; "
+            "s.opts = s.opts - \"document_location\" - \"def_path\" + o; } "
+            "sub all_options(XsdSchema s, hash<auto> o) { s.opts = o; }', 'lent');\n"
+            "XsdSchema sub changed(XsdSchema s, string how, hash<auto> o) { p.callFunction(how, s, o); return s; }\n"
             "XsdSchema sub lent(XsdSchema s, string name, *string l) { p.callFunction('set', s, name, l); return s; }\n"
             "hash<auto> r;\n"
             "foreach string base in (('conn://fs/c/$QORE_TEST_WSDL_NAME', 'conn://fs/c/${QORE_TEST_WSDL_NAME}', "
@@ -1246,6 +1253,16 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             "{'document_location': Other}), 'document_location', location), l);\n"
             "        h.refused.'lent, directory of the option' = add(lent(new XsdSchema((), "
             "{'document_location': Other, 'def_path': base}), 'document_location', NOTHING), l);\n"
+            # the options are public as well
+            "        foreach string how in (('options', 'all_options')) {\n"
+            "            foreach hash<auto> given in (({'document_location': location}, {'def_path': base})) {\n"
+            "                string k = how + ', ' + given.firstKey(); string kind = how == 'options' ? 'refused' : "
+            "'ignored';\n"
+            "                h{kind}{'lent, ' + k} = add(changed(new XsdSchema(()), how, given), l);\n"
+            "                h{kind}{'lent, with another option, ' + k} = add(changed(new XsdSchema((), "
+            "{'document_location': Other}), how, given), l);\n"
+            "                h{kind}{'lent, service, ' + k} = add(changed(new WebService(Service), how, given), l);\n"
+            "            }\n        }\n"
             "        h.loaded.document_location = add(new XsdSchema((), {'document_location': location}), l);\n"
             "        h.loaded.def_path = add(new XsdSchema((), {'def_path': base}), l);\n"
             "        r{base}{l} = h;\n    }\n"
@@ -1267,10 +1284,17 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             foreach string location in (("own.xsd", i.key + "/own.xsd")) {
                 hash<auto> h = i.value{location};
                 assertEq({"document_location": want, "def_path": want}, h.loaded, i.key + ", " + location);
-                assertEq(7, h.refused.size());
+                assertEq(13, h.refused.size());
                 foreach hash<auto> row in (h.refused.pairIterator()) {
                     string label = sprintf("%s, %s, %s", i.key, location, row.key);
                     assertRegex("^WSDL-LOCATION-ERROR: .*not in a member that is set later", row.value, label);
+                    assertEq(-1, row.value.find("planted"), label + ": no value");
+                }
+                # only the public options were changed, which the object does not use for its locations
+                assertEq(6, h.ignored.size());
+                foreach hash<auto> row in (h.ignored.pairIterator()) {
+                    string label = sprintf("%s, %s, %s", i.key, location, row.key);
+                    assertRegex("^other$|^[A-Z0-9-]+: ", row.value, label);
                     assertEq(-1, row.value.find("planted"), label + ": no value");
                 }
             }
