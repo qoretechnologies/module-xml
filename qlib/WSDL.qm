@@ -42,7 +42,7 @@
 %disable-warning unreferenced-variable
 
 module WSDL {
-    version = "0.5.9";
+    version = "0.5.10";
     desc = "WSDL module providing functionality for SOAP";
     author = "David Nichols <david@qore.org>";
     url = "http://qore.org";
@@ -482,6 +482,40 @@ if (policy.required) {
 */
 
 /** @page wsdlreleasenotes WSDL Release Notes
+
+    @section wsdl_0_5_10 WSDL v0.5.10
+    - <b>compatibility</b>: environment variables are expanded only in a file location that the caller gives (the
+      location of the WSDL or the directory in the \c def_path option), and once; a location in a document (the
+      \c location or \c schemaLocation of an import, include or redefinition) is used as written, also by
+      @ref WSDL::WsdlPollOperation "WsdlPollOperation", so a document whose references name environment variables
+      must be changed to give the locations themselves, for example relative to the document; a
+      @ref WSDL::WebService "WebService" or @ref WSDL::XsdSchema "XsdSchema" that an earlier version saved from such a
+      document must be created again
+    - the \c def_path option is expanded when the object is created, and the result is used as a path, so the value of
+      a variable at its start can be an absolute path, and with an empty value there the rest is used as written
+      (\c "$DIR/schemas" gives \c "/schemas"); a value that is set in the
+      @ref WSDL::XsdSchema::def_path "XsdSchema::def_path" member later is not expanded, and references are resolved
+      against a legacy \c "file://directory" with a variable as against a plain directory
+    - a saved object keeps the directory that the variables in its \c def_path option gave when it was created, so the
+      saved data contains that directory
+    - @ref WSDL::WsdlPollOperation "WsdlPollOperation" reads a file that a document references as written, as the
+      synchronous methods do; a suffix such as \c "{max_file_len=5}" in such a reference is part of the file's name
+    - the value of an environment variable in a file location is used as it is; a \c "$" in it has no meaning
+    - <b>compatibility</b>: a reference in a document that has location options (such as
+      \c "sftp://host/x.xsd{encoding=UTF-8}") or that names an environment variable is refused with
+      \c WSDL-LOCATION-ERROR; references to local files are used as written, and names of variables are also accepted
+      as written in the schemes \c http(s), \c rest(s), \c ftp(s), \c sftp and \c data
+    - the text of a document with white space or a byte order mark before it is recognized as a document and not taken
+      for a location by @ref WSDL::WSDLLib::getWSDL() "WSDLLib::getWSDL()",
+      @ref WSDL::WSDLLib::getWebServiceFromUrl() "WSDLLib::getWebServiceFromUrl()" and
+      @ref WSDL::WsdlPollOperation "WsdlPollOperation"; any other text with a \c "<" or a line break is refused with
+      \c WSDL-LOCATION-ERROR instead of being used as the path of a file
+    - the @ref WSDL::XsdSchema::document_location "XsdSchema::document_location" member keeps a location that the
+      \c document_location option gave with environment variables as it was given; code that needs the location with
+      the values must expand it itself
+    - references in a document whose location is a URL with environment variables are resolved against the URL as given;
+      @ref FileLocationHandler::FileLocationHandler "FileLocationHandler" expands the variables when it reads a
+      location, for a scheme or a connection for which it does so
 
     @section wsdl_0_5_9 WSDL v0.5.9
     - environment variables in a bare or legacy WSDL file location, or in a file location given as URL parts, expand
@@ -1766,10 +1800,17 @@ class WsdlFileLocation {
         return source =~ /^file:/i || (def_protocol == "file" && !WSDLLib::hasScheme(source));
     }
 
-    static string path(string source, *string def_path) {
+    # a location in the legacy form file://relative/path
+    static bool isLegacy(string source) {
+        return source =~ /^file:\/\/[^\/]/i && source !~ /^file:\/\/localhost(?:[\/?#:]|$)/i;
+    }
+
+    # Returns the path of a file location.  The location is used as written; caller_location is given only for a
+    # location that the caller of the module gives, whose environment variables are expanded if it is a bare or legacy
+    # path.  A location in a document, and one that is already resolved, is never expanded.
+    static string path(string source, *string def_path, bool caller_location = False, bool all_forms = False) {
         string path;
-        bool legacy = source =~ /^file:\/\/[^\/]/i
-            && source !~ /^file:\/\/localhost(?:[\/?#:]|$)/i;
+        bool legacy = isLegacy(source);
         if (source =~ /^file:/i && !legacy) {
             # Keep WSDL's strict document-location character policy before file interpretation.
             if (source =~ /[\x00-\x20\x7f]/) {
@@ -1785,10 +1826,9 @@ class WsdlFileLocation {
             }
         } else {
             path = source =~ /^file:\/\//i ? substr(source, 7) : source;
-            # the environment of the host only for a caller that could read it itself (an empty value for each
-            # variable, as in the caller's own environment; qore#6844)
-            bool env_allowed = SandboxManager::callerMayReadExternalInfo();
-            map path = replace(path, "\$" + $1, env_allowed ? (ENV.$1 ?? "") : ""), (path =~ x/\$(\w+)/g);
+            if (caller_location) {
+                path = expandVariables(path, all_forms);
+            }
             if (def_path && !absolute_path(path)) {
                 path = def_path + DirSep + path;
             }
@@ -1799,8 +1839,306 @@ class WsdlFileLocation {
         return path;
     }
 
-    static string uri(string source, *string def_path) {
-        return fromPath(path(source, def_path));
+    static string uri(string source, *string def_path, bool caller_location = False) {
+        return fromPath(path(source, def_path, caller_location));
+    }
+
+    # Returns a base directory that the caller gives with its environment variables expanded.  A directory with a
+    # variable is returned as a path, also one in the legacy form, as a value can have characters with a meaning in a
+    # URI; a directory without one is returned as given.
+    static string expandCallerDirectory(string dir) {
+        if (!isFile(dir)) {
+            return callerUrl(dir);
+        }
+        bool legacy = isLegacy(dir);
+        if (dir =~ /^file:/i && !legacy) {
+            return dir;
+        }
+        string given = legacy ? substr(dir, 7) : dir;
+        string path = expandVariables(given);
+        if (path == given) {
+            return dir;
+        }
+        # the value of a variable does not make a URL of a path
+        return WSDLLib::hasScheme(path) ? "." + DirSep + path : path;
+    }
+
+    # Returns a URL that the caller gives as the base of the references below it.  FileLocationHandler gets the text of a
+    # URL and decides what it expands when it reads it, so the text is the base (see checkReference()).  Only the location
+    # of a connection, whose variables can be expanded in this way, has an empty value for each variable for a caller that
+    # may not read external information.
+    static string callerUrl(string url) {
+        return url =~ /^conn(?:ection)?:/ && !SandboxManager::callerMayReadExternalInfo()
+            ? expandVariables(url, True, True) : url;
+    }
+
+    # Returns True if the text has a reference to an environment variable in a form of FileLocationHandler
+    private static bool namesAnyVariable(string text) {
+        return text =~ /\$[A-Za-z]|\$\{[^{}]*\}|\$\([^()]*\)/;
+    }
+
+    # Returns True if a document location that the caller gives names environment variables that can be expanded; this
+    # depends on the text only, as a restored object can have another environment
+    static bool namesVariable(string location) {
+        if (!isFile(location)) {
+            return !usedAsWritten(location) && namesAnyVariable(location);
+        }
+        if (location =~ /^file:/i && !isLegacy(location)) {
+            return False;
+        }
+        return location =~ /\$\w/;
+    }
+
+    # Returns a location with ${NAME} in a form that a URI can have, to resolve a reference against it, or nothing if it
+    # has none, if its scheme uses a path as written, or if the location is still not a URI.  Each brace is a text that
+    # neither the location nor the reference has, so that bracesRestored() finds only the braces of this location,
+    # whatever the resolution removes.  mark: this text
+    static *string bracesReplaced(string location, string reference, reference<string> mark) {
+        if (isFile(location) || usedAsWritten(location) || location !~ /\$\{[^{}\/]*\}/) {
+            return;
+        }
+        string texts = location + " " + reference;
+        int i = 0;
+        do {
+            mark = sprintf("zq%dx", i++);
+        } while (texts.find(mark) >= 0);
+        string rv = "";
+        while (*list<*string> m = (location =~ x/^(.*?)\$\{([^{}\/]*)\}(.*)$/s)) {
+            rv += m[0] + "$" + mark + "o" + m[1] + mark + "c";
+            location = m[2];
+        }
+        rv += location;
+        return WSDLLib::isOpaqueDocumentLocation(rv) ? NOTHING : rv;
+    }
+
+    # Returns a location that was made from one of bracesReplaced() with the braces
+    static string bracesRestored(string location, string mark) {
+        return replace(replace(location, mark + "o", "{"), mark + "c", "}");
+    }
+
+    # Returns the location of a document that the caller gives with its environment variables expanded
+    static *string callerDocumentLocation(string location) {
+        if (!isFile(location)) {
+            location = callerUrl(location);
+        }
+        location = WSDLLib::resolveDocumentLocation("", location);
+        return isFile(location) ? WSDLLib::getUriDocumentLocation(location) : location;
+    }
+
+    # Returns True for the URL of a scheme that is known to use the path as written
+    static bool usedAsWritten(string url) {
+        return url =~ /^https?:/i || url =~ /^(?:rests?|ftps?|sftp|data):\/\//;
+    }
+
+    # The environment of the host only for a caller that could read it itself (an empty value for each variable, as
+    # in the caller's own environment; qore#6844)
+    # Each variable is expanded once: a "$" in a value has no meaning.  all_forms: also ${NAME} and $(NAME); file_uri:
+    # a name begins with a letter, as in substitute_env_vars()
+    static string expandVariables(string path, bool all_forms = False, bool file_uri = False) {
+        bool env_allowed = SandboxManager::callerMayReadExternalInfo();
+        string rv = "";
+        int start = 0;
+        while (True) {
+            int pos = path.find("$", start);
+            if (pos < 0) {
+                return rv + path.substr(start);
+            }
+            rv += path.substr(start, pos - start);
+            string rest = path.substr(pos);
+            *string var = file_uri ? (rest =~ x/^(\$[A-Za-z][A-Za-z0-9_]*)/)[0] : (rest =~ x/^(\$\w+)/)[0];
+            if (!var && all_forms) {
+                var = (rest =~ x/^(\$\{[^{}]*\}|\$\([^()]*\))/)[0];
+            }
+            if (var) {
+                string name = var =~ /^\$\w/ ? var.substr(1) : var.substr(2, var.length() - 3);
+                rv += env_allowed ? (ENV{name} ?? "") : "";
+                start = pos + var.length();
+            } else {
+                rv += "$";
+                start = pos + 1;
+            }
+        }
+    }
+
+    # WSDLLib::normalizeLocation() for a location that is used as written
+    static string normalize(string location) {
+        return isFile(location) ? uri(location) : location;
+    }
+
+    # Returns True for the text of a document, which is never used as a location: its first character is "<", after any
+    # white space, byte order mark (also one whose bytes were taken for characters) and other invisible characters; a
+    # text that begins with "<" is not matched, as matching raises an exception for an invalid byte anywhere in it
+    static bool isDocument(string text) {
+        return text.startsWith("<") || text =~ /^(?:[\s\p{Z}\p{C}]++|\x{ef}\x{bb}\x{bf})*+</;
+    }
+
+    # Refuses a text that would be used as the path of a file but has a "<" or a line break: it is taken for a damaged
+    # document and not for a location, so nothing is expanded in it, and the error does not repeat it.  The handler of
+    # another scheme defines what its locations can have (ex: data:// can be followed by a document)
+    static checkCallerLocation(string text) {
+        if (text.find("<") >= 0 || text.find("\n") >= 0 || text.find("\r") >= 0) {
+            throw "WSDL-LOCATION-ERROR", sprintf("the given text of %d characters is neither a document, as its first "
+                "character is not \"<\", nor the location of a file, as it has a \"<\" or a line break", text.length());
+        }
+    }
+
+    # WSDLLib::getUriDocumentLocation() for a location that is used as written
+    static *string documentLocation(string location, bool caller_location = False) {
+        if (isDocument(location)) {
+            return;
+        }
+        if (isFile(location)) {
+            return uri(location, NOTHING, caller_location);
+        }
+        hash<WsdlUriParts> parts = WsdlUriComponents::parse(location);
+        parts.fragment = NOTHING;
+        return WsdlUriComponents::compose(parts);
+    }
+
+    # WSDLLib::getFileFromURL() for a location that is used as written: the text of a document that another
+    # document references
+    static string fetchReferenced(string location, *HTTPClient http_client, *hash<auto> http_headers,
+            *reference new_def_path, *reference new_document_location,
+            *reference<hash<string, string>> new_resource_locations, *string root) {
+        if (!isFile(location)) {
+            checkReference(location, root);
+            return WSDLLib::getFileFromURL(location, "file", http_client, http_headers, True, NOTHING, \new_def_path,
+                \new_document_location, \new_resource_locations);
+        }
+        string path = WsdlFileLocation::path(location);
+        new_def_path = dirname(path);
+        new_document_location = fromPath(path);
+        new_resource_locations = {};
+        return WSDLLib::getFile(path);
+    }
+
+    # Refuses a location in a document that FileLocationHandler could use in another way than as written: it expands
+    # environment variables in the path of a filesystem connection, the handler of another scheme can do so itself, and
+    # it parses options at the end of a location, whose values can be computed and can be locations themselves.  The text
+    # is checked before anything parses it.  Only the schemes that are known to use the path as written take a variable's
+    # name in it.  In any other URL a variable's name is accepted only in the leading part that the location of the
+    # caller has too, as that part is the caller's own text.
+    # root: the location or directory that the caller gave for the first document, not that of a document below it
+    static checkReference(string location, *string root) {
+        if (isFile(location) || location =~ /^https?:/i) {
+            return;
+        }
+        if (location =~ /\{.*\}\s*$/s) {
+            throw "WSDL-LOCATION-ERROR", sprintf("the reference %y in a document has location options; they are accepted "
+                "only in a location that the caller gives", WSDLLib::maskUrl(location));
+        }
+        if (!usedAsWritten(location) && namesAnyVariable(location)
+                && (!root || (namesVariableOfItsOwn(location, root)
+                    && namesVariableOfItsOwn(location, withoutDotSegments(root))))) {
+            throw "WSDL-LOCATION-ERROR", sprintf("the reference %y in a document names an environment variable; "
+                "variables are expanded only in a location that the caller gives", WSDLLib::maskUrl(location));
+        }
+    }
+
+    # Returns True if the location names a variable that is not completely in the leading path segments that it has in
+    # common with the location of the caller
+    private static bool namesVariableOfItsOwn(string location, string root) {
+        list<string> segments = location.split("/");
+        list<string> given = root.split("/");
+        int i = 0;
+        while (i < segments.size() && i < given.size() && segments[i] == given[i]) {
+            ++i;
+        }
+        list<string> rest = extract segments, i;
+        if (!rest) {
+            return False;
+        }
+        # a name can have a "/", so it can begin in the common part and end after it
+        return namesAnyVariable(foldl $1 + "/" + $2, rest)
+            || (segments && (foldl $1 + "/" + $2, segments) =~ /\$\{[^{}]*$|\$\([^()]*$/);
+    }
+
+    # Returns a URL without the segments "." and ".." in its path, as in a reference that was resolved against it
+    private static string withoutDotSegments(string url) {
+        *list<*string> parts = (url =~ x/^([^:\/?#]+:\/\/[^\/?#]*)([^?#]*)(.*)$/s);
+        if (!parts) {
+            return url;
+        }
+        list<string> segments = (parts[1] ?? "").split("/");
+        list<string> path = ();
+        foreach string segment in (segments) {
+            if (segment == "." || segment == "..") {
+                # the first element is the empty text before the first "/"
+                if (segment == ".." && path.size() > 1) {
+                    pop path;
+                }
+                if ($# == segments.size() - 1) {
+                    path += "";
+                }
+            } else {
+                path += segment;
+            }
+        }
+        return parts[0] + ((foldl $1 + "/" + $2, path) ?? "") + (parts[2] ?? "");
+    }
+
+    # Removes the read options from the end of a path that the caller gives and returns them, as FileLocationHandler does
+    private static *hash<auto> takeReadOptions(reference<string> path) {
+        *string str = (path =~ x/(\{.*\})$/)[0];
+        *hash<auto> opts;
+        if (str) {
+            path = path.substr(0, path.length() - str.length());
+            auto v = parse_to_qore_value(str);
+            if (v.typeCode() == NT_HASH) {
+                opts = {} + v;
+            } else if (v.strp()) {
+                opts = {v: True};
+            } else {
+                throw "LOCATION-ERROR", sprintf("option value in %y cannot be parsed", "file://" + path);
+            }
+        }
+        return FileLocationHandler::checkOptions("file://" + path, FileLocationHandler::getHandler("file"), opts, True);
+    }
+
+    # The non-blocking form of WSDLLib::getFile() for a location that is used as written.  FileLocationHandler's
+    # poller expands environment variables in the path, so the file is read here.  read_options: the location of the
+    # caller can have read options at its end
+    static AbstractPollOperation<hash<FileResourceResult>> getPoller(string location, bool read_options = False) {
+        string path = WsdlFileLocation::path(location);
+        *hash<auto> opts = read_options ? takeReadOptions(\path) : NOTHING;
+        # library code runs with its own Program's options: the caller's restrictions decide; the error is the one of
+        # FileLocationHandler
+        if (SandboxManager::isCallerRestricted(DOM_FILESYSTEM)) {
+            throw "PERMISSION-DENIED", "the calling code may not use this \"file\" location, as it is restricted from the "
+                "FILESYSTEM functional domain";
+        }
+        hash<FileResourceInfo> info = <FileResourceInfo>{
+            "requested_location": "file://" + path,
+            "effective_location": fromPath(path),
+        };
+        File f();
+        AbstractPollOperation op;
+        try {
+            # the bytes are decoded with the encoding of the XML document
+            op = f.startPollRead(path, False, opts.max_file_len ?? -1);
+        } catch (hash<ExceptionInfo> ex) {
+            # reported as a blocking read reports it
+            if (ex.err == "FILE-OPEN-ERROR" && ex.arg.intp()) {
+                throw "FILE-OPEN2-ERROR", sprintf("cannot open '%s': %s", path, strerror(ex.arg)), ex.arg;
+            }
+            rethrow;
+        }
+        return new FileResourcePollOperation(op, hash<FileResourceResult> sub (auto output) {
+            return <FileResourceResult>{
+                "data": FileResourcePollOperation::getBinaryOutput(output),
+                "info": info,
+            };
+        });
+    }
+
+    # Refuses a caller that is restricted from the file system
+    static checkCaller() {
+        # library code runs with its own Program's options: the caller's restrictions decide
+        if (SandboxManager::isCallerRestricted(DOM_FILESYSTEM)) {
+            # the path is not given in the message, as it can hold the values of environment variables
+            throw "PERMISSION-DENIED", "a local file cannot be read: the calling code is restricted from the FILESYSTEM "
+                "functional domain";
+        }
     }
 
     static string fromPath(string path) {
@@ -1862,9 +2200,9 @@ class WsdlResourceHelper {
     static hash<string, string> locations(hash<FileResourceInfo> info, string requested) {
         hash<string, string> aliases();
         if (info.effective_location) {
-            string effective = WSDLLib::getUriDocumentLocation(info.effective_location);
+            string effective = WsdlFileLocation::documentLocation(info.effective_location);
             foreach string location in ((requested,) + (map $1.request_url, info.http.redirects ?? ())) {
-                string key = WSDLLib::getUriDocumentLocation(location);
+                string key = WsdlFileLocation::documentLocation(location);
                 if (key != effective) {
                     aliases{key} = effective;
                 }
@@ -1997,12 +2335,7 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         before it is read
     */
     static data getFile(string fn, bool as_string = True) {
-        # library code runs with its own Program's options: the caller's restrictions decide
-        if (SandboxManager::isCallerRestricted(DOM_FILESYSTEM)) {
-            # the path is not given in the message, as it can hold the values of environment variables
-            throw "PERMISSION-DENIED", "a local file cannot be read: the calling code is restricted from the FILESYSTEM "
-                "functional domain";
-        }
+        WsdlFileLocation::checkCaller();
         *binary rv = ReadOnlyFile::readBinaryFile(fn);
         if (!exists rv) {
             throw "WSDL-LIB-ERROR", sprintf("file %y is empty or could not be read as a normal file", fn);
@@ -2020,7 +2353,8 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         @throw WSDL-LOCATION-ERROR invalid local file URI
         @note Environment variables are expanded only in bare/legacy paths, and only for a caller that may read
         external information (@ref Qore::SandboxManager::callerMayReadExternalInfo()); for any other caller each
-        variable expands to an empty string. File URI fragments do not
+        variable expands to an empty string. The location is taken as one that the caller gives: a location read from
+        a document must not be given here. File URI fragments do not
         identify separate resources; queries, invalid escapes and NUL octets reject.
         @par Example
         @code{.py}
@@ -2031,7 +2365,7 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
     */
     static string normalizeLocation(string url, string def_protocol = "file", *string def_path) {
         if (WsdlFileLocation::isFile(url, def_protocol)) {
-            return WsdlFileLocation::uri(url, def_path);
+            return WsdlFileLocation::uri(url, def_path, True);
         }
         return hasScheme(url) ? url : def_protocol + "://" + url;
     }
@@ -2053,6 +2387,10 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         @since %WSDL 0.5.8
     */
     static string getLocationBase(string location) {
+        string mark;
+        if (*string base = WsdlFileLocation::bracesReplaced(location, "", \mark)) {
+            return WsdlFileLocation::bracesRestored(getLocationBase(base), mark);
+        }
         if (WSDLLib::isOpaqueDocumentLocation(location)) {
             location =~ s/#.*//;
             return location;
@@ -2090,6 +2428,10 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
     static string resolveLocation(string location, *string base) {
         if (!base) {
             return location;
+        }
+        string mark;
+        if (*string replaced = WsdlFileLocation::bracesReplaced(base, location, \mark)) {
+            return WsdlFileLocation::bracesRestored(resolveLocation(location, replaced), mark);
         }
         if (WSDLLib::isOpaqueDocumentLocation(base)) {
             # an opaque location has no directory; only references independent of the base resolve against it
@@ -2133,6 +2475,10 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         # An absolute handler-owned location needs no base; it is used as given.
         if (exists WSDLLib::getOpaqueLocationReason(location)) {
             return location;
+        }
+        string mark;
+        if (*string replaced = WsdlFileLocation::bracesReplaced(document_location, location, \mark)) {
+            return WsdlFileLocation::bracesRestored(resolveDocumentLocation(location, replaced), mark);
         }
         *string opaque_reason = WSDLLib::getOpaqueLocationReason(document_location);
         if (exists opaque_reason) {
@@ -2225,7 +2571,8 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         @note Bare paths and legacy \c file://relative/path locations name literal files; their characters
         are escaped when constructing the URI. Standard \c file:/absolute, \c file:///absolute and
         \c file://localhost/absolute URIs decode path octets once. Other file authorities retain the legacy
-        relative-directory meaning; they do not request access to a remote host.
+        relative-directory meaning; they do not request access to a remote host. Environment variables are expanded
+        in bare and legacy paths as by normalizeLocation().
         @par Example
         @code{.py}
         WSDLLib::getUriDocumentLocation("https://partner.example/orders.wsdl?version=2#service");
@@ -2234,15 +2581,10 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         @since %WSDL 0.5.8
     */
     static *string getUriDocumentLocation(string location) {
-        if (location.startsWith("<")) {
+        if (WsdlFileLocation::isDocument(location)) {
             return;
         }
-        if (WsdlFileLocation::isFile(location)) {
-            return WsdlFileLocation::uri(location);
-        }
-        hash<WsdlUriParts> uri = WsdlUriComponents::parse(location);
-        uri.fragment = NOTHING;
-        return WsdlUriComponents::compose(uri);
+        return WsdlFileLocation::documentLocation(location, True);
     }
 
     #! retrieves XML resource contents using a configured HTTP client
@@ -2275,7 +2617,7 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         } catch (hash<ExceptionInfo> ex) {
             throw ex.err, sprintf("error loading WSDL from %y: %s", WSDLLib::maskUrl(url), ex.desc), ex.arg;
         }
-        new_document_location = WSDLLib::getUriDocumentLocation(resource.info.effective_location ?? url);
+        new_document_location = WsdlFileLocation::documentLocation(resource.info.effective_location ?? url);
         new_resource_locations = WsdlResourceHelper::locations(resource.info, url);
         return as_string ? WsdlResourceHelper::text(resource) : resource.data;
     }
@@ -2302,7 +2644,7 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
 
     #! retrieves a file from a URL
     /** in case the URL is actually a file path, environment variable substitution
-        is performed on the path string
+        is performed on the path string; the locations that the document itself gives are not expanded
 
         @param url resource URL or local path
         @param def_protocol default scheme for locations without a scheme
@@ -2314,7 +2656,7 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         @param new_document_location optional output reference for the effective fragment-free URI, or NOTHING
         @param new_resource_locations optional output reference for requested/hop URI to final URI aliases
         @return decoded XML text or unmodified resource bytes
-        @throw WSDL-LOCATION-ERROR a file URI is invalid
+        @throw WSDL-LOCATION-ERROR a file URI is invalid, or the location of a file has a \c "<" or a line break
         @throw ENCODING-CONVERSION-ERROR XML bytes cannot be decoded; transport exceptions propagate
 
         @note uses the \c FileLocationHandler module to retrieve file data for all schemes except \c "file://" and
@@ -2327,7 +2669,8 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         new_document_location = NOTHING;
         new_resource_locations = {};
         if (WsdlFileLocation::isFile(url, def_protocol)) {
-            string path = WsdlFileLocation::path(url, def_path);
+            WsdlFileLocation::checkCallerLocation(url);
+            string path = WsdlFileLocation::path(url, def_path, True);
             new_def_path = dirname(path);
             new_document_location = WsdlFileLocation::fromPath(path);
             return WSDLLib::getFile(path, as_string);
@@ -2342,7 +2685,7 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
 
     #! retrieves a file from an already-parsed URL
     /** in case the URL is actually a file path, environment variable substitution
-        is performed on the path string
+        is performed on the path string; the locations that the document itself gives are not expanded
 
         @param url resource URL or local path
         @param u parsed URL components
@@ -2355,7 +2698,7 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         @param new_document_location optional output reference for the effective fragment-free URI, or NOTHING
         @param new_resource_locations optional output reference for requested/hop URI to final URI aliases
         @return decoded XML text or unmodified resource bytes
-        @throw WSDL-LOCATION-ERROR a file URI is invalid
+        @throw WSDL-LOCATION-ERROR a file URI is invalid, or the location of a file has a \c "<" or a line break
         @throw ENCODING-CONVERSION-ERROR XML bytes cannot be decoded; transport exceptions propagate
 
         @note uses the \c FileLocationHandler module to retrieve file data for all schemes except \c "file://" and
@@ -2368,7 +2711,8 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         new_document_location = NOTHING;
         new_resource_locations = {};
         if (WsdlFileLocation::isFile(url, def_protocol)) {
-            string path = WsdlFileLocation::path(url, def_path);
+            WsdlFileLocation::checkCallerLocation(url);
+            string path = WsdlFileLocation::path(url, def_path, True);
             new_def_path = dirname(path);
             new_document_location = WsdlFileLocation::fromPath(path);
             return WSDLLib::getFile(path, as_string);
@@ -2391,10 +2735,8 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
                     }
                     path += u.path;
                 }
-                # do environment variable substitution: the environment of the host only for a caller that could read
-                # it itself (an empty value for each variable, as in the caller's own environment; qore#6844)
-                bool env_allowed = SandboxManager::callerMayReadExternalInfo();
-                map path = replace(path, "\$" + $1, env_allowed ? (ENV.$1 ?? "") : ""), (path =~ x/\$(\w+)/g);
+                # a location that the caller gives
+                path = WsdlFileLocation::expandVariables(path);
 
                 if (def_path && !absolute_path(path)) {
                     path = normalize_dir(def_path + DirSep + path);
@@ -2420,7 +2762,7 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
                 hash<FileResourceResult> resource = FileLocationHandler::getResourceFromLocation(url);
                 new_document_location = resource.info.effective_location;
                 if (new_document_location) {
-                    new_document_location = WSDLLib::getUriDocumentLocation(new_document_location);
+                    new_document_location = WsdlFileLocation::documentLocation(new_document_location);
                     new_def_path = WSDLLib::getLocationBase(new_document_location);
                 }
                 new_resource_locations = WsdlResourceHelper::locations(resource.info, url);
@@ -2440,10 +2782,14 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         @param wsdl inline XML or the location of a WSDL document
         @param http_client optional configured HTTP client
         @param http_headers optional HTTP request headers
-        @param new_def_path optional output reference for the effective resource directory
+        @param new_def_path optional output reference for the effective resource directory; give it to a
+        @ref WSDL::WebService "WebService" together with the document location, as in the example, as a \c def_path
+        option without a \c document_location is expanded as a directory that the caller gives
         @param new_document_location optional output reference for the effective URI; NOTHING for inline XML
         @param new_resource_locations optional output reference for requested/hop URI to final URI aliases
         @return inline XML unchanged, or retrieved XML decoded to UTF-8
+        @throw WSDL-LOCATION-ERROR the text is not a document and cannot be the location of a file, as it has a \c "<"
+        or a line break
         @throw ENCODING-CONVERSION-ERROR resource bytes cannot be decoded; location/transport errors propagate
 
         @par Example: retrieve a partner contract and preserve its redirect base
@@ -2461,7 +2807,7 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
             *reference new_document_location, *reference<hash<string, string>> new_resource_locations) {
         new_document_location = NOTHING;
         new_resource_locations = {};
-        if (wsdl =~ /^</) {
+        if (WsdlFileLocation::isDocument(wsdl)) {
             return wsdl;
         }
         return WSDLLib::getFileFromURL(wsdl, "file", http_client, http_headers, True, NOTHING,
@@ -29068,10 +29414,9 @@ class WsdlPolicyCatalog {
                 string target = locations[document]
                     ? WSDLLib::resolveDocumentLocation(substr(uri, 0, hash_mark), locations[document])
                     : WSDLLib::resolveLocation(substr(uri, 0, hash_mark), bases[document]);
-                target = WSDLLib::normalizeLocation(WSDLLib::getUriDocumentLocation(target) ?? target, "file",
-                    NOTHING);
+                target = WsdlFileLocation::normalize(WsdlFileLocation::documentLocation(target) ?? target);
                 foreach auto location in (locations) {
-                    if (exists location && WSDLLib::normalizeLocation(location, "file", NOTHING) == target) {
+                    if (exists location && WsdlFileLocation::normalize(location) == target) {
                         definition = ids{sprintf("%d#%s", $#, substr(uri, hash_mark + 1))};
                         break;
                     }
@@ -31084,11 +31429,11 @@ class WsdlDocumentCatalog {
                 string resolved = document.location
                     ? WSDLLib::resolveDocumentLocation(edge.location, document.location)
                     : WSDLLib::resolveLocation(edge.location, document.base);
-                *string child_location = WSDLLib::getUriDocumentLocation(resolved);
+                *string child_location = WsdlFileLocation::documentLocation(resolved);
                 if (child_location) {
                     resolved = child_location;
                 }
-                string identity = WSDLLib::normalizeLocation(resolved, "file", NOTHING);
+                string identity = WsdlFileLocation::normalize(resolved);
                 int index;
                 if (exists known{identity}) {
                     index = known{identity};
@@ -31100,8 +31445,8 @@ class WsdlDocumentCatalog {
                     if (exists known{child_location}) {
                         index = known{child_location};
                     } else if (!location && child_source == source
-                            && WSDLLib::normalizeLocation(WsdlUriComponents::normalizeBase(child_base ?? "."))
-                                == WSDLLib::normalizeLocation(WsdlUriComponents::normalizeBase(base ?? "."))) {
+                            && WsdlFileLocation::normalize(WsdlUriComponents::normalizeBase(child_base ?? "."))
+                                == WsdlFileLocation::normalize(WsdlUriComponents::normalizeBase(base ?? "."))) {
                         index = 0;
                     } else {
                         if (depths[next - 1] + 1 > max_depth) {
@@ -44603,14 +44948,17 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
         self.http_headers = http_headers;
         self.logger = logger;
 
-        if (wsdl_url =~ /^</) {
+        if (WsdlFileLocation::isDocument(wsdl_url)) {
             log("INFO", "WSDL async build start: inline data");
             wsdl_text = wsdl_url;
             state = SPS_BUILD;
         } else {
+            if (WsdlFileLocation::isFile(wsdl_url)) {
+                WsdlFileLocation::checkCallerLocation(wsdl_url);
+            }
             state = SPS_GET_WSDL;
             log("INFO", "WSDL async fetch start: %y", wsdl_url);
-            startFetch(normalizeWsdlLocation(wsdl_url));
+            startFetch(normalizeWsdlLocation(wsdl_url), True);
         }
     }
 
@@ -44686,7 +45034,7 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
         hash<FileResourceResult> resource = poller.getOutput();
         string text = WsdlResourceHelper::text(resource);
         string effective = resource.info.effective_location
-            ? WSDLLib::getUriDocumentLocation(resource.info.effective_location) : current_location;
+            ? WsdlFileLocation::documentLocation(resource.info.effective_location) : current_location;
         resource_locations += WsdlResourceHelper::locations(resource.info, current_location);
         if (exists xsd_cache{effective} && xsd_cache{effective} != text) {
             throw WSDL_ERROR, sprintf("conflicting source bytes for resource %Y", effective);
@@ -44703,7 +45051,7 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
         log("DEBUG", "WSDL async fetch complete: %y", effective);
     }
 
-    private startFetch(string location) {
+    private startFetch(string location, bool caller_location = False) {
         current_location = location;
         if (location =~ /^https?:/) {
             HTTPClient hc((http_opts ?? {}) + {"url": location});
@@ -44712,22 +45060,38 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
             poller = handler.getResourcePoller("http", WsdlUriComponents::httpPath(location),
                 {"headers": http_headers});
         } else {
-            # The core file handler consumes a literal path, not a percent-encoded URI.
-            string retrieval = WsdlFileLocation::isFile(location)
-                ? "file://" + WsdlFileLocation::path(location) : location;
-            poller = FileLocationHandler::getResourcePollerForLocation(retrieval);
+            # The location is resolved already, or comes from a document: it is used as written.  The core file handler
+            # expands variables in the path, so it reads only a location of the caller, and only if there is nothing left
+            # to expand.
+            *string path = WsdlFileLocation::isFile(location) ? WsdlFileLocation::path(location) : NOTHING;
+            if (!path) {
+                if (!caller_location) {
+                    WsdlFileLocation::checkReference(location, document_location);
+                }
+                poller = FileLocationHandler::getResourcePollerForLocation(location);
+            } else if (caller_location && path.find("$") < 0) {
+                poller = FileLocationHandler::getResourcePollerForLocation("file://" + path);
+            } else {
+                poller = WsdlFileLocation::getPoller(location, caller_location);
+            }
         }
         log("DEBUG", "WSDL async fetch queued: %y", location);
     }
 
     private string normalizeWsdlLocation(string location) {
-        string normalized = WSDLLib::normalizeLocation(location, "file", NOTHING);
-        if (WsdlFileLocation::isFile(normalized)) {
-            def_path = dirname(WsdlFileLocation::path(normalized));
-        } else {
+        if (!WsdlFileLocation::isFile(location)) {
+            string normalized = WSDLLib::normalizeLocation(location, "file", NOTHING);
             def_path = WSDLLib::getLocationBase(normalized);
+            return normalized;
         }
-        return normalized;
+        # the variables in the location of the caller are expanded here, once; this class also expands ${NAME} and
+        # $(NAME), and variables in a file URI
+        string path = WsdlFileLocation::path(location, NOTHING, True, True);
+        if (location =~ /^file:/i && !WsdlFileLocation::isLegacy(location)) {
+            path = WsdlFileLocation::expandVariables(path, True, True);
+        }
+        def_path = dirname(path);
+        return WsdlFileLocation::fromPath(path);
     }
 
     private log(string level, string msg, ...) {
@@ -44848,10 +45212,22 @@ public class XsdSchema inherits WSDL::XsdBase {
         *string def_path;
 
         #! complete containing document URI used for URI-relative schema references
+        /** A location that was given with environment variables in the \c document_location option is kept as given.
+        */
         *string document_location;
     }
 
     private {
+        #! the directory of the def_path option with its environment variables expanded, once when the object is created
+        /** Saved with the object, so that it is restored without the environment of the restoring process
+        */
+        *string caller_base;
+
+        #! the document_location option with its environment variables expanded, once when the object is created
+        /** Set only if the option names variables; saved with the object, as the directory is
+        */
+        *string caller_location;
+
         #! set while a method adds a schema document that its caller gave: the local documents that it references are
         #! that caller's input (module-xml#251)
         transient *bool caller_schema_input;
@@ -44895,9 +45271,31 @@ public class XsdSchema inherits WSDL::XsdBase {
             throw "DESERIALIZATION-ERROR", "serialized XsdSchema has no source documents; recreate it from the original XSD";
         }
         resource_locations = members.resource_locations ?? {};
+        caller_base = members.caller_base;
+        caller_location = members.caller_location;
+        *string location = members.document_location;
+        # an object that was saved without this member has the location that was used in the public member: it is not
+        # made again, as the variables can have other values here, which would give another document
+        if (!exists caller_location && exists location && exists members.opts.document_location
+                && location != members.opts.document_location
+                && WsdlFileLocation::namesVariable(members.opts.document_location)) {
+            caller_location = location;
+            location = members.opts.document_location;
+        }
+        # the documents of a URL with variables were saved under the text of the URL by a version that has no member for
+        # it: the text is the base for each caller, so that they are found
+        if (!exists caller_location && exists members.opts.document_location
+                && !WsdlFileLocation::isFile(members.opts.document_location)
+                && WsdlFileLocation::namesVariable(members.opts.document_location)) {
+            caller_location = members.opts.document_location;
+        }
+        if (!exists caller_base && !exists members.opts.document_location && exists members.opts.def_path
+                && !WsdlFileLocation::isFile(members.opts.def_path)) {
+            caller_base = members.opts.def_path;
+        }
         initOptions(members.opts);
         def_path = members.def_path ?? opts.def_path;
-        document_location = members.document_location ?? opts.document_location;
+        document_location = location ?? opts.document_location;
         pending_default_base = def_path;
         pending_document_location = document_location;
         has_try_import = members.has_try_import ?? False;
@@ -45067,11 +45465,19 @@ public class XsdSchema inherits WSDL::XsdBase {
         on_exit nsc = n_nsc;
         on_success n_nsc.merge(nsc);
 
-        string source_key = schemaSourceKey(xsd, nsc.getTargetNamespaceUri(), def_path, document_location);
+        string source_key = schemaSourceKey(xsd, nsc.getTargetNamespaceUri(), def_path, getDocumentLocation());
         active_schemas{source_key} = True;
         on_exit remove active_schemas{source_key};
         parseTypes(h, opts.http_client instanceof HTTPClient ? opts.http_client : NOTHING, opts.http_headers);
-        hash<XsdSourceInfo> source = <XsdSourceInfo>{"xml": xsd, "base": def_path, "location": document_location};
+        # the document is restored with the location and the directory that it was added with, which are not the
+        # expanded ones if code that the object was lent to added it
+        *string location = getDocumentLocation();
+        *string base = getDefaultBase();
+        hash<XsdSourceInfo> source = <XsdSourceInfo>{
+            "xml": xsd,
+            "base": base == caller_base ? def_path : base,
+            "location": location == caller_location ? document_location : location,
+        };
         schema_sources += source;
     }
 
@@ -45437,13 +45843,59 @@ public class XsdSchema inherits WSDL::XsdBase {
             has_try_import = True;
         }
         def_path = opts.def_path;
+        # a restored object keeps the directory that it was created with; a directory that comes with a document
+        # location is resolved already
+        if (def_path && !opts.document_location && !exists caller_base) {
+            caller_base = WsdlFileLocation::expandCallerDirectory(def_path);
+        }
         document_location = opts.document_location;
         if (exists document_location) {
-            document_location = WSDLLib::resolveDocumentLocation("", document_location);
-            if (WsdlFileLocation::isFile(document_location)) {
-                document_location = WSDLLib::getUriDocumentLocation(document_location);
+            if (WsdlFileLocation::namesVariable(document_location)) {
+                # the public member keeps the text that the caller gave, so it does not show the values of the variables
+                # to code that the object is lent to; a restored object keeps the location that it was created with
+                if (!exists caller_location) {
+                    caller_location = WsdlFileLocation::callerDocumentLocation(document_location);
+                }
+            } else {
+                document_location = WsdlFileLocation::callerDocumentLocation(document_location);
             }
         }
+    }
+
+    # Returns the location that relative references of the current document are resolved against: for the location that
+    # the caller gave with environment variables, the one with the variables expanded
+    private *string getDocumentLocation() {
+        if (!exists caller_location || document_location != opts.document_location) {
+            return document_location;
+        }
+        # as for the directory: not for a document of code that the object was lent to
+        return caller_schema_input && SandboxManager::isLentToRestricted(DOM_EXTERNAL_INFO)
+            ? WsdlFileLocation::callerDocumentLocation(document_location) : caller_location;
+    }
+
+    # Returns the location or the directory that the caller gave for the first document, as it is used (see
+    # WsdlFileLocation::checkReference())
+    private *string getRootLocation() {
+        *string given = opts.document_location ?? opts.def_path;
+        if (!given) {
+            return;
+        }
+        if (caller_schema_input && SandboxManager::isLentToRestricted(DOM_EXTERNAL_INFO)) {
+            return WsdlFileLocation::isFile(given) ? NOTHING : WsdlFileLocation::callerUrl(given);
+        }
+        return (opts.document_location ? caller_location : caller_base) ?? given;
+    }
+
+    # Returns the directory that relative references of the current document are resolved against if the document has no
+    # location: for the directory that the caller gave, the one with its environment variables expanded
+    private *string getDefaultBase() {
+        if (document_location || !exists caller_base || def_path != opts.def_path) {
+            return def_path;
+        }
+        # code that the object was lent to and that gives a document may not learn the values of the variables, also
+        # not from an error
+        return caller_schema_input && SandboxManager::isLentToRestricted(DOM_EXTERNAL_INFO)
+            ? WsdlFileLocation::expandCallerDirectory(def_path) : caller_base;
     }
 
     # counts a document loaded for this graph against max_documents; a document is counted once
@@ -45760,12 +46212,13 @@ public class XsdSchema inherits WSDL::XsdBase {
         on_exit --schema_depth;
         # relative locations must be resolved against the location of the referencing document and not
         # against the location of the top-level WSDL document
-        string loc = document_location
-            ? WSDLLib::resolveDocumentLocation(schema_location, document_location)
-            : WSDLLib::resolveLocation(schema_location, def_path);
+        *string location = getDocumentLocation();
+        string loc = location
+            ? WSDLLib::resolveDocumentLocation(schema_location, location)
+            : WSDLLib::resolveLocation(schema_location, getDefaultBase());
         # Retain the pre-canonical key for older saved graphs and caller-supplied caches.
         string legacy_key = WSDLLib::hasScheme(loc) ? loc : "file://" + WsdlFileLocation::path(loc);
-        *string source_location = WSDLLib::getUriDocumentLocation(loc);
+        *string source_location = WsdlFileLocation::documentLocation(loc);
         if (source_location) {
             loc = source_location;
         }
@@ -45773,8 +46226,8 @@ public class XsdSchema inherits WSDL::XsdBase {
         bool async_only = opts.async_only ?? False;
         *hash<auto> xsd_cache = opts.xsd_cache;
         # the async cache key must be a location that the poller can fetch directly
-        string cache_key = async_only ? WSDLLib::normalizeLocation(loc, "file", NOTHING) : loc;
-        string dependency_key = WSDLLib::normalizeLocation(loc, "file", NOTHING);
+        string cache_key = async_only ? WsdlFileLocation::normalize(loc) : loc;
+        string dependency_key = WsdlFileLocation::normalize(loc);
         string requested_key = dependency_key;
         if (exists resource_locations{dependency_key}) {
             source_location = loc = dependency_key = resource_locations{dependency_key};
@@ -45819,9 +46272,9 @@ public class XsdSchema inherits WSDL::XsdBase {
                     "calling code is restricted from the FILESYSTEM functional domain";
             }
             hash<string, string> aliases();
-            xsd = WSDLLib::getFileFromURL(loc, "file", http_client, http_headers, True, NOTHING, \new_def_path,
-                \source_location, \aliases);
-            source_location = source_location ?? WSDLLib::getUriDocumentLocation(loc);
+            xsd = WsdlFileLocation::fetchReferenced(loc, http_client, http_headers, \new_def_path, \source_location,
+                \aliases, getRootLocation());
+            source_location = source_location ?? WsdlFileLocation::documentLocation(loc);
             resource_locations += aliases;
             if (source_location && source_location != dependency_key) {
                 resource_locations{requested_key} = source_location;
@@ -46908,10 +47361,11 @@ ws.setMessageLimits(<SoapMessageLimits>{"max_xml_depth": 32, "max_mime_parts": 1
     }
 
     private hash<WsdlFetchedDocument> fetchWsdlDependency(string location, string reference) {
-        string requested = WSDLLib::normalizeLocation(location, "file", NOTHING);
+        string requested = WsdlFileLocation::normalize(location);
         string key = resource_locations{requested} ?? requested;
+        *string root = getDocumentLocation();
         string source;
-        if (key == document_location) {
+        if (key == root) {
             source = wsdl;
         } else if (exists wsdl_dependencies{key}) {
             source = wsdl_dependencies{key};
@@ -46926,9 +47380,9 @@ ws.setMessageLimits(<SoapMessageLimits>{"max_xml_depth": 32, "max_mime_parts": 1
         } else {
             *string effective;
             hash<string, string> aliases();
-            source = WSDLLib::getFileFromURL(location, "file",
+            source = WsdlFileLocation::fetchReferenced(location,
                 opts.http_client instanceof HTTPClient ? opts.http_client : NOTHING, opts.http_headers,
-                True, NOTHING, NOTHING, \effective, \aliases);
+                NOTHING, \effective, \aliases, getRootLocation());
             resource_locations += aliases;
             if (effective && effective != requested) {
                 resource_locations{requested} = effective;
@@ -46936,11 +47390,11 @@ ws.setMessageLimits(<SoapMessageLimits>{"max_xml_depth": 32, "max_mime_parts": 1
             }
         }
         validateSchemaGrammar(source);
-        if ((key == document_location && source != wsdl)
+        if ((key == root && source != wsdl)
                 || (exists wsdl_dependencies{key} && wsdl_dependencies{key} != source)) {
             throw WSDL_ERROR, sprintf("conflicting source bytes for WSDL resource %Y", key);
         }
-        if (key != document_location) {
+        if (key != root) {
             wsdl_dependencies{key} = source;
         }
         return <WsdlFetchedDocument>{"source": source, "location": key};
@@ -46950,12 +47404,12 @@ ws.setMessageLimits(<SoapMessageLimits>{"max_xml_depth": 32, "max_mime_parts": 1
         validateSchemaGrammar(str);
         initOptions(opts);
         wsdl = str;
-        list<hash<WsdlDocumentInfo>> documents = WsdlDocumentCatalog::load(str, document_location, def_path,
+        list<hash<WsdlDocumentInfo>> documents = WsdlDocumentCatalog::load(str, getDocumentLocation(), getDefaultBase(),
             \fetchWsdlDependency(), resource_locations, WsdlLoadLimitHelper::maxDocuments(opts),
             WsdlLoadLimitHelper::maxDepth(opts));
         # the WSDL documents count against max_documents together with the schemas that they load
         foreach hash<WsdlDocumentInfo> document in (documents) {
-            countDocument(document.location ? WSDLLib::normalizeLocation(document.location, "file", NOTHING)
+            countDocument(document.location ? WsdlFileLocation::normalize(document.location)
                 : sprintf("#document-%d", $#));
         }
         WsdlComponentRegistry registry(documents);
