@@ -118,6 +118,7 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         addPartCase(1, "the location of the document is kept as given", \documentLocationMemberTest());
         addPartCase(2, "a document that code with a lent object added is restored", \lentDocumentRestoreTest());
         addPartCase(3, "a saved object keeps the location of its document", \savedLocationTest());
+        addPartCase(3, "a web service saved by an old version", \oldServiceTest());
         addPartCase(1, "a reference back to the document with a variable in its location", \rootReferenceTest());
         addPartCase(2, "locations that their handler uses as written", \otherHandlerTest());
         addPartCase(1, "forms of a reference below the location of the caller", \referenceFormTest());
@@ -954,8 +955,7 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
                 schema("urn:later", sprintf('<xsd:element name="later-%s" type="xsd:string"/>', kind)));
         }
         # the elements of the document that was loaded, and of one that is added after the restore: that is read
-        # below the
-        # location that was used, which for a URL is the text; "old" had the values in it
+        # below the location that was used, which for a URL is the text; "old" had the values in it
         hash<string, hash<auto>> locations = {
             "file://docs/$QORE_TEST_WSDL_NAME/x.wsdl": {
                 "new": ("own-first", "later-first"),
@@ -1041,6 +1041,42 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
                 assertEq((location, want[0], NOTHING), alone{i.key}, i.key + ", without the handler");
             }
         }
+    }
+
+    # data of a WebService that was saved before the schema's options belonged to XsdSchema, by WSDL 0.5.7: a document
+    # that imports own.xsd, with {"def_path": "data-old/first"}
+    oldServiceTest() {
+        string saved =
+            "UVMAMS4yAAEHF1FvcmU6OlNlcmlhbGl6YXRpb25JbmZvBwMDBwhfbW9kdWxlcwQHAQMHBFdTREwDBwZfaW5kZXgA"
+            "BwQDBwExAQcbUW9yZTo6SGFzaFNlcmlhbGl6YXRpb25JbmZvBwIDBwVfaGFzaAMHB15zdHJpbmcDBwhfbWVtYmVy"
+            "cwAHAQMHCGRlZl9wYXRoAwcOZGF0YS1vbGQvZmlyc3QDBwEyAQcbUW9yZTo6SGFzaFNlcmlhbGl6YXRpb25JbmZv"
+            "BwEDBwVfaGFzaAMHGl5oYXNoPDo6V1NETDo6U2VydmljZUluZm8+AwcBMwEHG1FvcmU6Okhhc2hTZXJpYWxpemF0"
+            "aW9uSW5mbwcBAwcFX2hhc2gDBxheb2JqZWN0PDo6V1NETDo6QmluZGluZz4DBwEwAQcdUW9yZTo6T2JqZWN0U2Vy"
+            "aWFsaXphdGlvbkluZm8HAgMHBl9jbGFzcwMHEFdTREw6OldlYlNlcnZpY2UDBwtfY2xhc3NfZGF0YQAHAQMHEFdT"
+            "REw6OldlYlNlcnZpY2UABwcDBwR3c2RsAwgBZzxkZWZpbml0aW9ucyB4bWxucz0iaHR0cDovL3NjaGVtYXMueG1s"
+            "c29hcC5vcmcvd3NkbC8iIHhtbG5zOnRucz0idXJuOngiIHhtbG5zOnhzZD0iaHR0cDovL3d3dy53My5vcmcvMjAw"
+            "MS9YTUxTY2hlbWEiIHRhcmdldE5hbWVzcGFjZT0idXJuOngiIG5hbWU9IlMiPjx0eXBlcz48eHNkOnNjaGVtYSB0"
+            "YXJnZXROYW1lc3BhY2U9InVybjppbiIgZWxlbWVudEZvcm1EZWZhdWx0PSJxdWFsaWZpZWQiPjx4c2Q6aW1wb3J0"
+            "IG5hbWVzcGFjZT0idXJuOm93biIgc2NoZW1hTG9jYXRpb249Im93bi54c2QiLz48eHNkOmVsZW1lbnQgbmFtZT0i"
+            "ZSIgdHlwZT0ieHNkOnN0cmluZyIvPjwveHNkOnNjaGVtYT48L3R5cGVzPjwvZGVmaW5pdGlvbnM+AwcJd3NkbF9o"
+            "YXNoAwgAgDNiZjEwN2RlYTlhYWIzY2I4NGRjZDVjYWRjNzMwZDNlY2NkODBmNDE4ZGFhYmJiZWI0NGVkMzJmNTI5"
+            "YjliYzJhNTM1MjA1NTYyMWQ4NGFiMWUwMWIwNjFlNjAzYjRmOGRlMTBiNzBkYTYyN2QyMmY2NTI3ZDg2ZmIyODU3"
+            "ZmMxAwcEb3B0cwEHJFFvcmU6OkluZGV4ZWRPYmplY3RTZXJpYWxpemF0aW9uSW5mbwcBAwcGX2luZGV4AwcBMQMH"
+            "Dmhhc190cnlfaW1wb3J0BgMHBG5hbWUDBxR1bm5hbWVkLXNvYXAtc2VydmljZQMHCHNlcnZpY2VzAQckUW9yZTo6"
+            "SW5kZXhlZE9iamVjdFNlcmlhbGl6YXRpb25JbmZvBwEDBwZfaW5kZXgDBwEyAwcHYmluZGluZwEHJFFvcmU6Oklu"
+            "ZGV4ZWRPYmplY3RTZXJpYWxpemF0aW9uSW5mbwcBAwcGX2luZGV4AwcBMwMHBV9kYXRhAQckUW9yZTo6SW5kZXhl"
+            "ZE9iamVjdFNlcmlhbGl6YXRpb25JbmZvBwEDBwZfaW5kZXgDBwEw";
+        writeDocument("data-old/first/own.xsd", schema("urn:own", '<xsd:element name="own-first" type="xsd:string"/>'));
+        string code = "%requires json\n" + sprintf("chdir('%s');\n", tmp.path)
+            + "try {\n    WebService ws = Serializable::deserialize(parse_base64_string('" + saved + "'));\n"
+            "    WebService again = Serializable::deserialize(ws.serialize());\n"
+            "    printf('%s', make_json((ws.opts, ws.getElementNames('urn:own'), again.getElementNames('urn:own'))));\n"
+            "} catch (hash<ExceptionInfo> ex) { printf('%s', make_json(ex.err + ': ' + ex.desc)); }\n";
+        list<auto> want = ({"def_path": "data-old/first"}, ("own-first",), ("own-first",));
+        assertEq(want, parse_json(runChild(code, "")));
+        # a document of the same name in the current directory is not taken for it
+        writeDocument("own.xsd", schema("urn:own", '<xsd:element name="own-other" type="xsd:string"/>'));
+        assertEq(want, parse_json(runChild(code, "")));
     }
 
     # FileLocationHandler expands no variables for the handler of another scheme, such as one that a program registers,
@@ -1153,8 +1189,8 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         }
     }
 
-    # a variable of the caller is found also if the caller's location has dot segments; a variable that a document
-    # writes
+    # a variable of the caller is found also if the caller's location has dot segments; a variable that a
+    # document writes
     # is refused also if it differs from the caller's only in its form
     referenceFormTest() {
         writeConnections();
