@@ -41,7 +41,8 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             "string sub fetch_unset() { try { WSDLLib::getFileFromURL('http://unused.invalid/x.wsdl', {'protocol': "
             "'file', 'path': '/wsdl-env-test-$QORE_TEST_9160_UNSET/x.wsdl'}); } "
             "catch (hash<ExceptionInfo> ex) { return ex.err + ': ' + ex.desc; } return 'read'; }\n"
-            "string sub fetch_bare_unset() { try { WSDLLib::getFileFromURL('/wsdl-env-test-$QORE_TEST_9160_UNSET/x.wsdl'); } "
+            "string sub fetch_bare_unset() { try { "
+            "WSDLLib::getFileFromURL('/wsdl-env-test-$QORE_TEST_9160_UNSET/x.wsdl'); } "
             "catch (hash<ExceptionInfo> ex) { return ex.err + ': ' + ex.desc; } return 'read'; }\n";
 
         # loads a document in both ways; the result is "loaded" or the error
@@ -227,7 +228,8 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         }
     }
 
-    #! trusted code that loads a document for sandboxed code: its own location is expanded, those of the document are not
+    #! trusted code that loads a document for sandboxed code: its own location is expanded, those of the document
+    #! are not
     governedCallTest() {
         list<string> forms = ("file://zz/$QORE_TEST_WSDL_NAME/x.xsd", "file://$QORE_TEST_WSDL_NAME",
             "file://./$QORE_TEST_WSDL_NAME", "/zz/$QORE_TEST_WSDL_NAME/x.xsd", "zz/$QORE_TEST_WSDL_NAME/x.xsd",
@@ -286,10 +288,13 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             "        string text = ReadOnlyFile::readTextFile(Dir + '/docs/' + name);\n"
             "        string k = (files ? 'files' : 'no files') + ', ' + name + ': ';\n"
             "        r{k + 'text'} = SandboxManager::callGoverned(auto sub () { return load_sync(text); }, p);\n"
-            "        r{k + 'text, polled'} = SandboxManager::callGoverned(auto sub () { return load_async(text); }, p);\n"
-            "        r{k + 'fetched'} = SandboxManager::callGoverned(auto sub () { return load_sync(Url + '/' + name); }, "
+            "        r{k + 'text, polled'} = SandboxManager::callGoverned(auto sub () { return "
+            "load_async(text); }, p);\n"
+            "        r{k + 'fetched'} = SandboxManager::callGoverned(auto sub () { return load_sync(Url + '/' + "
+            "name); }, "
             "p);\n"
-            "        r{k + 'fetched, polled'} = SandboxManager::callGoverned(auto sub () { return load_async(Url + '/' + "
+            "        r{k + 'fetched, polled'} = SandboxManager::callGoverned(auto sub () { return "
+            "load_async(Url + '/' + "
             "name); }, p);\n    }\n"
             "}\n"
             "r.own = SandboxManager::callGoverned(auto sub () { return load_sync('/zz/$QORE_TEST_WSDL_NAME.wsdl'); }, "
@@ -721,7 +726,8 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             "    'SoapDataProvider': sub (string t) { new SoapDataProvider({'schema': t}); },\n};\n"
             "hash<auto> data = parse_json(ReadOnlyFile::readTextFile('" + tmp.path + "/texts.json'));\n"
             "hash<string, hash<auto>> r;\n"
-            "foreach hash<auto> i in (data.texts.pairIterator()) {\n    foreach hash<auto> w in (ways.pairIterator()) {\n"
+            "foreach hash<auto> i in (data.texts.pairIterator()) {\n    foreach hash<auto> w in "
+            "(ways.pairIterator()) {\n"
             "        code c = w.value;\n        r{i.key}{w.key} = load(auto sub () { c(i.value); });\n    }\n}\n"
             "string literal = 'data://' + data.document;\n"
             "try { r.handler.sync = WSDLLib::getFileFromURL(literal); } catch (hash<ExceptionInfo> ex) { "
@@ -810,12 +816,15 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             "string own = ReadOnlyFile::readTextFile('" + tmp.path + "/own.txt');\n"
             "string lent = ReadOnlyFile::readTextFile('" + tmp.path + "/lent.txt');\n"
             "Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO); p.loadModule('WSDL');\n"
-            "p.parse('string sub add(XsdSchema s, string t) { try { s.addSchemaString(t); } catch (hash<ExceptionInfo> ex) "
+            "p.parse('string sub add(XsdSchema s, string t) { try { s.addSchemaString(t); } catch "
+            "(hash<ExceptionInfo> ex) "
             "{ return ex.err + \": \" + ex.desc; } return \"loaded\"; }', 'lent');\n"
             "foreach hash<auto> o in (parse_json('" + make_json(options) + "')) {\n"
             "    foreach XsdSchema s in ((new XsdSchema((), o), new WebService(own, o))) {\n"
-            "        hash<auto> h = {'add': p.callFunction('add', s, lent), 'names': s.getElementNames('urn:lent-dep')};\n"
-            "        try { XsdSchema c = Serializable::deserialize(s.serialize()); h.restored = c.getElementNames('urn:lent-dep'); }\n"
+            "        hash<auto> h = {'add': p.callFunction('add', s, lent), 'names': "
+            "s.getElementNames('urn:lent-dep')};\n"
+            "        try { XsdSchema c = Serializable::deserialize(s.serialize()); h.restored = "
+            "c.getElementNames('urn:lent-dep'); }\n"
             "        catch (hash<ExceptionInfo> ex) { h.restored = ex.err + ': ' + ex.desc; }\n"
             "        r += h;\n    }\n}\n"
             "printf('%s', make_json(r));\n";
@@ -848,7 +857,8 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             "    XsdSchema s((), {'document_location': location});\n"
             "    hash<auto> h = {'member': ws.document_location, 'saved': saved.document_location,\n"
             "        'schema': s.document_location, 'lent': p.callFunction('location', s)};\n"
-            "    try { s.addSchemaString(missing); } catch (hash<ExceptionInfo> ex) { h.host = ex.err + ': ' + ex.desc; }\n"
+            "    try { s.addSchemaString(missing); } catch (hash<ExceptionInfo> ex) { h.host = ex.err + ': ' + "
+            "ex.desc; }\n"
             "    h.add = p.callFunction('add', s, missing);\n"
             "    r += h;\n}\n"
             "printf('%s', make_json(r));\n";
@@ -943,7 +953,8 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             writeDocument("h/" + name + "/later.xsd",
                 schema("urn:later", sprintf('<xsd:element name="later-%s" type="xsd:string"/>', kind)));
         }
-        # the elements of the document that was loaded, and of one that is added after the restore: that is read below the
+        # the elements of the document that was loaded, and of one that is added after the restore: that is read
+        # below the
         # location that was used, which for a URL is the text; "old" had the values in it
         hash<string, hash<auto>> locations = {
             "file://docs/$QORE_TEST_WSDL_NAME/x.wsdl": {
@@ -985,7 +996,7 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             "            foreach string key in (select keys d._index, d._index{$1}.hasKey('_class_data')) {\n"
             "                if (kind == 'new' || !d._index{key}._class_data{'WSDL::XsdSchema'}) { continue; }\n"
             "                hash<auto> h = d._index{key}._class_data{'WSDL::XsdSchema'};\n"
-            "                h.document_location = remove h.caller_location;\n"
+            "                h.document_location = remove h.caller_location; remove h.given_options;\n"
             "                d._index{key}._class_data{'WSDL::XsdSchema'} = h;\n            }\n"
             # all but the options, which hold the location as given
             "            if (kind == 'old') {\n"
@@ -1093,22 +1104,28 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             "Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO); p.loadModule('WSDL');\n"
             "p.parse('string sub add(XsdSchema s, string t) { try { s.addSchemaString(t); } catch "
             "(hash<ExceptionInfo> ex) { return ex.err + \": \" + ex.desc; } return \"loaded\"; }', 'lent');\n"
-            "r.lent = map p.callFunction('add', host, sprintf('<xsd:schema xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" "
-            "targetNamespace=\"urn:lent\"><xsd:import namespace=\"urn:own\" schemaLocation=\"%s\"/></xsd:schema>', $1)), "
+            "r.lent = map p.callFunction('add', host, sprintf('<xsd:schema "
+            "xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" "
+            "targetNamespace=\"urn:lent\"><xsd:import namespace=\"urn:own\" "
+            "schemaLocation=\"%s\"/></xsd:schema>', $1)), "
             "('conn://fs/h/$QORE_TEST_WSDL_NAME/own.xsd', 'own.xsd');\n"
             # the location that is asked for with a relative reference of such code
-            "XsdSchema shown((), {'document_location': 'conn://fs/h/$QORE_TEST_WSDL_NAME/x.xsd', 'async_only': True});\n"
+            "XsdSchema shown((), {'document_location': 'conn://fs/h/$QORE_TEST_WSDL_NAME/x.xsd', 'async_only': "
+            "True});\n"
             "Program p2(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO); p2.loadModule('WSDL');\n"
             "p2.parse('auto sub asked(XsdSchema s, string t) { try { s.addSchemaString(t); } catch "
             "(hash<ExceptionInfo> ex) { return ex.arg; } }', 'asked');\n"
             "string relative = '<xsd:schema xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" "
-            "targetNamespace=\"urn:lent\"><xsd:import namespace=\"urn:own\" schemaLocation=\"own.xsd\"/></xsd:schema>';\n"
+            "targetNamespace=\"urn:lent\"><xsd:import namespace=\"urn:own\" "
+            "schemaLocation=\"own.xsd\"/></xsd:schema>';\n"
             "r.asked = p2.callFunction('asked', shown, relative);\n"
             "try { shown.addSchemaString(relative); } catch (hash<ExceptionInfo> ex) { r.asked_host = ex.arg; }\n"
             # the text of the location is the base also for such code if the handler uses it as written
             "XsdSchema written((), {'document_location': 'x-test://h/$QORE_TEST_WSDL_NAME/x.xsd'});\n"
-            "r.lent_written = p.callFunction('add', written, '<xsd:schema xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" "
-            "targetNamespace=\"urn:lent\"><xsd:import namespace=\"urn:own\" schemaLocation=\"own.xsd\"/></xsd:schema>');\n"
+            "r.lent_written = p.callFunction('add', written, '<xsd:schema "
+            "xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" "
+            "targetNamespace=\"urn:lent\"><xsd:import namespace=\"urn:own\" "
+            "schemaLocation=\"own.xsd\"/></xsd:schema>');\n"
             # the value of the variable names another one: the connection reads the location as it reads any other
             "r.value = names(WebService sub () {\n    return new WebService(ReadOnlyFile::readTextFile("
             "getenv('QORE_TEST_WSDL_DIR') + '/h/planted-name/r.wsdl'), "
@@ -1136,7 +1153,8 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         }
     }
 
-    # a variable of the caller is found also if the caller's location has dot segments; a variable that a document writes
+    # a variable of the caller is found also if the caller's location has dot segments; a variable that a document
+    # writes
     # is refused also if it differs from the caller's only in its form
     referenceFormTest() {
         writeConnections();
@@ -1231,10 +1249,13 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             # the code that the objects are lent to sets a member, and the creator of the object adds the document
             "Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO); p.loadModule('WSDL');\n"
             "p.parse('sub set(XsdSchema s, string name, *string l) { s{name} = l; } "
-            "sub options(XsdSchema s, hash<auto> o) { s.document_location = o.document_location; s.def_path = o.def_path; "
+            "sub options(XsdSchema s, hash<auto> o) { s.document_location = o.document_location; s.def_path = "
+            "o.def_path; "
             "s.opts = s.opts - \"document_location\" - \"def_path\" + o; } "
             "sub all_options(XsdSchema s, hash<auto> o) { s.opts = o; }', 'lent');\n"
-            "XsdSchema sub changed(XsdSchema s, string how, hash<auto> o) { p.callFunction(how, s, o); return s; }\n"
+            # also when the creator saves and restores the object afterwards
+            "XsdSchema sub changed(XsdSchema s, string how, hash<auto> o, bool save) { p.callFunction(how, s, o); "
+            "return save ? Serializable::deserialize(Serializable::serialize(s)) : s; }\n"
             "XsdSchema sub lent(XsdSchema s, string name, *string l) { p.callFunction('set', s, name, l); return s; }\n"
             "hash<auto> r;\n"
             "foreach string base in (('conn://fs/c/$QORE_TEST_WSDL_NAME', 'conn://fs/c/${QORE_TEST_WSDL_NAME}', "
@@ -1256,13 +1277,16 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             # the options are public as well
             "        foreach string how in (('options', 'all_options')) {\n"
             "            foreach hash<auto> given in (({'document_location': location}, {'def_path': base})) {\n"
-            "                string k = how + ', ' + given.firstKey(); string kind = how == 'options' ? 'refused' : "
-            "'ignored';\n"
-            "                h{kind}{'lent, ' + k} = add(changed(new XsdSchema(()), how, given), l);\n"
+            "            foreach bool save in ((False, True)) {\n"
+            "                string k = how + ', ' + given.firstKey() + (save ? ', saved' : '');\n"
+            # a restored object without a location in the member uses its own option again
+            "                string kind = how == 'options' && !save ? 'refused' : 'ignored';\n"
+            "                h{kind}{'lent, ' + k} = add(changed(new XsdSchema(()), how, given, save), l);\n"
             "                h{kind}{'lent, with another option, ' + k} = add(changed(new XsdSchema((), "
-            "{'document_location': Other}), how, given), l);\n"
-            "                h{kind}{'lent, service, ' + k} = add(changed(new WebService(Service), how, given), l);\n"
-            "            }\n        }\n"
+            "{'document_location': Other}), how, given, save), l);\n"
+            "                h{kind}{'lent, service, ' + k} = add(changed(new WebService(Service), how, given, "
+            "save), l);\n"
+            "            }\n            }\n        }\n"
             "        h.loaded.document_location = add(new XsdSchema((), {'document_location': location}), l);\n"
             "        h.loaded.def_path = add(new XsdSchema((), {'def_path': base}), l);\n"
             "        r{base}{l} = h;\n    }\n"
@@ -1291,7 +1315,7 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
                     assertEq(-1, row.value.find("planted"), label + ": no value");
                 }
                 # only the public options were changed, which the object does not use for its locations
-                assertEq(6, h.ignored.size());
+                assertEq(18, h.ignored.size());
                 foreach hash<auto> row in (h.ignored.pairIterator()) {
                     string label = sprintf("%s, %s, %s", i.key, location, row.key);
                     assertRegex("^other$|^[A-Z0-9-]+: ", row.value, label);
@@ -1353,7 +1377,7 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             "            foreach string key in (select keys d._index, d._index{$1}.hasKey('_class_data')) {\n"
             "                if (!d._index{key}._class_data{'WSDL::XsdSchema'}) { continue; }\n"
             "                hash<auto> h = d._index{key}._class_data{'WSDL::XsdSchema'};\n"
-            "                remove h.caller_location;\n                remove h.caller_base;\n"
+            "                h -= ('caller_location', 'caller_base', 'given_options');\n"
             "                d._index{key}._class_data{'WSDL::XsdSchema'} = h;\n            }\n"
             "            File f(); f.open2(sprintf('restricted-%s-%s-%d.bin', dir =~ /{/ ? 'braces' : 'plain', "
             "(keys opts)[0], $#), O_CREAT | O_WRONLY | O_TRUNC, 0600);\n"
