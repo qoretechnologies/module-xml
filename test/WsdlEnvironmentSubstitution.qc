@@ -121,6 +121,7 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         addPartCase(2, "locations that their handler uses as written", \otherHandlerTest());
         addPartCase(1, "forms of a reference below the location of the caller", \referenceFormTest());
         addPartCase(1, "references are resolved against a location with variables", \resolutionTest());
+        addPartCase(2, "a location that is set after the object was created", \changedLocationTest());
         addPartCase(3, "restricted code restores an object of an older version", \restrictedRestoreTest());
         set_return_value(main());
     }
@@ -713,6 +714,8 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             "    'getWebServiceFromUrl()': sub (string t) { WSDLLib::getWebServiceFromUrl(t); },\n"
             "    'getFileFromURL()': sub (string t) { WSDLLib::getFileFromURL(t); },\n"
             "    'getFileFromURL(), URL parts': sub (string t) { WSDLLib::getFileFromURL(t, {'path': t}); },\n"
+            "    'getFileFromURL(), URL parts with a protocol': sub (string t) { WSDLLib::getFileFromURL("
+            "'ftp://ignored', {'protocol': 'file', 'path': t}, 'http'); },\n"
             "    'WsdlPollOperation': sub (string t) { new WsdlPollOperation(t, NOTHING, NOTHING, logger); },\n"
             "    'SoapClient': sub (string t) { new SoapClient({'wsdl': t}); },\n"
             "    'SoapDataProvider': sub (string t) { new SoapDataProvider({'schema': t}); },\n};\n"
@@ -728,7 +731,7 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         *hash<auto> literal = remove r.rows.handler;
         assertEq(keys texts, keys r.rows);
         foreach hash<auto> i in (r.rows.pairIterator()) {
-            assertEq(7, i.value.size(), i.key);
+            assertEq(8, i.value.size(), i.key);
             foreach hash<auto> row in (i.value.pairIterator()) {
                 string name = i.key + ", " + row.key;
                 assertRegex("^WSDL-LOCATION-ERROR: ", row.value, name);
@@ -1202,6 +1205,78 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         map assertEq(($1.value, $1.value, $1.value, $1.value), r{$1.key}, $1.key), want.pairIterator();
     }
 
+    # a location with a variable is accepted in the options only: the members are public, and the object cannot know
+    # whether its creator or code that it was lent to set them
+    changedLocationTest() {
+        writeConnections();
+        foreach string name in (("$QORE_TEST_WSDL_NAME", "planted-name")) {
+            writeDocument("c/" + name + "/own.xsd", schema("urn:own", sprintf(
+                '<xsd:element name="%s" type="xsd:string"/>', name =~ /^\$/ ? "written" : "expanded")));
+        }
+        writeDocument("c/other/own.xsd", schema("urn:own", '<xsd:element name="other" type="xsd:string"/>'));
+        string code = "%requires json\n" + HandlerCode
+            + "string sub doc(string l) { return sprintf('<xsd:schema xmlns:xsd=\"http://www.w3.org/2001/XMLSchema\" "
+            "targetNamespace=\"urn:lent\"><xsd:import namespace=\"urn:own\" schemaLocation=\"%s\"/></xsd:schema>', "
+            "l); }\n"
+            "auto sub add(XsdSchema s, string l) { try { s.addSchemaString(doc(l)); return s.getElementNames('urn:own')"
+            "[0]; } catch (hash<ExceptionInfo> ex) { return ex.err + ': ' + ex.desc; } }\n"
+            "auto sub add_file(XsdSchema s, string l) { File f(); f.open2('" + tmp.path + "/changed.xsd', "
+            "O_CREAT | O_WRONLY | O_TRUNC); f.write(doc(l)); f.close(); try { s.addSchemaFile('" + tmp.path
+            + "/changed.xsd'); return s.getElementNames('urn:own')[0]; } catch (hash<ExceptionInfo> ex) { "
+            "return ex.err + ': ' + ex.desc; } }\n"
+            "const Other = 'x-test://c/other/x.xsd';\n"
+            # the code that the objects are lent to sets a member, and the creator of the object adds the document
+            "Program p(PO_NEW_STYLE | PO_NO_EXTERNAL_INFO); p.loadModule('WSDL');\n"
+            "p.parse('sub set(XsdSchema s, string name, *string l) { s{name} = l; }', 'lent');\n"
+            "XsdSchema sub lent(XsdSchema s, string name, *string l) { p.callFunction('set', s, name, l); return s; }\n"
+            "hash<auto> r;\n"
+            "foreach string base in (('conn://fs/c/$QORE_TEST_WSDL_NAME', 'conn://fs/c/${QORE_TEST_WSDL_NAME}', "
+            "'x-test://c/$QORE_TEST_WSDL_NAME')) {\n"
+            "    string location = base + '/x.xsd';\n"
+            "    foreach string l in (('own.xsd', base + '/own.xsd')) {\n"
+            "        hash<auto> h;\n"
+            "        XsdSchema a(()); a.document_location = location; h.refused.document_location = add(a, l);\n"
+            "        XsdSchema b(()); b.def_path = base; h.refused.def_path = add(b, l);\n"
+            "        XsdSchema c((), {'document_location': Other}); c.document_location = location;\n"
+            "        h.refused.'instead of the option' = add(c, l);\n"
+            "        h.refused.'lent, document_location' = add(lent(new XsdSchema(()), 'document_location', location), "
+            "l);\n"
+            "        h.refused.'lent, def_path' = add(lent(new XsdSchema(()), 'def_path', base), l);\n"
+            "        h.refused.'lent, instead of the option' = add(lent(new XsdSchema((), "
+            "{'document_location': Other}), 'document_location', location), l);\n"
+            "        h.refused.'lent, directory of the option' = add(lent(new XsdSchema((), "
+            "{'document_location': Other, 'def_path': base}), 'document_location', NOTHING), l);\n"
+            "        h.loaded.document_location = add(new XsdSchema((), {'document_location': location}), l);\n"
+            "        h.loaded.def_path = add(new XsdSchema((), {'def_path': base}), l);\n"
+            "        r{base}{l} = h;\n    }\n"
+            # the reference of a document in a local file has the location that the option gave
+            "    r{base}.file = add_file(new XsdSchema((), {'document_location': location}), base + '/own.xsd');\n"
+            # a member without a variable replaces an option with one
+            "    XsdSchema d((), {'document_location': location}); d.document_location = Other;\n"
+            "    r{base}.replaced = add(d, 'own.xsd');\n"
+            "    XsdSchema e((), {'def_path': base}); e.def_path = 'x-test://c/other'; "
+            "r{base}.dir = add(e, 'own.xsd');\n"
+            "}\nprintf('%s', make_json(r));\n";
+        hash<auto> r = parse_json(runChild(code, connectionEnvironment() + " QORE_TEST_WSDL_NAME=planted-name"));
+        assertEq(3, r.size());
+        foreach hash<auto> i in (r.pairIterator()) {
+            string want = i.key =~ /^conn/ ? "expanded" : "written";
+            assertEq(want, i.value.file, i.key + ", document in a file");
+            assertEq("other", i.value.replaced, i.key + ", member without a variable");
+            assertEq("other", i.value.dir, i.key + ", directory without a variable");
+            foreach string location in (("own.xsd", i.key + "/own.xsd")) {
+                hash<auto> h = i.value{location};
+                assertEq({"document_location": want, "def_path": want}, h.loaded, i.key + ", " + location);
+                assertEq(7, h.refused.size());
+                foreach hash<auto> row in (h.refused.pairIterator()) {
+                    string label = sprintf("%s, %s, %s", i.key, location, row.key);
+                    assertRegex("^WSDL-LOCATION-ERROR: .*not in a member that is set later", row.value, label);
+                    assertEq(-1, row.value.find("planted"), label + ": no value");
+                }
+            }
+        }
+    }
+
     resolutionTest() {
         list<list<string>> rows = (
             # location of the document, reference, result
@@ -1215,6 +1290,14 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             ("x-test://h/${N}/r.wsdl", "zq0xo/own.xsd", "x-test://h/${N}/zq0xo/own.xsd"),
             ("x-test://h/zq0xo/${N}/r.wsdl", "zq1xo/zq2xc.xsd", "x-test://h/zq0xo/${N}/zq1xo/zq2xc.xsd"),
             ("x-test://h/zq${zq0x}zq/r.wsdl", "own.xsd", "x-test://h/zq${zq0x}zq/own.xsd"),
+            ("x-test://h/zq7x/${N}/zq12xo/r.wsdl", "zq3xzq13xo/zqzq14xc.xsd",
+                "x-test://h/zq7x/${N}/zq12xo/zq3xzq13xo/zqzq14xc.xsd"),
+            ("x-test://h/zq999999999999999999xo/${N}/r.wsdl", "zq99999999999999999999xo.xsd",
+                "x-test://h/zq999999999999999999xo/${N}/zq99999999999999999999xo.xsd"),
+            ("x-test://h/zq007xo/${N}/r.wsdl", "zq8xc.xsd", "x-test://h/zq007xo/${N}/zq8xc.xsd"),
+            ("x-test://h/zq999999999999999999xo/${N}/r.wsdl", "zq1000000000000000000xo.xsd",
+                "x-test://h/zq999999999999999999xo/${N}/zq1000000000000000000xo.xsd"),
+            ("x-test://h/zq2xo/${N}/zq0xo/r.wsdl", "zq1xo.xsd", "x-test://h/zq2xo/${N}/zq0xo/zq1xo.xsd"),
         );
         foreach list<string> row in (rows) {
             assertEq(row[2], WSDLLib::resolveDocumentLocation(row[1], row[0]), row[0] + ", " + row[1]);

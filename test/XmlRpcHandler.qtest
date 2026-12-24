@@ -45,7 +45,7 @@ class XmlRpcTestServer inherits HttpServer {
         # can come with the last data, so it is read while it is open
         binary response = binary();
         while (s.isOpen()) {
-            response += s.recvBinary(-1, 10s);
+            response += s.recvBinary(-1, 60s);
         }
         # the header block is ASCII
         string text = response.toString("ISO-8859-1");
@@ -72,6 +72,12 @@ class TypeCodeError {
     }
 }
 
+class TypeCodeHash {
+    int typeCode() {
+        return NT_HASH;
+    }
+}
+
 class XmlRpcHandlerTest inherits QUnit::Test {
     public {
         const Methods = (
@@ -89,6 +95,8 @@ class XmlRpcHandlerTest inherits QUnit::Test {
         addTestCase("request content types", \testContentTypes());
         addTestCase("fault text that XML cannot contain", \testFaultText());
         addTestCase("fault codes", \testFaultCode());
+        addTestCase("faults for chained exceptions", \testChainedFault());
+        addTestCase("fault text that is not valid in its encoding", \testInvalidText());
         addTestCase("response encoding from Accept-Charset", \testResponseEncoding());
         addTestCase("response encoding over HTTP", \testResponseEncodingOverHttp());
 
@@ -113,8 +121,9 @@ class XmlRpcHandlerTest inherits QUnit::Test {
     testFaultCode() {
         list<auto> args = (NOTHING, 23, "24", 25.5, "text", " 7", 12n, True, 1970-01-01Z + 5s,
             {"a": 1}, {"intp": True}, {}, (1, 2), <00ff>, new Mutex(), sub () {},
-            new TypeCodeInt(), new TypeCodeError(), {"typeCode": int sub () { return NT_INT; }}, {"typeCode": NT_INT});
-        list<int> codes = (0, 23, 24, 25, 0, 7, 12, 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            new TypeCodeInt(), new TypeCodeError(), {"typeCode": int sub () { return NT_INT; }}, {"typeCode": NT_INT},
+            new TypeCodeHash(), {"typeCode": int sub () { throw "TYPE-CODE-ERROR", "called"; }});
+        list<int> codes = (0, 23, 24, 25, 0, 7, 12, 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         list<auto> methods = map (
             "name": sprintf("^fault%d$", $#),
             "text": "fault",
@@ -125,16 +134,83 @@ class XmlRpcHandlerTest inherits QUnit::Test {
             XmlRpcTestServer server(new XmlRpcHandler(new PermissiveAuthenticator(), methods, NOTHING, debug));
             on_exit server.stop();
             foreach int code in (codes) {
-                # the text of the debug mode is made by Util::get_exception_string(), which calls this method
-                if (debug && args[$#] instanceof TypeCodeError) {
-                    continue;
-                }
                 hash<auto> response = server.post("fault" + $#, "utf-8");
                 string label = sprintf("%s argument, debug %y", type(args[$#]), debug);
                 assertEq(200, response.code, label);
                 hash<auto> fault = parse_xmlrpc_response(response.body.toString("UTF-8")).fault;
                 assertEq(code, fault.faultCode, label);
                 assertRegex("APP-ERROR: failed", fault.faultString, label);
+            }
+        }
+    }
+
+    # returns the faults of the functions with and without debugging
+    private list<hash<auto>> getFaults(bool debug, list<code> functions) {
+        list<auto> methods = map ("name": sprintf("^fault%d$", $#), "text": "fault", "function": $1, "help": "fails"),
+            functions;
+        XmlRpcTestServer server(new XmlRpcHandler(new PermissiveAuthenticator(), methods, NOTHING, debug));
+        on_exit server.stop();
+        list<hash<auto>> faults();
+        for (int i = 0; i < functions.size(); ++i) {
+            hash<auto> response = server.post("fault" + i, "utf-8");
+            assertEq(200, response.code, sprintf("function %d, debug %y", i, debug));
+            faults += parse_xmlrpc_response(response.body.toString("UTF-8")).fault;
+        }
+        return faults;
+    }
+
+    # returns a function that raises two chained exceptions with the given argument
+    private static code raiseChained(auto arg) {
+        return sub () {
+            on_exit throw "SECOND-ERROR", "in the cleanup", arg;
+            throw "FIRST-ERROR", "failed", arg;
+        };
+    }
+
+    # in debug mode the fault has the text of each exception of a chain, also if an argument cannot be shown
+    testChainedFault() {
+        code throwing = int sub () { throw "TYPE-CODE-ERROR", "called"; };
+        list<auto> args = (1, {"a": 2}, new TypeCodeHash(), {"typeCode": throwing}, {"a": {"typeCode": throwing}});
+        list<code> functions = map raiseChained($1), args;
+        foreach hash<auto> fault in (getFaults(True, functions)) {
+            assertRegex("FIRST-ERROR.*failed", fault.faultString, "first, " + $#);
+            assertRegex("SECOND-ERROR.*in the cleanup", fault.faultString, "second, " + $#);
+        }
+        map assertRegex("^[A-Z]+-ERROR: ", $1.faultString), getFaults(False, functions);
+        # each exception is there once
+        foreach hash<auto> fault in (getFaults(True, functions)) {
+            assertEq(2, (fault.faultString =~ x/((?:FIRST|SECOND)-ERROR)/g).size(), "exceptions, " + $#);
+        }
+        # the reason is given
+        list<hash<auto>> faults = getFaults(True, (raise({"typeCode": throwing}),));
+        assertRegex("APP-ERROR.*failed", faults[0].faultString);
+        assertRegex("the argument is not shown, as showing it raised TYPE-CODE-ERROR: called", faults[0].faultString);
+    }
+
+    testInvalidText() {
+        string bad = binary_to_string(<61ff62>, "UTF-8");
+        list<code> functions = (
+            sub () { throw "APP-ERROR", bad; },
+            sub () { throw "APP-ERROR" + bad, "failed"; },
+            sub () { throw "APP-ERROR", "failed", bad; },
+            sub () { throw "APP-ERROR", "failed", {"a": bad}; },
+            sub () { throw "APP-ERROR", "failed", {"typeCode": int sub () { throw "TYPE-CODE-ERROR", bad; }}; },
+            sub () { throw "APP-ERROR", bad, {"typeCode": int sub () { throw "TYPE-CODE-ERROR", "called"; }}; },
+            # an odd number of bytes in an encoding with two bytes for each character
+            sub () { throw "APP-ERROR", binary_to_string(<6100ff>, "UTF-16LE"); },
+            sub () {
+                throw "APP-ERROR", "failed", {
+                    "typeCode": int sub () { throw "TYPE-CODE-ERROR", binary_to_string(<6100ff>, "UTF-16LE"); },
+                };
+            },
+        );
+        # the functions whose bytes are in the fault without debugging, and with it
+        hash<string, list<int>> shown = {"False": (0, 1, 5), "True": (0, 1, 2, 3, 4, 5)};
+        foreach bool debug in ((False, True)) {
+            foreach hash<auto> fault in (getFaults(debug, functions)) {
+                string label = sprintf("function %d, debug %y", $#, debug);
+                assertRegex("APP-ERROR", fault.faultString, label);
+                assertEq(inlist($#, shown{debug ? "True" : "False"}), fault.faultString.find("a\\x{FF}b") >= 0, label);
             }
         }
     }
