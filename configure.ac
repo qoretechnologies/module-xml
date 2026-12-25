@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Qore Technologies, s.r.o.
 
 # AC_PREREQ(2.59)
-AC_INIT([qore-xml-module], [2.3.0],
+AC_INIT([qore-xml-module], [2.4.0],
         [David Nichols <david@qore.org>],
         [qore-xml-module])
 AM_INIT_AUTOMAKE([no-dist-gzip dist-bzip2])
