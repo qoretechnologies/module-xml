@@ -10,19 +10,87 @@
 %prepend-module-path "${SCRIPT_DIR}/../qlib"
 %requires QUnit
 %requires ../qlib/WSDL.qm
+%requires FileLocationHandler
+%requires Logger
+%requires reflection
 
 %exec-class WsdlUrlMaskingTest
+
+#! Serves the documents of the test by the name at the end of their location
+class MaskingResourceHandler inherits AbstractFileLocationHandler {
+    public {
+        #! the text of each document by its name
+        hash<string, string> documents();
+    }
+
+    private string getTextFileImpl(string scheme, string location, *hash<auto> opts) {
+        return documents{basename(location)};
+    }
+
+    private binary getBinaryFileImpl(string scheme, string location, *hash<auto> opts) {
+        return binary(getTextFileImpl(scheme, location, opts));
+    }
+
+    private Qore::AbstractPollOperation getIoPollerForLocationImpl(string scheme, string location,
+            *hash<auto> opts) {
+        return new ImmediateDataPollOperation(getTextFileImpl(scheme, location, opts));
+    }
+
+    private Qore::StreamReader getStreamReaderImpl(string scheme, string location, *hash<auto> opts) {
+        throw "UNIMPLEMENTED", "not supported";
+    }
+
+    private Qore::InputStream getBinaryStreamImpl(string scheme, string location, *hash<auto> opts) {
+        throw "UNIMPLEMENTED", "not supported";
+    }
+
+    private writeFileImpl(string scheme, string location, data contents, *hash<auto> opts) {
+        throw "UNIMPLEMENTED", "not supported";
+    }
+
+    private OutputStreamWrapper getOutputStreamImpl(string scheme, string location, *hash<auto> opts) {
+        throw "UNIMPLEMENTED", "not supported";
+    }
+
+    private hash<string, hash<FileHandlerOptionInfo>> getReadOptionsImpl() {
+        return {};
+    }
+
+    private hash<string, hash<FileHandlerOptionInfo>> getWriteOptionsImpl() {
+        return {};
+    }
+}
+
+#! Keeps the messages that are logged
+class MaskingAppender inherits LoggerAppenderWithLayout {
+    public {
+        list<string> messages = ();
+    }
+
+    constructor() : LoggerAppenderWithLayout("masking", new LoggerLayoutPattern("%m")) {
+        open();
+    }
+
+    processEventImpl(int type, auto params) {
+        if (type == EVENT_LOG) {
+            messages += params;
+        }
+    }
+}
 
 #! The errors of loading a WSDL and of resolving its locations do not contain the password of a URL
 class WsdlUrlMaskingTest inherits QUnit::Test {
     private {
         string secret = "wsdl-secret-" + WsdlUrlMaskingTest::randomString(12);
+        MaskingResourceHandler handler();
     }
 
     constructor() : QUnit::Test("WsdlUrlMasking", "1.0", \ARGV) {
         addTestCase("maskUrl()", \maskTest());
         addTestCase("WSDL load errors", \loadErrorTest());
         addTestCase("location errors", \locationErrorTest());
+        addTestCase("errors in a document below another one", \nestedErrorTest());
+        addTestCase("a document whose handler gives no location, loaded in both ways", \sameLocationTest());
         set_return_value(main());
     }
 
@@ -83,6 +151,111 @@ class WsdlUrlMaskingTest inherits QUnit::Test {
             assertEq(-1, sprintf("%y", ex.desc).find(secret), i.key);
             assertRegex(i.value[1], ex.desc, i.key);
         }
+    }
+
+    private static string wsdl(string content) {
+        return '<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" '
+            'xmlns:xsd="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:t">' + content + '</definitions>';
+    }
+
+    private static string schema(string ns, string content = "") {
+        return sprintf('<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" targetNamespace="%s">%s</xsd:schema>',
+            ns, content);
+    }
+
+    #! Loads a document with a poll operation
+    private static WebService poll(string url, *Logger logger) {
+        WsdlPollOperation op(url, NOTHING, NOTHING, logger);
+        while (*hash<SocketPollInfo> info = op.continuePoll()) {
+            Socket::poll((info,), 30s);
+        }
+        return op.getOutput();
+    }
+
+    nestedErrorTest() {
+        FileLocationHandler::registerHandler("xmasking", handler);
+        string base = sprintf("xmasking://user:%s@one/", secret);
+        string masked = "xmasking://user:<masked>@one/";
+
+        string import_wsdl = '<import namespace="urn:t" location="%s"/>';
+        string import_xsd = '<types><xsd:schema targetNamespace="urn:t"><xsd:import namespace="urn:x" '
+            'schemaLocation="%s"/></xsd:schema></types>';
+        # the absolute references have the password in the document
+        handler.documents = {
+            "namespace.wsdl": wsdl(sprintf(import_wsdl, "other.wsdl")),
+            "other.wsdl": replace(wsdl(""), "urn:t", "urn:other"),
+            "nested.wsdl": wsdl(sprintf(import_wsdl, "nested2.wsdl")),
+            "nested2.wsdl": wsdl(sprintf(import_wsdl, "empty.wsdl")),
+            "empty.wsdl": wsdl(""),
+            "xnamespace.wsdl": wsdl(sprintf(import_xsd, base + "xother.xsd")),
+            "xother.xsd": schema("urn:other"),
+            "xnested.wsdl": wsdl(sprintf(import_xsd, base + "xnested.xsd")),
+            "xnested.xsd": schema("urn:x", sprintf('<xsd:include schemaLocation="%sxempty.xsd"/>', base)),
+            "xempty.xsd": schema("urn:x"),
+            "address.wsdl": wsdl(sprintf('<portType name="p"/><binding name="b" type="tns:p" xmlns:tns="urn:t">'
+                '<soap:binding xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/" '
+                'transport="http://schemas.xmlsoap.org/soap/http"/></binding><service name="s"><port name="q" '
+                'binding="tns:b" xmlns:tns="urn:t"><soap:address xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap/" '
+                'location="http://user:%s@host/a"/><wsa:EndpointReference '
+                'xmlns:wsa="http://www.w3.org/2005/08/addressing"><wsa:Address>http://user:%s@host/b</wsa:Address>'
+                '</wsa:EndpointReference></port></service>', secret, secret)),
+        };
+
+        hash<string, list<auto>> cases = {
+            "namespace.wsdl": ({}, "WSDL import \"" + masked + "other.wsdl\" requires namespace"),
+            "nested.wsdl": ({"max_document_depth": 1}, masked + "empty.wsdl\" exceeds the limit of 1 nested"),
+            "nested2.wsdl": ({"max_documents": 1}, masked + "empty.wsdl\" exceeds the limit of 1 documents"),
+            "xnamespace.wsdl": ({}, "namespace mismatch for \"" + masked + "xother.xsd\""),
+            "xnested.wsdl": ({"max_document_depth": 1}, masked + "xempty.xsd\" exceeds the limit of 1 nested"),
+            "xnested.wsdl#documents": ({"max_documents": 2}, masked + "x[a-z]+.xsd\" exceeds the limit of 2 documents"),
+            "namespace.wsdl#async": ({"async_only": True}, "missing async WSDL import \"" + masked + "other.wsdl\""),
+            "address.wsdl": ({}, "Address \"http://user:<masked>@host/b\" of .* \"http://user:<masked>@host/a\""),
+            "xnested.wsdl#async": ({"async_only": True}, "missing async import \"" + masked + "xnested.xsd\""),
+        };
+        foreach hash<auto> i in (cases.pairIterator()) {
+            string name = (i.key =~ x/^([^#]+)/)[0];
+            hash<ExceptionInfo> ex = getException(object sub (string text, hash<auto> opts) {
+                return new WebService(text, opts);
+            }, (handler.documents{name}, {"document_location": base + name} + i.value[0]));
+            assertEq(-1, ex.desc.find(secret), i.key);
+            assertRegex(i.value[1], ex.desc, i.key);
+        }
+
+        # the poll operation, also what it logs
+        MaskingAppender appender();
+        Logger logger("masking");
+        logger.setLevel(LoggerLevel::getLevelAll());
+        logger.addAppender(appender);
+        hash<ExceptionInfo> ex = getException(\WsdlUrlMaskingTest::poll(), (base + "namespace.wsdl", logger));
+        assertEq(-1, ex.desc.find(secret));
+        assertRegex("requires namespace", ex.desc);
+        assertEq((), (select appender.messages, $1.find(secret) >= 0));
+        foreach string text in ("fetch start", "fetch queued", "fetch complete", "import required") {
+            assertGt(0, (select appender.messages, $1.find(text) >= 0 && $1.find(masked) >= 0).size(), text);
+        }
+    }
+
+    sameLocationTest() {
+        FileLocationHandler::registerHandler("xsame", handler);
+        handler.documents."empty.wsdl{}" = handler.documents."empty.wsdl" = wsdl("");
+        foreach string url in ("xsame://one/a/empty.wsdl", "xsame://one/a/empty.wsdl{}") {
+            WebService blocking = WSDLLib::getWebServiceFromUrl(url);
+            WebService polled = poll(url);
+            foreach string name in ("document_location", "def_path") {
+                assertEq(getMember(blocking, name), getMember(polled, name), url + ": " + name);
+            }
+        }
+        # not a URI
+        string invalid = "xsame://one/a b/empty.wsdl";
+        hash<ExceptionInfo> ex = getException(\WSDLLib::getWebServiceFromUrl(), (invalid,));
+        assertEq("WSDL-LOCATION-ERROR", ex.err);
+        hash<ExceptionInfo> polled_ex = getException(\WsdlUrlMaskingTest::poll(), (invalid,));
+        assertEq(ex.err + ": " + ex.desc, polled_ex.err + ": " + polled_ex.desc);
+    }
+
+    #! Returns the value of a member that is not public
+    private static auto getMember(object obj, string name) {
+        return new Class(obj.className()).getNormalMember(name).getValue(obj);
     }
 
     #! Returns the exception that a call raises
