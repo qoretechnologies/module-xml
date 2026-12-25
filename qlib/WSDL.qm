@@ -531,7 +531,11 @@ if (policy.required) {
       \c WSDL-LOCATION-ERROR.  Such a document must be changed to use references relative to itself, or the caller gives
       the referenced documents in the \c xsd_cache option, with the \c async_only option
     - references in a document that a filesystem connection gave are resolved against the location of the connection and
-      read through the connection, not as local files; the location of such a document is the one of the connection
+      read through the connection, not as local files; the location of such a document is the one of the connection, as
+      a URI with escapes.  Escapes in the path of such a reference are decoded once when the file is read; the caller
+      gives the name of a file to such a connection as it is
+    - a document that was read by a handler that does not report the location (as for \c ftp, \c ftps and \c sftp) has
+      the location that was asked for, without its read options
 
     @section wsdl_0_5_9 WSDL v0.5.9
     - environment variables in a bare or legacy WSDL file location, or in a file location given as URL parts, expand
@@ -2031,6 +2035,16 @@ class WsdlFileLocation {
             *reference<hash<string, string>> new_resource_locations, *string root) {
         if (!isFile(location)) {
             checkReference(location, root);
+            if (isConnection(location)) {
+                hash<FileResourceResult> resource =
+                    FileLocationHandler::getResourceFromLocation(readLocation(location, root));
+                # the location in the document, and not the one that was read, is the base of the next references
+                resource.info.requested_location = location;
+                new_document_location = effectiveLocation(resource.info, True) ?? requestedLocation(location);
+                new_def_path = WSDLLib::getLocationBase(new_document_location);
+                new_resource_locations = WsdlResourceHelper::locations(resource.info, location, True);
+                return WsdlResourceHelper::text(resource);
+            }
             return WSDLLib::getFileFromURL(location, "file", http_client, http_headers, True, NOTHING, \new_def_path,
                 \new_document_location, \new_resource_locations);
         }
@@ -2133,7 +2147,7 @@ class WsdlFileLocation {
             : {"name": rest.substr(0, pos), "path": rest.substr(pos + 1)};
     }
 
-    private static bool isConnection(string location) {
+    static bool isConnection(string location) {
         return location =~ /^conn(ection)?:\/\//i;
     }
 
@@ -2156,12 +2170,71 @@ class WsdlFileLocation {
 
     # Returns the location of a document that was read: for one that a connection found in a local file, the location
     # that was asked for, so that the references in the document go through the connection too
-    static *string effectiveLocation(hash<FileResourceInfo> info) {
+    # reference: the location that was asked for comes from a document, so it is a URI already
+    static *string effectiveLocation(hash<FileResourceInfo> info, bool reference = False) {
         *string location = info.effective_location;
         if (location && isConnection(info.requested_location) && isFile(location)) {
             location = info.requested_location;
+            # the caller gives the name of the file as it is, and the references are resolved against a URI
+            if (!reference && location.find("%") >= 0 && isFileConnection(location)) {
+                location = replace(location, "%", "%25");
+            }
         }
         return location ? documentLocation(location) : NOTHING;
+    }
+
+    # Returns the location of a document whose handler does not report one: the one that was asked for, without its read
+    # options.  Without a location the document would count as a text that the caller gives.  Text after "data:" is not
+    # a place.  One that is not a URI is returned as it is, so that it cannot be used as the base of a reference.
+    static *string requestedLocation(string location) {
+        if (location =~ /^data:/i) {
+            return;
+        }
+        location =~ s/\{.*\}$//;
+        try {
+            return documentLocation(location);
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err != "WSDL-LOCATION-ERROR") {
+                rethrow;
+            }
+        }
+        return location;
+    }
+
+    # Returns True if the location names a connection for the files in a directory.  FileLocationHandler gives such a
+    # connection the path in a location as the name of the file; the one of another connection is the path of a URL.
+    private static bool isFileConnection(string location) {
+        *string name = (location =~ x/^conn(?:ection)?:\/\/([^\/]+)\//i)[0];
+        # FileLocationHandler refuses a connection that may not be used
+        if (!name || !FileLocationHandler::connectionAllowed(name, False)) {
+            return False;
+        }
+        load_module("ConnectionProvider");
+        object conn = call_function("ConnectionProvider::get_connection", name);
+        # the scheme does not depend on the path
+        return conn.getFileLocationRedirect("x", False).scheme === "file";
+    }
+
+    # Returns the location to read for a reference in a document: the path in a connection for files is decoded once, as
+    # the one in a file URI is.  The place of the reference has been checked before, also for escaped characters.
+    # root: see checkReference()
+    static string readLocation(string location, *string root) {
+        if (!isConnection(location) || location.find("%") < 0 || !isFileConnection(location)) {
+            return location;
+        }
+        string rv = decodeConnectionPath(location);
+        # the decoded text cannot give a variable or read options that the reference does not show
+        checkReference(rv, root && isConnection(root) ? decodeConnectionPath(root) : root);
+        return rv;
+    }
+
+    private static string decodeConnectionPath(string location) {
+        if (location =~ /%(?![0-9A-Fa-f]{2})|%00/) {
+            throw "WSDL-LOCATION-ERROR", "a reference to a file of a connection has a malformed escape or an escaped "
+                "NUL character";
+        }
+        int pos = location.find("/", location.find("://") + 3);
+        return pos < 0 ? location : location.substr(0, pos) + decode_url(location.substr(pos));
     }
 
     # Returns True if the location names a variable that is not completely in the leading path segments that it has in
@@ -2326,9 +2399,13 @@ class WsdlResourceHelper {
         throw "ENCODING-CONVERSION-ERROR", sprintf("XML data in %s does not decode to valid UTF-8", encoding);
     }
 
-    static hash<string, string> locations(hash<FileResourceInfo> info, string requested) {
+    static hash<string, string> locations(hash<FileResourceInfo> info, string requested, bool reference = False) {
         hash<string, string> aliases();
-        if (*string effective = WsdlFileLocation::effectiveLocation(info)) {
+        if (*string effective = WsdlFileLocation::effectiveLocation(info, reference)) {
+            # the name that the caller gives for a file of a connection is not the URI of this file
+            if (WsdlFileLocation::isConnection(effective)) {
+                return aliases;
+            }
             foreach string location in ((requested,) + (map $1.request_url, info.http.redirects ?? ())) {
                 string key = WsdlFileLocation::documentLocation(location);
                 if (key != effective) {
@@ -2781,7 +2858,8 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         @param as_string decode XML bytes to UTF-8 when True; return binary bytes otherwise
         @param def_path fallback directory for relative local paths
         @param new_def_path optional output reference for the effective resource directory, when known
-        @param new_document_location optional output reference for the effective fragment-free URI, or NOTHING
+        @param new_document_location optional output reference for the effective fragment-free URI, or the requested
+        location without its read options if the handler does not report one; NOTHING for a \c data location
         @param new_resource_locations optional output reference for requested/hop URI to final URI aliases
         @return decoded XML text or unmodified resource bytes
         @throw WSDL-LOCATION-ERROR a file URI is invalid, or the location of a file has a \c "<" or a line break
@@ -2823,7 +2901,8 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         @param as_string decode XML bytes to UTF-8 when True; return binary bytes otherwise
         @param def_path fallback directory for relative local paths
         @param new_def_path optional output reference for the effective resource directory, when known
-        @param new_document_location optional output reference for the effective fragment-free URI, or NOTHING
+        @param new_document_location optional output reference for the effective fragment-free URI, or the requested
+        location without its read options if the handler does not report one; NOTHING for a \c data location
         @param new_resource_locations optional output reference for requested/hop URI to final URI aliases
         @return decoded XML text or unmodified resource bytes
         @throw WSDL-LOCATION-ERROR a file URI is invalid, or the location of a file has a \c "<" or a line break
@@ -2889,8 +2968,10 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
                     url = def_protocol + "://" + url;
                 }
                 hash<FileResourceResult> resource = FileLocationHandler::getResourceFromLocation(url);
-                new_document_location = WsdlFileLocation::effectiveLocation(resource.info);
-                if (new_document_location) {
+                new_document_location = WsdlFileLocation::effectiveLocation(resource.info)
+                    ?? WsdlFileLocation::requestedLocation(url);
+                # a location with spaces or control characters is not a base for references
+                if (new_document_location && new_document_location !~ /[\x00-\x20\x7f]/) {
                     new_def_path = WSDLLib::getLocationBase(new_document_location);
                 }
                 new_resource_locations = WsdlResourceHelper::locations(resource.info, url);
@@ -2913,7 +2994,8 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         @param new_def_path optional output reference for the effective resource directory; give it to a
         @ref WSDL::WebService "WebService" together with the document location, as in the example, as a \c def_path
         option without a \c document_location is expanded as a directory that the caller gives
-        @param new_document_location optional output reference for the effective URI; NOTHING for inline XML
+        @param new_document_location optional output reference for the effective URI, or the requested location
+        if its handler does not report one; NOTHING for inline XML
         @param new_resource_locations optional output reference for requested/hop URI to final URI aliases
         @return inline XML unchanged, or retrieved XML decoded to UTF-8
         @throw WSDL-LOCATION-ERROR the text is not a document and cannot be the location of a file, as it has a \c "<"
@@ -2954,7 +3036,7 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
         string wsdl = WSDLLib::getWSDL(url, http_client, http_headers, \def_path, \location, \aliases);
         location = location ?? getUriDocumentLocation(url);
         *string requested = getUriDocumentLocation(url);
-        if (requested && location && requested != location) {
+        if (requested && location && requested != location && !WsdlFileLocation::isConnection(location)) {
             aliases{requested} = location;
         }
         return new WebService(wsdl, {"def_path": def_path, "document_location": location,
@@ -45162,8 +45244,13 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
     private handlePollComplete() {
         hash<FileResourceResult> resource = poller.getOutput();
         string text = WsdlResourceHelper::text(resource);
-        string effective = WsdlFileLocation::effectiveLocation(resource.info) ?? current_location;
-        resource_locations += WsdlResourceHelper::locations(resource.info, current_location);
+        bool reference = state != SPS_GET_WSDL;
+        if (reference && WsdlFileLocation::isConnection(current_location)) {
+            # the location in the document, and not the one that was read, is the base of the next references
+            resource.info.requested_location = current_location;
+        }
+        string effective = WsdlFileLocation::effectiveLocation(resource.info, reference) ?? current_location;
+        resource_locations += WsdlResourceHelper::locations(resource.info, current_location, reference);
         if (exists xsd_cache{effective} && xsd_cache{effective} != text) {
             throw WSDL_ERROR, sprintf("conflicting source bytes for resource %Y", effective);
         }
@@ -45196,7 +45283,8 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
                 if (!caller_location) {
                     WsdlFileLocation::checkReference(location, document_location);
                 }
-                poller = FileLocationHandler::getResourcePollerForLocation(location);
+                poller = FileLocationHandler::getResourcePollerForLocation(caller_location
+                    ? location : WsdlFileLocation::readLocation(location, document_location));
             } else if (caller_location && path.find("$") < 0) {
                 poller = FileLocationHandler::getResourcePollerForLocation("file://" + path);
             } else {

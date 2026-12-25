@@ -194,6 +194,19 @@ non-blocking load, so documents that the caller supplied are not affected.
 - A filesystem connection reports the file that it read. The location of the
   connection is kept as the location of such a document instead, so that the
   references in it are read through the connection.
+- The caller gives the name of a file to a filesystem connection as it is, so
+  `conn://fs/p%20q/a.wsdl` is the file `p%20q/a.wsdl`. The location that is kept
+  for the document is a URI (`conn://fs/p%2520q/a.wsdl`), and a reference in a
+  document is a URI too: its path is decoded once when it is read, after the
+  check of its place, and what is decoded is checked again (variables, read
+  options). The location in the document, not the decoded one, is the base of
+  the next references. Another connection gets the path as it is, as it is the
+  path of a URL.
+- A handler that does not report the location that it read (`ftp`, `ftps`,
+  `sftp`, a handler registered by a program) leaves the location that was asked
+  for, without its read options, as the location of the document. Without one
+  the document would count as a text that the caller gave. The text in a `data:`
+  location has no location.
 - An HTTP connection reports the address on the server; the document then
   counts as one of the server, and may not name the connection.
 

@@ -88,7 +88,17 @@ class WsdlDocumentReferencesTest inherits QUnit::Test {
             "    if (i.text) {\n"
             "        rv{i.key} = {'text': result(i.kind, object sub () { return new WebService(i.text, i.opts); })};\n"
             "        continue;\n    }\n"
+            "    if (i.kind == 'location') {\n        *string directory;\n        *string location;\n"
+            "        hash<string, string> aliases();\n        WSDLLib::getWSDL(i.url, NOTHING, NOTHING, "
+            "\\directory, \\location, \\aliases);\n"
+            "        rv{i.key}.location = sprintf('%s|%s|%d', location ?? '-', directory ?? '-', aliases.size());\n"
+            "        continue;\n    }\n"
             "    rv{i.key}.blocking = result(i.kind, object sub () { return WSDLLib::getWebServiceFromUrl(i.url); });\n"
+            "    rv{i.key}.documented = result(i.kind, object sub () {\n        *string directory;\n"
+            "        *string location;\n        hash<string, string> aliases();\n"
+            "        string source = WSDLLib::getWSDL(i.url, NOTHING, NOTHING, \\directory, \\location, \\aliases);\n"
+            "        return new WebService(source, {'def_path': directory, 'document_location': location, "
+            "'resource_locations': aliases});\n    });\n"
             "    rv{i.key}.polled = result(i.kind, object sub () {\n        WsdlPollOperation op(i.url);\n"
             "        while (*hash<SocketPollInfo> info = op.continuePoll()) { Socket::poll((info,), 30s); }\n"
             "        return op.getOutput();\n    });\n}\nprintf('%s', make_json(rv));\n";
@@ -105,6 +115,8 @@ class WsdlDocumentReferencesTest inherits QUnit::Test {
 
     constructor() : QUnit::Test("WsdlDocumentReferences", "1.0") {
         addTestCase("documents read through a connection", \connectionTest());
+        addTestCase("escaped names of the files of a connection", \escapeTest());
+        addTestCase("the location of a document", \locationTest());
         addTestCase("documents read from a server", \serverTest());
         addTestCase("documents read through a registered handler", \handlerTest());
         addTestCase("documents read from a file", \fileTest());
@@ -115,8 +127,18 @@ class WsdlDocumentReferencesTest inherits QUnit::Test {
 
     globalSetUp() {
         tmp = new TmpDir();
-        foreach string dir in ("", "a/", "a/b/", "a/b/sub/", "%2e%2e/", "a/b/x?/", "a/b/c%3ad/") {
-            string name = dir == "" ? "top" : (dir == "a/" ? "a" : (dir == "a/b/" ? "b" : "other"));
+        # the names of the directories whose documents have a name of their own; the others have "other"
+        hash<string, string> names = {
+            "": "top",
+            "a/": "a",
+            "a/b/": "b",
+            "p%20q/": "literal",
+            "p q/": "decoded",
+            "p%41q/": "literalA",
+            "pAq/": "decodedA",
+        };
+        foreach string dir in (names.keys() + ("a/b/sub/", "%2e%2e/", "a/b/x?/", "a/b/c:d/", "p q/$HOME/")) {
+            string name = names{dir} ?? "other";
             write(dir + "own.xsd", schema("urn:own", sprintf('<xsd:element name="%s" type="xsd:string"/>', name)));
             write(dir + "part.xsd", schema("urn:x", sprintf('<xsd:element name="%s" type="xsd:string"/>', name)));
             write(dir + "own.wsdl", '<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:own">'
@@ -202,6 +224,69 @@ class WsdlDocumentReferencesTest inherits QUnit::Test {
             "xobj://web/a/@F@": SchemeError,
             "file://" + tmp.path + "/a/@F@": FileError,
         });
+    }
+
+    escapeTest() {
+        const string VariableError = "^WSDL-LOCATION-ERROR: the reference .* names an environment variable";
+        hash<string, string> refs = {
+            # an escape in a reference is decoded once
+            "../p%20q/@F@": "decoded",
+            "../p%2520q/@F@": "literal",
+            "../%70%20q/@F@": "decoded",
+            "../p%41q/@F@": "decodedA",
+            # what is decoded gives no variable and no read options
+            "../p%20q/%24HOME/@F@": VariableError,
+            "../p%20q/$%48OME/@F@": VariableError,
+            "../p%20q/%24%7bHOME%7d/@F@": VariableError,
+            "../p%20q/@F@%7btext_encoding=UTF-8%7d": "^WSDL-LOCATION-ERROR: the reference .* has location options",
+            "../p%20q/%00@F@": "^WSDL-LOCATION-ERROR: a reference to a file of a connection has a malformed escape",
+            "../p%zzq/@F@": AnyError,
+            "%2e%2e/p%20q/@F@": PathError,
+            "../p%20q%2f@F@": PathError,
+        };
+        # a caller gives the name of a file as it is
+        check("conn://fs/p%20q", refs + {"@F@": "literal", "conn://fs/p%20q/@F@": "decoded"}, "p%20q/");
+        check("conn://fs/a", refs + {"@F@": "a"}, "a/");
+        # a connection to a server gives the path as it is
+        check("conn://web/p%20q", {"@F@": "literal", "../p%20q/@F@": "literal", "../p%41q/@F@": "literalA"},
+            "p%20q/");
+        # the name of a file that the caller gives is not an address of another file
+        write("p%20q/same.wsdl", document("WSDL import", "conn://fs/p%20q/same.wsdl"));
+        write("p q/same.wsdl", ReadOnlyFile::readTextFile(tmp.path + "/p q/own.wsdl"));
+        string same = "conn://fs/p%20q/same.wsdl";
+        compare(({"key": same, "kind": "WSDL import", "url": same},), {same: "loaded"});
+        # the same for the names in a file URI
+        check(tmp.path + "/p%20q", {
+            "@F@": "literal",
+            "../p%20q/@F@": "decoded",
+            "../p%2520q/@F@": "literal",
+        }, "p%20q/");
+    }
+
+    locationTest() {
+        # the location and the directory of a document that WSDLLib::getWSDL() gives, and the number of aliases
+        hash<string, string> want = {
+            # a handler that does not report a location: the one that was asked for, without its read options
+            "xobj://one/a/own.wsdl": "xobj://one/a/own.wsdl|xobj://one/a|0",
+            "xobj://one/a/own.wsdl{}": "xobj://one/a/own.wsdl|xobj://one/a|0",
+            "xobj://one:a/own.wsdl": "xobj://one:a/own.wsdl|xobj://one:a/own.wsdl|0",
+            # not a URI: no reference can be resolved against it
+            "xobj://one/p q/own.wsdl": "xobj://one/p q/own.wsdl|-|0",
+            # the text of a document has no place
+            "data://<definitions/>": "-|-|0",
+            # the address of a file of a connection has escapes
+            "conn://fs/a/own.wsdl": "conn://fs/a/own.wsdl|conn://fs/a|0",
+            "conn://fs/p%20q/own.wsdl": "conn://fs/p%2520q/own.wsdl|conn://fs/p%2520q|0",
+        };
+        list<hash<auto>> cases;
+        foreach string url in (keys want) {
+            push cases, {"key": url, "kind": "location", "url": url};
+        }
+        compare(cases, want);
+        # such a document is not a text of the caller
+        string bad = "xobj://one/p q/bad.wsdl";
+        write("p q/bad.wsdl", document("import", "file://" + tmp.path + "/a/@F@"));
+        compare(({"key": bad, "kind": "import", "url": bad},), {bad: AnyError});
     }
 
     serverTest() {
@@ -314,6 +399,10 @@ class WsdlDocumentReferencesTest inherits QUnit::Test {
             ({"def_path": "conn://fs/a"}, "file://" + file, FileError),
             ({"document_location": "conn://fs/a/x.wsdl"}, "../@F@", "top"),
             ({"document_location": "conn://fs/a/x.wsdl"}, "file://" + file, FileError),
+            ({"def_path": "conn://fs/p%20q"}, "@F@", "decoded"),
+            # a connection to a server gives the path to it as it is
+            ({"def_path": "conn://web/p%20q"}, "@F@", "literal"),
+            ({"def_path": "conn://web/a"}, "../p%41q/@F@", "literalA"),
             ({"def_path": url + "/a"}, "@F@", "a"),
             ({"def_path": url + "/a"}, "file://" + file, FileError),
             ({"document_location": url + "/a/x.wsdl"}, "file://" + file, FileError),
@@ -392,13 +481,14 @@ class WsdlDocumentReferencesTest inherits QUnit::Test {
     }
 
     # checks references in documents in a directory, which is given as the caller gives it
-    private check(string dir, hash<string, string> refs) {
+    # path: the same directory in the directory of the test
+    private check(string dir, hash<string, string> refs, string path = "a/b/") {
         list<hash<auto>> todo();
         hash<string, string> want();
         foreach hash<auto> i in (refs.pairIterator()) {
             foreach hash<auto> kind in (Kinds.pairIterator()) {
                 string name = sprintf("doc-%d.wsdl", ++documents);
-                write("a/b/" + name, document(kind.key, i.key));
+                write(path + name, document(kind.key, i.key));
                 string key = sprintf("%s, %s: %s", dir, kind.key, i.key);
                 want{key} = wanted(kind.key, i.key, i.value);
                 todo += {"key": key, "kind": kind.key, "url": dir + "/" + name};
@@ -427,7 +517,7 @@ class WsdlDocumentReferencesTest inherits QUnit::Test {
                 if (expected =~ /^\^/) {
                     assertRegex(expected, i.value, label);
                     # the error names the kind of the reference and not the address
-                    if (expected =~ /^\^WSDL-/) {
+                    if (expected =~ /^\^WSDL-LOCATION-ERROR: a reference/) {
                         assertEq(-1, i.value.find(tmp.path), label + ": no path");
                         assertEq(-1, i.value.find("//"), label + ": no address");
                     }
