@@ -209,7 +209,8 @@ hash<auto> h = op.serializeRequest({"Req": {
     - when a message is deserialized, the URI is resolved to a part of the message, by its Content-ID
       (\c cid:, RFC 2392) or its Content-Location (SOAP with Attachments Note, section 3), and the value is the
       part's content: a string when its media type has a \c charset parameter, binary data otherwise; a URI that
-      does not identify exactly one part raises a \c SOAP-DESERIALIZATION-ERROR exception
+      does not identify exactly one part raises a \c SOAP-DESERIALIZATION-ERROR exception; a part that is referenced
+      more than once is decoded once, and all of its references have that value
     @code{.py}
 # sends the scanned form as an attachment referenced from the ClaimForm element
 hash<auto> msg = op.serializeRequest({"ClaimDetail": {"Name": "claim", "ClaimForm": scanned_form}});
@@ -536,6 +537,7 @@ if (policy.required) {
       gives the name of a file to such a connection as it is
     - a document that was read by a handler that does not report the location (as for \c ftp, \c ftps and \c sftp) has
       the location that was asked for, without its read options
+    - a MIME part that several \c swaRef values of a message reference is decoded once (see @ref wsdl_swaref)
 
     @section wsdl_0_5_9 WSDL v0.5.9
     - environment variables in a bare or legacy WSDL file location, or in a file location given as URL parts, expand
@@ -3594,10 +3596,17 @@ class SwaPackageReferences {
     public {
         # identified parts, keyed by Content-ID without angle brackets
         hash<auto> parts;
-        # parts by absolute Content-Location label
+        # parts by absolute Content-Location label; each entry has the part and its identity in the message ("id"),
+        # which is the same under every label and Content-ID of the part
         hash<string, list<hash<auto>>> labels;
         # the base URI of the root part
         string base = SwaDefaultBase;
+        # the number of parts whose content has been decoded by getContent()
+        int decoded_parts = 0;
+    }
+    private {
+        # the decoded content of the parts by identity
+        hash<string, hash<auto>> contents();
     }
 
     constructor(*hash<auto> parts, *list<auto> unidentified, *string package_location, *string root_location) {
@@ -3605,11 +3614,12 @@ class SwaPackageReferences {
         string package_base = exists package_location
             ? resolveLocation(SwaDefaultBase, package_location)
             : SwaDefaultBase;
-        foreach hash<auto> part in (self.parts.iterator()) {
-            addLocationLabel(part, package_base);
+        foreach hash<auto> part in (self.parts.pairIterator()) {
+            addLocationLabel(identity(part.key), part.value, package_base);
         }
         foreach hash<auto> part in (unidentified) {
-            addLocationLabel(part, package_base);
+            # no identified part has such an identity
+            addLocationLabel("part:" + $#, part, package_base);
         }
         base = exists root_location ? resolveLocation(package_base, root_location) : package_base;
     }
@@ -3644,6 +3654,30 @@ class SwaPackageReferences {
     # returns the part an attachment reference identifies, NOTHING for a same-document reference or a URI that
     # matches no label (left for normal resolution)
     *hash<auto> entity(string href, string reference_base) {
+        return find(href, reference_base).part;
+    }
+
+    # returns the content of a part found by find(): a string when its media type has a charset, binary data otherwise.
+    # A part is decoded at its first reference, and every further reference to it, in any spelling, has the same value.
+    # Strings and binary values are copied when they are changed, so a change of one of the values does not affect the
+    # others.
+    auto getContent(hash<auto> found) {
+        *hash<auto> content = contents{found.id};
+        if (!content) {
+            content = {
+                "value": WSDLLib::parseSOAPMessage({
+                    "content-type": found.part.hdr."content-type",
+                    "body": found.part.body,
+                }, True).body,
+            };
+            contents{found.id} = content;
+            ++decoded_parts;
+        }
+        return content.value;
+    }
+
+    # returns the part an attachment reference identifies ("part") and its identity in the message ("id"); see entity()
+    *hash<auto> find(string href, string reference_base) {
         string reference = trim(href);
         if (reference.substr(0, 1) == "#") {
             return;
@@ -3655,7 +3689,7 @@ class SwaPackageReferences {
             if (!parts{id}) {
                 throw "SOAP-MESSAGE-ERROR", sprintf("attachment reference %y names no part of the message", href);
             }
-            return parts{id};
+            return {"id": identity(id), "part": parts{id}};
         }
         # a URI with a NUL character, from a base supplied with the message, matches no label
         *list<hash<auto>> matches = WsdlLibPriv::lookup(labels, uri);
@@ -3667,10 +3701,15 @@ class SwaPackageReferences {
     }
 
     # a part's Content-Location is resolved against the base URI of the package enclosing it (RFC 2557 section 5)
-    private addLocationLabel(hash<auto> part, string package_base) {
+    private addLocationLabel(string id, hash<auto> part, string package_base) {
         if (exists part.hdr."content-location") {
-            push labels{resolveLocation(package_base, part.hdr."content-location")}, part;
+            push labels{resolveLocation(package_base, part.hdr."content-location")}, {"id": id, "part": part};
         }
+    }
+
+    # the identity of a part with a Content-ID
+    private static string identity(string content_id) {
+        return "cid:" + content_id;
     }
 }
 
@@ -35090,9 +35129,9 @@ class XsdSwaRefHelper {
         if (!SwaRefInput || value.typeCode() != NT_STRING || !active(type)) {
             return value;
         }
-        *hash<auto> part;
+        *hash<auto> found;
         try {
-            part = SwaRefInput.entity(value, SwaRefInput.base);
+            found = SwaRefInput.find(value, SwaRefInput.base);
         } catch (hash<ExceptionInfo> ex) {
             if (ex.err == "SOAP-MESSAGE-ERROR") {
                 throw SOAP_DESERIALIZATION_ERROR, sprintf("swaRef value %y of %y does not reference one MIME part "
@@ -35100,12 +35139,12 @@ class XsdSwaRefHelper {
             }
             rethrow;
         }
-        if (!part) {
+        if (!found) {
             throw SOAP_DESERIALIZATION_ERROR, sprintf("swaRef value %y of %y references no MIME part of the "
                 "message (WS-I Attachments Profile 1.0 R2928)", value, name);
         }
         # a part whose media type carries a charset is text; any other part stays binary
-        return WSDLLib::parseSOAPMessage({"content-type": part.hdr."content-type", "body": part.body}, True).body;
+        return SwaRefInput.getContent(found);
     }
 }
 

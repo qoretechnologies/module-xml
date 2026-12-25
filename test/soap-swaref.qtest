@@ -5,6 +5,7 @@
 %modern
 %prepend-module-path "${SCRIPT_DIR}/../qlib"
 %requires QUnit
+%requires reflection
 %requires xml
 %requires HttpServer
 %requires ../qlib/WSDL.qm
@@ -45,6 +46,7 @@ public class SoapSwaRefTest inherits QUnit::Test {
         addTestCase("swaRef elements, attributes and parts become MIME parts", \values());
         addTestCase("part media types follow the native value", \mediaTypes());
         addTestCase("references from other senders resolve", \references());
+        addTestCase("a part is decoded once for all its references", \decodedOnce());
         addTestCase("unresolvable references are rejected (R2928)", \unresolved());
         addTestCase("invalid native values are rejected", \invalidValues());
         addTestCase("lists, anyURI and XML attachment entities keep URIs", \notReferences());
@@ -137,12 +139,17 @@ public class SoapSwaRefTest inherits QUnit::Test {
         assertEq("", result.decoded.Receipt);
     }
 
-    # a SOAP 1.1 package whose root carries a Claim with the given ClaimForm reference
-    private static hash<auto> package(string reference, list<hash<auto>> parts, *string root_location,
+    # a Claim with a ClaimForm reference, and Photo elements for any further references
+    private static string claimXml(softlist<string> references) {
+        return '<t:Claim xmlns:t="' + Types + '"><t:Name>n</t:Name><t:ClaimForm>' + references[0] + '</t:ClaimForm>'
+            + (foldl $1 + $2, (map sprintf("<t:Photo>%s</t:Photo>", $1), references, $# > 0)) + '</t:Claim>';
+    }
+
+    # a SOAP 1.1 package whose root carries a Claim with the given references
+    private static hash<auto> package(softlist<string> references, list<hash<auto>> parts, *string root_location,
             *string package_location) {
-        string xml = '<e:Envelope xmlns:e="http://schemas.xmlsoap.org/soap/envelope/"><e:Body><t:Claim xmlns:t="'
-            + Types + '"><t:Name>n</t:Name><t:ClaimForm>' + reference + '</t:ClaimForm></t:Claim></e:Body>'
-            '</e:Envelope>';
+        string xml = '<e:Envelope xmlns:e="http://schemas.xmlsoap.org/soap/envelope/"><e:Body>'
+            + SoapSwaRefTest::claimXml(references) + '</e:Body></e:Envelope>';
         string text = "--" + Boundary + "\r\nContent-Type: text/xml; charset=utf-8\r\nContent-ID: <root@x>\r\n"
             + (root_location ? "Content-Location: " + root_location + "\r\n" : "") + "\r\n" + xml + "\r\n";
         foreach hash<auto> part in (parts) {
@@ -189,6 +196,96 @@ public class SoapSwaRefTest inherits QUnit::Test {
         assertEq(binary("TIFF"), claimForm("form.tiff", (located,), "claim.xml", "http://claims.example.com/"));
         assertEq(binary("TIFF"), claimForm("http://claims.example.com/form.tiff", (located,), NOTHING,
             "http://claims.example.com/"));
+    }
+
+    # decodes a claim as a message is decoded, returning the values that its references have and the number of parts
+    # that were decoded for them
+    private hash<auto> decodeReferences(list<string> references, list<hash<auto>> parts) {
+        hash<auto> message = WSDLLib::parseMultiPartSOAPMessage(SoapSwaRefTest::package(references, parts), False,
+            True);
+        hash<auto> parsed = WSDLLib::parseSOAPMessage(message, False, True);
+        # the message's own decoder
+        hash<auto> claim = ws.getOperation("Submit").deserializeRequest(parsed, "Claim11");
+
+        # the same claim again, with the references of the parsed message at hand: the number of decoded parts is
+        # that of this second decoding. The message's own decoder makes one such object for a message
+        # (deserializeMessageImpl()), which is not visible here.
+        Namespace ns = Class::getClass(ws).getNamespace();
+        object info = ns.getClass("SwaPackageReferences").getStaticMethod("restore").call(parsed."^mime-parts^",
+            parsed."^mime-references^");
+        hash<auto> counted;
+        {
+            object scope = ns.getClass("SwaRefInputScope").newObject(info);
+            on_exit delete scope;
+            counted = ws.getOperation("Submit").input.deserializeDocument(NOTHING, XsdBase::expandElementNamespaces(
+                parse_xml(SoapSwaRefTest::claimXml(references), XPF_PRESERVE_ORDER | XPF_PRESERVE_WHITESPACE)),
+                ("claim",), False, True).claim;
+        }
+        assertEq(claim.ClaimForm, counted.ClaimForm);
+        assertEq(claim.Photo, counted.Photo);
+        return {
+            "values": (claim.ClaimForm,) + (exists claim.Photo
+                ? (claim.Photo.typeCode() == NT_LIST ? claim.Photo : (claim.Photo,))
+                : ()),
+            "decoded": info.decoded_parts,
+        };
+    }
+
+    decodedOnce() {
+        hash<auto> text = {"headers": {"Content-Type": "text/plain; charset=utf-8", "Content-ID": "<t@x>",
+            "Content-Location": "note.txt"}, "body": "texte é"};
+        # one, two and three references to one part
+        foreach int count in (1, 2, 3) {
+            list<string> references = map "cid:t@x", xrange(count);
+            hash<auto> result = decodeReferences(references, (text,));
+            assertEq((map "texte é", references), result.values, count + " references: values");
+            assertEq(1, result.decoded, count + " references: decoded parts");
+        }
+
+        # the spelling of a reference has no effect: cid: URIs, Content-Location labels, relative and absolute
+        hash<auto> result = decodeReferences(("cid:t@x", "CID:t%40x", "note.txt", "thismessage:/note.txt"), (text,));
+        assertEq(("texte é", "texte é", "texte é", "texte é"), result.values);
+        assertEq(1, result.decoded, "spellings of one part");
+        # a part without a Content-ID is known only by its Content-Location
+        hash<auto> located = text + {"headers": text.headers - "Content-ID"};
+        result = decodeReferences(("note.txt", "thismessage:/note.txt", "./note.txt"), (located,));
+        assertEq(("texte é", "texte é", "texte é"), result.values);
+        assertEq(1, result.decoded, "spellings of one location");
+
+        # parts are never taken for each other, even when their content is equal or their names look alike
+        result = decodeReferences(("cid:t@x", "cid:u@x"),
+            (text, {"headers": {"Content-Type": "text/plain; charset=utf-8", "Content-ID": "<u@x>"},
+            "body": "texte é"}));
+        assertEq(("texte é", "texte é"), result.values);
+        assertEq(2, result.decoded, "two parts with equal content");
+        list<hash<auto>> alike = (
+            {"headers": {"Content-Type": "text/plain; charset=utf-8", "Content-ID": "<part:0>"}, "body": "id"},
+            {"headers": {"Content-Type": "text/plain; charset=utf-8", "Content-Location": "a"}, "body": "first"},
+            {"headers": {"Content-Type": "text/plain; charset=utf-8", "Content-Location": "b"}, "body": "second"},
+        );
+        result = decodeReferences(("cid:part:0", "a", "b", "a"), alike);
+        assertEq(("id", "first", "second", "first"), result.values);
+        assertEq(3, result.decoded, "parts with and without a Content-ID");
+
+        # binary and empty parts
+        result = decodeReferences(("cid:p@x", "cid:p@x", "cid:e@x", "cid:e@x"),
+            ({"headers": {"Content-Type": "image/png", "Content-ID": "<p@x>"}, "body": "PNG"},
+            {"headers": {"Content-Type": "text/plain; charset=utf-8", "Content-ID": "<e@x>"}, "body": ""}));
+        assertEq((binary("PNG"), binary("PNG"), "", ""), result.values);
+        assertEq(2, result.decoded, "binary and empty parts");
+
+        # a receiver that changes one of the values does not change the others
+        list<auto> values = decodeReferences(("cid:t@x", "cid:t@x"), (text,)).values;
+        values[0] += " changed";
+        assertEq(("texte é changed", "texte é"), values);
+        values = decodeReferences(("cid:p@x", "cid:p@x"),
+            ({"headers": {"Content-Type": "image/png", "Content-ID": "<p@x>"}, "body": "PNG"},)).values;
+        values[0] += binary("!");
+        assertEq((binary("PNG!"), binary("PNG")), values);
+
+        # every reference is checked: an unresolvable one after a resolved one names its own value
+        assertThrows("SOAP-DESERIALIZATION-ERROR", "cid:missing@x.*names no part of the message", \decodeReferences(),
+            (("cid:t@x", "cid:missing@x"), (text,)));
     }
 
     unresolved() {
