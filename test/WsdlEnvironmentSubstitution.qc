@@ -315,6 +315,14 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
                 foreach string n in ("schema-import-0", "schema-import-1", "schema-import-2", "schema-import-5",
                     "nested-0", "import-1") {
                     string key = f + ", " + n + ": " + k;
+                    # a document from a server, as the nested one always is, may not name a local file; a path without
+                    # a scheme is one on the server
+                    if (k =~ /^fetched/ || n == "nested-0") {
+                        if (r{key} =~ /^WSDL-LOCATION-ERROR: /) {
+                            assertRegex("a reference in a document names a local file, ", r{key}, key);
+                            continue;
+                        }
+                    }
                     assertGe(0, r{key}.find("$QORE_TEST_WSDL_NAME"), key + ": as written: " + r{key});
                 }
             }
@@ -380,7 +388,11 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         hash<auto> rows = parse_json(runChild(code, connectionEnvironment()));
         hash<auto> r = map {refs[$#]: rows{string($#)}}, refs;
         assertEq(("loaded", "loaded"), rows.caller, "the caller's own location with a connection is expanded");
-        assertEq(("loaded", "loaded"), remove r{"conn://fs/planted-name/own.xsd"}, "a reference without a variable");
+        # a document may not name a connection that it was not read through
+        foreach string rv in (remove r{"conn://fs/planted-name/own.xsd"}) {
+            assertRegex("^WSDL-LOCATION-ERROR: a reference in a document names a connection, ", rv,
+                "a reference without a variable");
+        }
         foreach string rv in (remove r{"rest://127.0.0.1:1/$metadata"}) {
             assertRegex("^HTTPCLIENT-", rv, "nothing expands the path of this location, so it is used");
         }
@@ -392,7 +404,9 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         assertEq(13, r.size());
         foreach hash<auto> i in (r.pairIterator()) {
             foreach string rv in (i.value) {
-                assertRegex("^WSDL-LOCATION-ERROR: the reference .* in a document "
+                # a document may not name a connection that it was not read through, whatever its path has
+                assertRegex(i.key =~ /^conn/ ? "^WSDL-LOCATION-ERROR: a reference in a document names a connection, "
+                    : "^WSDL-LOCATION-ERROR: the reference .* in a document "
                     + (i.key =~ /\}$/ ? "has location options" : "names an environment variable"), rv, i.key);
                 assertEq(-1, rv.find("planted"), i.key + ": no value: " + rv);
             }
@@ -459,8 +473,14 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             Program p = loader(who);
             foreach string call in ("load_sync", "load_async") {
                 foreach string name in (names) {
-                    assertEq("loaded", p.callFunction(call, sprintf("http://127.0.0.1:%d/%d.wsdl", port, $#)),
-                        sprintf("%s, %s(): %s", who, call, name));
+                    string rv = p.callFunction(call, sprintf("http://127.0.0.1:%d/%d.wsdl", port, $#));
+                    string label = sprintf("%s, %s(): %s", who, call, name);
+                    if (name == "import, file URI") {
+                        # a document from a server may not name a local file
+                        assertRegex("^WSDL-LOCATION-ERROR: a reference in a document names a local file, ", rv, label);
+                    } else {
+                        assertEq("loaded", rv, label);
+                    }
                 }
             }
         }
@@ -1084,9 +1104,9 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
     otherHandlerTest() {
         writeConnections();
         # a document in a place of its own that references one below the location of the caller
-        writeDocument("m/mid.xsd", schema("urn:mid", '<xsd:import namespace="urn:own" '
+        writeDocument("h/m/mid.xsd", schema("urn:mid", '<xsd:import namespace="urn:own" '
             'schemaLocation="x-test://h/$QORE_TEST_WSDL_NAME/own.xsd"/>'));
-        writeDocument("m/mid.wsdl", '<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:mid">'
+        writeDocument("h/m/mid.wsdl", '<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:mid">'
             '<import namespace="urn:part" location="x-test://h/$QORE_TEST_WSDL_NAME/part.wsdl"/></definitions>');
         # names of directories, and the two locations of the caller
         foreach string name in (("$QORE_TEST_WSDL_NAME", "${QORE_TEST_WSDL_NAME}", "planted-name")) {
@@ -1099,9 +1119,9 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             writeDocument("h/" + name + "/import.wsdl",
                 wsdl("", '<import namespace="urn:part" location="part.wsdl"/>'));
             writeDocument("h/" + name + "/import-nested.wsdl",
-                wsdl("", '<import namespace="urn:mid" location="x-test://m/mid.wsdl"/>'));
+                wsdl("", '<import namespace="urn:mid" location="x-test://h/m/mid.wsdl"/>'));
             writeDocument("h/" + name + "/nested.wsdl",
-                wsdl('<xsd:import namespace="urn:mid" schemaLocation="x-test://m/mid.xsd"/>'));
+                wsdl('<xsd:import namespace="urn:mid" schemaLocation="x-test://h/m/mid.xsd"/>'));
             writeDocument("h/" + name + "/own.xsd", schema("urn:own", sprintf('<xsd:element name="%s" '
                 'type="xsd:string"/>', name =~ /^\$/ ? "written" : "expanded")));
             foreach hash<auto> i in ({
@@ -1338,7 +1358,15 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         assertEq(3, r.size());
         foreach hash<auto> i in (r.pairIterator()) {
             string want = i.key =~ /^conn/ ? "expanded" : "written";
-            assertEq(want, i.value.file, i.key + ", document in a file");
+            if (i.key =~ /^conn/) {
+                # a document in a local file may not name a connection
+                assertRegex("^WSDL-LOCATION-ERROR: a reference in a document names a connection, ", i.value.file,
+                    i.key + ", document in a file");
+            } else {
+                # nor a location with the scheme of another handler
+                assertRegex("^WSDL-LOCATION-ERROR: a reference in a document has a scheme that is not one of a "
+                    "network address, ", i.value.file, i.key + ", document in a file");
+            }
             assertEq("other", i.value.replaced, i.key + ", member without a variable");
             assertEq("other", i.value.dir, i.key + ", directory without a variable");
             foreach string location in (("own.xsd", i.key + "/own.xsd")) {

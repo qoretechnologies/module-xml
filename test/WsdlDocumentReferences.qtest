@@ -1,0 +1,499 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+/*  WsdlDocumentReferences.qtest Copyright 2026 Qore Technologies, s.r.o.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+    DEALINGS IN THE SOFTWARE.
+*/
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires FsUtil
+%requires json
+
+%exec-class WsdlDocumentReferencesTest
+
+#! which places a reference in a WSDL or XSD document may lead to, by the place that the document was read from
+/** The documents are loaded in a process of its own, as the connections come from its environment.
+*/
+class WsdlDocumentReferencesTest inherits QUnit::Test {
+    private {
+        # the kinds of the reference; "@F@" in a reference is the name of the file of the kind
+        const Kinds = {
+            "import": "own.xsd",
+            "include": "part.xsd",
+            "WSDL import": "own.wsdl",
+        };
+
+        const FileError = "^WSDL-LOCATION-ERROR: a reference in a document names a local file, ";
+        const ConnError = "^WSDL-LOCATION-ERROR: a reference in a document names a connection, ";
+        const PathError = "^WSDL-LOCATION-ERROR: a reference in a document that was read through a connection has a "
+            "path ";
+        const SchemeError = "^WSDL-LOCATION-ERROR: a reference in a document has a scheme that is not one of a network "
+            "address, ";
+        const ObjectPathError = "^WSDL-LOCATION-ERROR: a reference in a document has a path that can lead out of the "
+            "place ";
+        # refused before this check, or by the server or the client
+        const AnyError = "^[A-Z0-9-]+: ";
+
+        # the handler of two schemes that the program registers; a location is "<object>:<path>" or "<object>/<path>",
+        # and all objects have the same files
+        const HandlerCode = "%requires FileLocationHandler\n"
+            "class TestHandler inherits AbstractFileLocationHandler {\n"
+            "    private string getTextFileImpl(string scheme, string location, *hash<auto> opts) {\n"
+            "        return ReadOnlyFile::readTextFile(ENV.QORE_TEST_WSDL_DIR + '/' "
+            "+ (location =~ x/^(?:.*:|[^\\/]*\\/)(.*)$/)[0]);\n    }\n"
+            "    private binary getBinaryFileImpl(string scheme, string location, *hash<auto> opts) {\n"
+            "        return binary(getTextFileImpl(scheme, location, opts));\n    }\n"
+            "    private Qore::AbstractPollOperation getIoPollerForLocationImpl(string scheme, string location, "
+            "*hash<auto> opts) {\n        return new ImmediateDataPollOperation("
+            "getTextFileImpl(scheme, location, opts));\n    }\n" + (foldl $1 + $2, (map sprintf(
+                "    private %s(string scheme, string location, %s*hash<auto> opts) "
+                "{\n        throw 'UNIMPLEMENTED';\n    }\n", $1.key, $1.value), {
+                "Qore::StreamReader getStreamReaderImpl": "",
+                "Qore::InputStream getBinaryStreamImpl": "",
+                "writeFileImpl": "data contents, ",
+                "OutputStreamWrapper getOutputStreamImpl": "",
+            }.pairIterator())) + (foldl $1 + $2, (map sprintf("    private hash<string, hash<FileHandlerOptionInfo>> "
+                "get%sOptionsImpl() {\n        return {};\n    }\n", $1), ("Read", "Write"))) + "}\n"
+            "map FileLocationHandler::registerHandler($1, new TestHandler()), ('xobj', 'yobj');\n";
+
+        # loads the documents of the list in a file and prints the results
+        const ChildCode = "%requires WSDL\n%requires json\n" + HandlerCode +
+            "string sub result(string kind, code<object()> get) {\n    try {\n        object o = get();\n"
+            "        if (kind == 'WSDL import') { return 'loaded'; }\n"
+            "        return o.getElementNames(kind == 'include' ? 'urn:x' : 'urn:own').join(',');\n"
+            "    } catch (hash<ExceptionInfo> ex) {\n        return ex.err + ': ' + ex.desc;\n    }\n}\n"
+            "hash<auto> rv();\n"
+            "foreach hash<auto> i in (parse_json(ReadOnlyFile::readTextFile(ENV.QORE_TEST_WSDL_DIR + '/rows'))) {\n"
+            "    if (i.text) {\n"
+            "        rv{i.key} = {'text': result(i.kind, object sub () { return new WebService(i.text, i.opts); })};\n"
+            "        continue;\n    }\n"
+            "    rv{i.key}.blocking = result(i.kind, object sub () { return WSDLLib::getWebServiceFromUrl(i.url); });\n"
+            "    rv{i.key}.polled = result(i.kind, object sub () {\n        WsdlPollOperation op(i.url);\n"
+            "        while (*hash<SocketPollInfo> info = op.continuePoll()) { Socket::poll((info,), 30s); }\n"
+            "        return op.getOutput();\n    });\n}\nprintf('%s', make_json(rv));\n";
+    }
+
+    private {
+        TmpDir tmp;
+        Socket listener();
+        Counter server_done(1);
+        string url;
+        # the number of documents written by check()
+        int documents = 0;
+    }
+
+    constructor() : QUnit::Test("WsdlDocumentReferences", "1.0") {
+        addTestCase("documents read through a connection", \connectionTest());
+        addTestCase("documents read from a server", \serverTest());
+        addTestCase("documents read through a registered handler", \handlerTest());
+        addTestCase("documents read from a file", \fileTest());
+        addTestCase("documents given as text", \textTest());
+        addTestCase("documents below other documents", \nestedTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        tmp = new TmpDir();
+        foreach string dir in ("", "a/", "a/b/", "a/b/sub/", "%2e%2e/", "a/b/x?/", "a/b/c%3ad/") {
+            string name = dir == "" ? "top" : (dir == "a/" ? "a" : (dir == "a/b/" ? "b" : "other"));
+            write(dir + "own.xsd", schema("urn:own", sprintf('<xsd:element name="%s" type="xsd:string"/>', name)));
+            write(dir + "part.xsd", schema("urn:x", sprintf('<xsd:element name="%s" type="xsd:string"/>', name)));
+            write(dir + "own.wsdl", '<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" targetNamespace="urn:own">'
+                '<message name="' + name + '"/></definitions>');
+        }
+        listener.bindINET("127.0.0.1", "0", True);
+        listener.listen();
+        url = sprintf("http://127.0.0.1:%d", listener.getSocketInfo().port);
+        write("Connections.qm", "%modern\n%requires ConnectionProvider\n"
+            "module Connections { version = '1.0'; desc = 'test'; author = 'test'; url = 'http://test'; }\n"
+            "public ConnectionProvider::AbstractConnection sub get_mod_connection(string name) {\n"
+            "    *ConnectionProvider::AbstractConnection rv = get_mod_connections(){name};\n"
+            "    if (!rv) { throw 'CONNECTION-ERROR', name; }\n    return rv;\n}\n"
+            "public *hash<string, ConnectionProvider::AbstractConnection> sub get_mod_connections() {\n"
+            "    hash<string, ConnectionProvider::AbstractConnection> rv();\n"
+            "    foreach string name in ('fs', 'fs2') { rv{name} = new FilesystemConnection({'name': name, "
+            "'desc': 'test', 'url': 'file://' + ENV.QORE_TEST_WSDL_DIR, 'opts': {}}); }\n"
+            "    foreach string name in ('web', 'web2') { rv{name} = new HttpConnection({'name': name, "
+            "'desc': 'test', 'url': '" + url + "', 'opts': {}}); }\n    return rv;\n}\n");
+        background serve();
+    }
+
+    globalTearDown() {
+        # the server ends with this request
+        HTTPClient hc({"url": url, "timeout": 10s});
+        try {
+            hc.get("/stop");
+        } catch (hash<ExceptionInfo> ex) {
+            # a server that could not be started has nothing to stop
+        }
+        assertEq(0, server_done.waitForZero(30s), "the server ended");
+    }
+
+    connectionTest() {
+        check("conn://fs/a/b", {
+            "@F@": "b",
+            "./@F@": "b",
+            "sub/@F@": "other",
+            # ".." is removed from the address first; it cannot lead above the connection
+            "../@F@": "a",
+            "../../../../@F@": "top",
+            "/@F@": "top",
+            "/a/@F@": "a",
+            # the same connection by its name
+            "//fs/a/@F@": "a",
+            "conn://fs/a/@F@": "a",
+            "connection://fs/a/@F@": "a",
+            # another one, also one for the same directory
+            "//fs2/a/@F@": ConnError,
+            "conn://fs2/a/@F@": ConnError,
+            "CONN://fs2/a/@F@": ConnError,
+            "connection://web/@F@": ConnError,
+            # paths that the connection could read in another way than the address says
+            "%2e%2e/@F@": PathError,
+            "%2E./@F@": PathError,
+            "..%2f@F@": PathError,
+            "..%2F..%2F@F@": PathError,
+            "..%5c@F@": PathError,
+            "%252e%252e/@F@": PathError,
+            "/.//@F@": PathError,
+            "x?/../@F@": PathError,
+            "..\\@F@": AnyError,
+            "conn://fs/a/b/..\\@F@": PathError,
+            "conn://fs/a\\..\\@F@": PathError,
+            # other places
+            url + "/a/@F@": "a",
+            "file://" + tmp.path + "/a/@F@": FileError,
+            "FILE://" + tmp.path + "/a/@F@": FileError,
+            "file:" + tmp.path + "/a/@F@": FileError,
+            "file://a/@F@": FileError,
+            "xobj://fs/a/@F@": SchemeError,
+            "xobj://fs:a/@F@": SchemeError,
+            # a colon has no meaning in the path of a connection
+            "c%3ad/@F@": "other",
+        });
+        # an HTTP connection gives the address on the server, where the relative references go on
+        check("conn://web/a/b", {
+            "@F@": "b",
+            "../@F@": "a",
+            "/@F@": "top",
+            "conn://web2/a/@F@": ConnError,
+            "conn://fs/a/@F@": ConnError,
+            "xobj://web/a/@F@": SchemeError,
+            "file://" + tmp.path + "/a/@F@": FileError,
+        });
+    }
+
+    serverTest() {
+        check(url + "/a/b", {
+            "@F@": "b",
+            "../@F@": "a",
+            "/@F@": "top",
+            replace(url, "http:", "") + "/a/@F@": "a",
+            url + "/a/@F@": "a",
+            "/to?/a/@F@": "a",
+            "/to?file://" + tmp.path + "/a/@F@": AnyError,
+            "/to?conn://fs/a/@F@": AnyError,
+            "file://" + tmp.path + "/a/@F@": FileError,
+            "FILE://localhost" + tmp.path + "/a/@F@": FileError,
+            "file:" + tmp.path + "/a/@F@": FileError,
+            "file://a/@F@": FileError,
+            # without "//" this is the path of a file
+            "rest:a/@F@": FileError,
+            "a-b://a/@F@": AnyError,
+            "conn://fs/a/@F@": ConnError,
+            "connection://fs/a/@F@": ConnError,
+            "conn://web/a/@F@": ConnError,
+            "xobj://one:a/@F@": SchemeError,
+            "xobj://one/a/@F@": SchemeError,
+            "XOBJ://one/a/@F@": SchemeError,
+            "Xobj://one:a/@F@": SchemeError,
+            "xobj://" + replace(url, "http://", "") + "/a/@F@": SchemeError,
+            "/to?xobj://one/a/@F@": AnyError,
+            "data://x": AnyError,
+        });
+    }
+
+    handlerTest() {
+        hash<string, string> refs = {
+            "xobj://one:a/@F@": "a",
+            "xobj://one/a/@F@": "a",
+            # accepted by this check, but the module FileLocationHandler takes the scheme as written
+            "XOBJ://one/a/@F@": "^LOCATION-ERROR: unknown location scheme",
+            # another object, also one whose name begins with this one's
+            "xobj://two:a/@F@": SchemeError,
+            "xobj://two/a/@F@": SchemeError,
+            "xobj://one:two:a/@F@": SchemeError,
+            "xobj://two:one:a/@F@": SchemeError,
+            "xobj://one2/a/@F@": SchemeError,
+            "xobj://one:a/x:a/@F@": SchemeError,
+            "xobj://@F@": SchemeError,
+            # another scheme of the same kind
+            "yobj://one:a/@F@": SchemeError,
+            "yobj://one/a/@F@": SchemeError,
+            # paths that the handler could read in another way than the address says
+            "xobj://one:../@F@": ObjectPathError,
+            "xobj://one:a/../a/@F@": ObjectPathError,
+            "xobj://one:a/./@F@": ObjectPathError,
+            "xobj://one:/a/@F@": ObjectPathError,
+            "xobj://one:%2e%2e/@F@": ObjectPathError,
+            "xobj://one:a%2F@F@": ObjectPathError,
+            "xobj://one/a%5c@F@": ObjectPathError,
+            "xobj://one:two%3aa/@F@": ObjectPathError,
+            "xobj://one/two%253Aa/@F@": ObjectPathError,
+            "xobj://one//a/@F@": ObjectPathError,
+            # other places
+            url + "/a/@F@": "a",
+            "file://" + tmp.path + "/a/@F@": FileError,
+            "conn://fs/a/@F@": ConnError,
+            "conn://one/a/@F@": ConnError,
+        };
+        # a location that is a URI is the base of relative references
+        check("xobj://one/a/b", refs + {
+            "@F@": "b",
+            "../@F@": "a",
+            "/@F@": "top",
+            "//one/a/@F@": "a",
+            "//two/a/@F@": SchemeError,
+            "../../../../two/a/@F@": AnyError,
+        });
+        check("xobj://one:a/b", refs + {"@F@": AnyError, "../@F@": AnyError});
+        check("xobj://two:one:a/b", {
+            "xobj://two:one:a/@F@": "a",
+            "xobj://two:a/@F@": SchemeError,
+            "xobj://one:a/@F@": SchemeError,
+        });
+    }
+
+    fileTest() {
+        check(tmp.path + "/a/b", {
+            "@F@": "b",
+            "../@F@": "a",
+            tmp.path + "/@F@": "top",
+            "file://" + tmp.path + "/a/@F@": "a",
+            url + "/a/@F@": "a",
+            "conn://fs/a/@F@": ConnError,
+            "conn://web/a/@F@": ConnError,
+            "xobj://one:a/@F@": SchemeError,
+            "xobj://one/a/@F@": SchemeError,
+        });
+    }
+
+    textTest() {
+        string file = tmp.path + "/a/@F@";
+        list<hash<auto>> rows = map ("opts": $1[0], "ref": $1[1], "want": $1[2]), (
+            ({}, file, "a"),
+            ({}, "file://" + file, "a"),
+            ({}, url + "/a/@F@", "a"),
+            ({}, "conn://fs/a/@F@", ConnError),
+            ({"def_path": tmp.path + "/a"}, "@F@", "a"),
+            ({"def_path": "conn://fs/a"}, "@F@", "a"),
+            ({"def_path": "conn://fs/a"}, "b/@F@", "b"),
+            ({"def_path": "conn://fs/a"}, "conn://fs2/a/@F@", ConnError),
+            ({"def_path": "conn://fs/a"}, "%2e%2e/@F@", PathError),
+            ({"def_path": "conn://fs/a"}, "file://" + file, FileError),
+            ({"document_location": "conn://fs/a/x.wsdl"}, "../@F@", "top"),
+            ({"document_location": "conn://fs/a/x.wsdl"}, "file://" + file, FileError),
+            ({"def_path": url + "/a"}, "@F@", "a"),
+            ({"def_path": url + "/a"}, "file://" + file, FileError),
+            ({"document_location": url + "/a/x.wsdl"}, "file://" + file, FileError),
+            ({"document_location": url + "/a/x.wsdl"}, "conn://fs/a/@F@", ConnError),
+            ({}, "xobj://one:a/@F@", "a"),
+            ({}, "xobj://one/a/@F@", "a"),
+            ({"def_path": tmp.path + "/a"}, "xobj://one/a/@F@", SchemeError),
+            ({"def_path": url + "/a"}, "xobj://one/a/@F@", SchemeError),
+            ({"document_location": url + "/a/x.wsdl"}, "xobj://one:a/@F@", SchemeError),
+            ({"def_path": "xobj://one/a"}, "@F@", "a"),
+            ({"def_path": "xobj://one/a"}, "xobj://two/a/@F@", SchemeError),
+            ({"document_location": "xobj://one:a/x.wsdl"}, "xobj://one:a/b/@F@", "b"),
+            ({"document_location": "xobj://one:a/x.wsdl"}, "xobj://two:a/b/@F@", SchemeError),
+        );
+        list<hash<auto>> todo();
+        hash<string, string> want();
+        foreach hash<auto> row in (rows) {
+            foreach hash<auto> kind in (Kinds.pairIterator()) {
+                string key = sprintf("text %y, %s: %s", row.opts, kind.key, row.ref);
+                want{key} = wanted(kind.key, row.ref, row.want);
+                todo += {"key": key, "kind": kind.key, "opts": row.opts, "text": document(kind.key, row.ref)};
+            }
+        }
+        compare(todo, want);
+    }
+
+    nestedTest() {
+        # the place of the document with the reference decides, not the one of the first document
+        string bad = "file://" + tmp.path + "/a/own.xsd";
+        write("n/to-file.xsd", schema("urn:n", sprintf('<xsd:import namespace="urn:own" schemaLocation="%s"/>', bad)));
+        write("n/to-conn.xsd", schema("urn:n",
+            '<xsd:import namespace="urn:own" schemaLocation="conn://fs/a/own.xsd"/>'));
+        write("n/to-handler.xsd", schema("urn:n",
+            '<xsd:import namespace="urn:own" schemaLocation="xobj://one/a/own.xsd"/>'));
+        write("n/to-own.xsd", schema("urn:n", '<xsd:import namespace="urn:own" schemaLocation="../a/own.xsd"/>'));
+        hash<string, string> roots = {
+            "file": "file://" + tmp.path,
+            "server": url,
+            "connection": "conn://fs",
+            "handler": "xobj://one",
+        };
+        # the error for a document that names a place of the kind from another kind
+        hash<string, string> errors = {
+            "file": FileError,
+            "connection": ConnError,
+            "handler": SchemeError,
+        };
+        list<hash<auto>> todo();
+        hash<string, string> want();
+        foreach hash<auto> root in (roots.pairIterator()) {
+            foreach hash<auto> middle in (roots.pairIterator()) {
+                foreach string name in ("to-file", "to-conn", "to-handler", "to-own") {
+                    # only a document that was read from the same place may name the next one there
+                    bool refused = errors{middle.key} && root.key != middle.key;
+                    string file = sprintf("n/%s-%s-%s.wsdl", root.key, middle.key, name);
+                    write(file, wsdl(sprintf('<xsd:import namespace="urn:n" schemaLocation="%s/n/%s.xsd"/>',
+                        middle.value, name)));
+                    string key = root.value + "/" + file;
+                    todo += {"key": key, "kind": "import", "url": key};
+                    if (refused) {
+                        want{key} = errors{middle.key};
+                    } else if (name == "to-own") {
+                        want{key} = "a";
+                    } else if (name == "to-file") {
+                        want{key} = middle.key == "file" ? "a" : FileError;
+                    } else if (name == "to-handler") {
+                        want{key} = middle.key == "handler" ? "a" : SchemeError;
+                    } else {
+                        want{key} = middle.key == "connection" ? "a" : ConnError;
+                    }
+                }
+            }
+        }
+        assertEq(64, todo.size());
+        compare(todo, want);
+    }
+
+    # checks references in documents in a directory, which is given as the caller gives it
+    private check(string dir, hash<string, string> refs) {
+        list<hash<auto>> todo();
+        hash<string, string> want();
+        foreach hash<auto> i in (refs.pairIterator()) {
+            foreach hash<auto> kind in (Kinds.pairIterator()) {
+                string name = sprintf("doc-%d.wsdl", ++documents);
+                write("a/b/" + name, document(kind.key, i.key));
+                string key = sprintf("%s, %s: %s", dir, kind.key, i.key);
+                want{key} = wanted(kind.key, i.key, i.value);
+                todo += {"key": key, "kind": kind.key, "url": dir + "/" + name};
+            }
+        }
+        compare(todo, want);
+    }
+
+    # a WSDL import must have a valid URI, so a location that only its handler can read is refused before this check
+    private static string wanted(string kind, string ref, string want) {
+        return kind == "WSDL import" && ref =~ /^[xy]obj:\/\/[^\/]*:[^0-9]/i ? AnyError : want;
+    }
+
+    # loads the documents in a process of its own and compares each result
+    private compare(list<hash<auto>> todo, hash<string, string> want) {
+        write("rows", make_json(todo));
+        write("child.q", "%modern\n%prepend-module-path \"" + get_script_dir() + "../qlib\"\n" + ChildCode);
+        string out = backquote(sprintf("QORE_CONNECTION_PROVIDERS='%s/Connections.qm' QORE_TEST_WSDL_DIR='%s' "
+            "'%s' -b '%s/child.q'", tmp.path, tmp.path, QORE_ARGV[0], tmp.path));
+        hash<auto> r = parse_json(out);
+        assertEq(want.size(), r.size(), "results");
+        foreach hash<auto> row in (todo) {
+            foreach hash<auto> i in (r{row.key}.pairIterator()) {
+                string label = row.key + " (" + i.key + ")";
+                string expected = want{row.key};
+                if (expected =~ /^\^/) {
+                    assertRegex(expected, i.value, label);
+                    # the error names the kind of the reference and not the address
+                    if (expected =~ /^\^WSDL-/) {
+                        assertEq(-1, i.value.find(tmp.path), label + ": no path");
+                        assertEq(-1, i.value.find("//"), label + ": no address");
+                    }
+                } else {
+                    assertEq(row.kind == "WSDL import" ? "loaded" : expected, i.value, label);
+                }
+            }
+        }
+    }
+
+    private write(string name, string text) {
+        string path = tmp.path + "/" + name;
+        Dir d();
+        d.chdir(dirname(path));
+        d.create(0700);
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+        f.write(text);
+    }
+
+    private static string schema(string ns, string content) {
+        return '<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema" targetNamespace="' + ns + '">' + content
+            + '</xsd:schema>';
+    }
+
+    private static string wsdl(string types, string imports = "") {
+        return '<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" xmlns:tns="urn:x" targetNamespace="urn:x">'
+            + imports + '<types>' + schema("urn:x", types) + '</types><message name="M"/><portType name="P">'
+            '<operation name="op"><input message="tns:M"/></operation></portType></definitions>';
+    }
+
+    # a document with a reference of the given kind
+    private static string document(string kind, string ref) {
+        ref = replace(ref, "@F@", Kinds{kind});
+        switch (kind) {
+            case "import":
+                return wsdl('<xsd:import namespace="urn:own" schemaLocation="' + ref + '"/>');
+            case "include":
+                return wsdl('<xsd:include schemaLocation="' + ref + '"/>');
+            default:
+                return wsdl("", '<import namespace="urn:own" location="' + ref + '"/>');
+        }
+    }
+
+    # serves the files; "/to?<address>" redirects to the address
+    private serve() {
+        on_exit server_done.dec();
+        while (*Socket s = listener.accept(120s)) {
+            try {
+                hash<auto> h = s.readHTTPHeader(30s);
+                hash<auto> headers = {"Content-Type": "text/xml", "Connection": "close"};
+                string path = tmp.path + h.path;
+                if (h.path == "/stop") {
+                    s.sendHTTPResponse(200, "OK", "1.1", headers, "ok");
+                    return;
+                }
+                if (h.path =~ /^\/to\?/) {
+                    s.sendHTTPResponse(302, "Found", "1.1", headers + {"Location": h.path.substr(4)}, "moved");
+                } else if (is_file(path)) {
+                    s.sendHTTPResponse(200, "OK", "1.1", headers, ReadOnlyFile::readTextFile(path));
+                } else {
+                    s.sendHTTPResponse(404, "Not Found", "1.1", headers, "none");
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                # a client that closed its connection; the next one is served
+            }
+        }
+    }
+}

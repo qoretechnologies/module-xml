@@ -522,6 +522,16 @@ if (policy.required) {
       \c def_path option without it.  Any other variable is refused with \c WSDL-LOCATION-ERROR, also one in a location
       that is set later in the @ref WSDL::XsdSchema::document_location "XsdSchema::document_location" or
       @ref WSDL::XsdSchema::def_path "XsdSchema::def_path" member; a location without a variable can be set there
+    - <b>compatibility</b>: a reference in a document that was not read from a local file cannot name a local file, and
+      a reference in any document can name a named connection (\c "conn://name/path") only if the document was read
+      through the same connection and the path stays in the connection; a location with the scheme of another handler
+      (ex: \c "resource://service:orders.wsdl"), so with any scheme but \c http, \c https, \c ftp, \c ftps, \c sftp,
+      \c rest, \c rests and \c data, is accepted only from a document that was read from the same object with the same
+      scheme, or that the caller gave as a text without a location; other such references are refused with
+      \c WSDL-LOCATION-ERROR.  Such a document must be changed to use references relative to itself, or the caller gives
+      the referenced documents in the \c xsd_cache option, with the \c async_only option
+    - references in a document that a filesystem connection gave are resolved against the location of the connection and
+      read through the connection, not as local files; the location of such a document is the one of the connection
 
     @section wsdl_0_5_9 WSDL v0.5.9
     - environment variables in a bare or legacy WSDL file location, or in a file location given as URL parts, expand
@@ -1681,6 +1691,12 @@ const SwaDefaultBase = "thismessage:/";
 # is defined by its registered FileLocationHandler and may name a document with an opaque location
 const RfcLocationSchemes = {"file": True, "http": True, "https": True, "ftp": True};
 
+# Schemes that a reference in any document can have: they name an address of the network, or hold the data themselves.
+# A location with another scheme can name an object of the program or server that loads the document
+const DocumentReferenceSchemes = {
+    "http": True, "https": True, "ftp": True, "ftps": True, "sftp": True, "rest": True, "rests": True, "data": True,
+};
+
 # a valid absolute base used only to validate same-document and absolute references against an opaque document
 # location; neither kind of reference takes any component from this base
 const OpaqueReferenceCheckBase = "urn:wsdl:opaque-document";
@@ -2050,6 +2066,104 @@ class WsdlFileLocation {
         }
     }
 
+    # Refuses a location in a document that leads from the place where the document was read to one that only the caller
+    # may name: a local file, if the document was not read from one, a named connection, if the document was not read
+    # through the same one, and a location with any other scheme that is not one of a network address, if the document
+    # was not read from the same object with this scheme.  The location is the resolved one, so a relative reference is
+    # judged by where it leads.
+    # The errors name the kind of the reference and not the address.
+    # origin: the location of the document with the reference, or without one the directory of its references; without
+    # both, the document is a text that the caller gives
+    static checkOrigin(string location, *string origin) {
+        if (isConnection(location)) {
+            if (!origin || !sameConnection(location, origin)) {
+                throw "WSDL-LOCATION-ERROR", "a reference in a document names a connection, but the document was not "
+                    "read through this connection; other connections are accepted only in a location that the caller "
+                    "gives";
+            }
+            if (!staysInConnection(location)) {
+                throw "WSDL-LOCATION-ERROR", "a reference in a document that was read through a connection has a path "
+                    "that can lead out of the connection: a path that begins with \"/\", a \".\" or \"..\" segment, a "
+                    "backslash, or an escaped dot, slash or backslash";
+            }
+            return;
+        }
+        # FileLocationHandler takes a location without "://" after its scheme for the path of a file
+        if ((isFile(location) || location !~ /^[A-Za-z0-9_][A-Za-z0-9_+.-]*:\/\//) && origin && !isFile(origin)) {
+            throw "WSDL-LOCATION-ERROR", "a reference in a document names a local file, but the document was not read "
+                "from a local file; such a file is accepted only in a location that the caller gives";
+        }
+        # the scheme of a handler that is registered later is not known here, so it is treated like one of objects
+        *string scheme = isFile(location) ? NOTHING : getScheme(location);
+        if (!scheme || DocumentReferenceSchemes{scheme} || !origin) {
+            return;
+        }
+        hash<string, string> object = handlerObject(location);
+        if (scheme != getScheme(origin) || object.name != handlerObject(origin).name) {
+            throw "WSDL-LOCATION-ERROR", "a reference in a document has a scheme that is not one of a network address, "
+                "but the document was not read from the same place with this scheme; such a location is accepted only "
+                "in a location that the caller gives";
+        }
+        # an escaped colon could give the handler another name
+        if (!staysBelow(object.path) || object.path =~ /%(?:25)*3a/i) {
+            throw "WSDL-LOCATION-ERROR", "a reference in a document has a path that can lead out of the place that the "
+                "document was read from: a path that begins with \"/\", a \".\" or \"..\" segment, a backslash, or an "
+                "escaped dot, colon, slash or backslash";
+        }
+    }
+
+    # Returns the scheme of a location in lower case
+    private static *string getScheme(string location) {
+        *string scheme = (location =~ x/^([A-Za-z0-9_][A-Za-z0-9_+.-]*):\/\//)[0];
+        return scheme ? scheme.lwr() : NOTHING;
+    }
+
+    # Splits the location of a registered handler into the name of the object and the path in it.  The name ends at the
+    # last colon (ex: "service" in "resource://service:dir/orders.wsdl", "remote:service" in
+    # "resource://remote:service:orders.wsdl"), or without a colon at the first slash; without both, it is all of the
+    # location
+    private static hash<string, string> handlerObject(string location) {
+        string rest = location.substr(location.find("://") + 3);
+        int pos = rest.rfind(":");
+        if (pos < 0) {
+            pos = rest.find("/");
+        }
+        return pos < 0
+            ? {"name": rest, "path": ""}
+            : {"name": rest.substr(0, pos), "path": rest.substr(pos + 1)};
+    }
+
+    private static bool isConnection(string location) {
+        return location =~ /^conn(ection)?:\/\//i;
+    }
+
+    # Returns True if both locations name the same connection
+    private static bool sameConnection(string location, string origin) {
+        *string name = (location =~ x/^conn(?:ection)?:\/\/([^\/]*)/i)[0];
+        return name.val() && name == (origin =~ x/^conn(?:ection)?:\/\/([^\/]*)/i)[0];
+    }
+
+    # Returns True if the path of a connection's location cannot lead out of the connection.  A connection can use the
+    # complete text after its name as a path, so a query is checked like the path
+    private static bool staysInConnection(string location) {
+        *string path = (location =~ x/^[^:]+:\/\/[^\/]*\/(.*)$/s)[0];
+        return !path || staysBelow(path);
+    }
+
+    private static bool staysBelow(string path) {
+        return path !~ /^\/|\\|%(?:25)*(?:2e|2f|5c)/i && path !~ /(?:^|\/)\.\.?(?:[\/?#]|$)/;
+    }
+
+    # Returns the location of a document that was read: for one that a connection found in a local file, the location
+    # that was asked for, so that the references in the document go through the connection too
+    static *string effectiveLocation(hash<FileResourceInfo> info) {
+        *string location = info.effective_location;
+        if (location && isConnection(info.requested_location) && isFile(location)) {
+            location = info.requested_location;
+        }
+        return location ? documentLocation(location) : NOTHING;
+    }
+
     # Returns True if the location names a variable that is not completely in the leading path segments that it has in
     # common with the location of the caller
     private static bool namesVariableOfItsOwn(string location, string root) {
@@ -2214,8 +2328,7 @@ class WsdlResourceHelper {
 
     static hash<string, string> locations(hash<FileResourceInfo> info, string requested) {
         hash<string, string> aliases();
-        if (info.effective_location) {
-            string effective = WsdlFileLocation::documentLocation(info.effective_location);
+        if (*string effective = WsdlFileLocation::effectiveLocation(info)) {
             foreach string location in ((requested,) + (map $1.request_url, info.http.redirects ?? ())) {
                 string key = WsdlFileLocation::documentLocation(location);
                 if (key != effective) {
@@ -2776,9 +2889,8 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
                     url = def_protocol + "://" + url;
                 }
                 hash<FileResourceResult> resource = FileLocationHandler::getResourceFromLocation(url);
-                new_document_location = resource.info.effective_location;
+                new_document_location = WsdlFileLocation::effectiveLocation(resource.info);
                 if (new_document_location) {
-                    new_document_location = WsdlFileLocation::documentLocation(new_document_location);
                     new_def_path = WSDLLib::getLocationBase(new_document_location);
                 }
                 new_resource_locations = WsdlResourceHelper::locations(resource.info, url);
@@ -31423,7 +31535,7 @@ hashdecl WsdlFetchedDocument {
 
 class WsdlDocumentCatalog {
     static list<hash<WsdlDocumentInfo>> load(string source, *string location, *string base,
-            code<hash<WsdlFetchedDocument>(string, string)> fetch, hash<string, string> aliases,
+            code<hash<WsdlFetchedDocument>(string, string, *string)> fetch, hash<string, string> aliases,
             int max_documents = WsdlLoadLimitHelper::MaxDocuments,
             int max_depth = WsdlLoadLimitHelper::MaxDocumentDepth) {
         list<hash<WsdlDocumentInfo>> documents = (read(source, location, base, False),);
@@ -31454,7 +31566,8 @@ class WsdlDocumentCatalog {
                 if (exists known{identity}) {
                     index = known{identity};
                 } else {
-                    hash<WsdlFetchedDocument> fetched = fetch(resolved, edge.location);
+                    hash<WsdlFetchedDocument> fetched = fetch(resolved, edge.location,
+                        document.location ?? document.base);
                     string child_source = fetched.source;
                     child_location = fetched.location;
                     *string child_base = WSDLLib::getLocationBase(child_location);
@@ -45049,8 +45162,7 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
     private handlePollComplete() {
         hash<FileResourceResult> resource = poller.getOutput();
         string text = WsdlResourceHelper::text(resource);
-        string effective = resource.info.effective_location
-            ? WsdlFileLocation::documentLocation(resource.info.effective_location) : current_location;
+        string effective = WsdlFileLocation::effectiveLocation(resource.info) ?? current_location;
         resource_locations += WsdlResourceHelper::locations(resource.info, current_location);
         if (exists xsd_cache{effective} && xsd_cache{effective} != text) {
             throw WSDL_ERROR, sprintf("conflicting source bytes for resource %Y", effective);
@@ -46290,6 +46402,7 @@ public class XsdSchema inherits WSDL::XsdBase {
             } else if (xsd_cache && exists xsd_cache{legacy_key}) {
                 xsd = xsd_cache{legacy_key};
             } else {
+                WsdlFileLocation::checkOrigin(cache_key, location ?? getDefaultBase());
                 throw "WSDL-ASYNC-IMPORT", sprintf("missing async import %y", cache_key), cache_key;
             }
             new_def_path = WSDLLib::getLocationBase(loc);
@@ -46297,6 +46410,7 @@ public class XsdSchema inherits WSDL::XsdBase {
             xsd = call_function(try_import, schema_location);
             new_def_path = WSDLLib::getLocationBase(loc);
         } else {
+            WsdlFileLocation::checkOrigin(loc, location ?? getDefaultBase());
             # a local document that a schema document given to a method references is that method's caller's input
             if (caller_schema_input && WsdlFileLocation::isFile(loc)
                     && SandboxManager::isLentToRestricted(DOM_FILESYSTEM)) {
@@ -47392,7 +47506,7 @@ ws.setMessageLimits(<SoapMessageLimits>{"max_xml_depth": 32, "max_mime_parts": 1
         return document_nsc;
     }
 
-    private hash<WsdlFetchedDocument> fetchWsdlDependency(string location, string reference) {
+    private hash<WsdlFetchedDocument> fetchWsdlDependency(string location, string reference, *string origin) {
         string requested = WsdlFileLocation::normalize(location);
         string key = resource_locations{requested} ?? requested;
         *string root = getDocumentLocation();
@@ -47406,10 +47520,12 @@ ws.setMessageLimits(<SoapMessageLimits>{"max_xml_depth": 32, "max_mime_parts": 1
         } else if (opts.xsd_cache && exists opts.xsd_cache{requested}) {
             source = opts.xsd_cache{requested};
         } else if (opts.async_only) {
+            WsdlFileLocation::checkOrigin(key, origin);
             throw "WSDL-ASYNC-IMPORT", sprintf("missing async WSDL import %Y", key), key;
         } else if (try_import && WsdlFileLocation::isFile(location) && !WSDLLib::hasScheme(reference)) {
             source = call_function(try_import, reference);
         } else {
+            WsdlFileLocation::checkOrigin(location, origin);
             *string effective;
             hash<string, string> aliases();
             source = WsdlFileLocation::fetchReferenced(location,
