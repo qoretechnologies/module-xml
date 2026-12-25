@@ -21,6 +21,110 @@
 
 %exec-class WebContentUtilTest
 
+# gives the configured answer for a path, or a page
+class AnswerHandler inherits AbstractHttpRequestHandler {
+    public {
+        hash<string, hash<auto>> answers = {};
+        hash<auto> last_headers;
+    }
+    private {
+        Mutex m();
+        list<string> paths = ();
+    }
+
+    hash<HttpResponseInfo> handleRequest(hash<auto> cx, hash<auto> hdr, *data body) {
+        string path = "/" + ltrim(hdr.path ?? "", "/");
+        AutoLock al(m);
+        push paths, path;
+        last_headers = hdr;
+        hash<auto> answer = answers{path} ?? {"code": 200};
+        return makeResponse({"Content-Type": path =~ /xml/ ? "text/xml" : path =~ /txt/ ? "text/plain" : "text/html"}
+            + (answer.to ? {"Location": answer.to} : {}), answer.code,
+            answer.body ?? "<html><body>" + strmul("text of the page ", 10) + "</body></html>");
+    }
+
+    # returns True if a path was requested since the last call of take()
+    bool saw(string path) {
+        AutoLock al(m);
+        return inlist(path, paths);
+    }
+
+    # returns the paths that were requested since the last call
+    list<string> take() {
+        AutoLock al(m);
+        on_exit paths = ();
+        return paths;
+    }
+}
+
+# gives pages without a network; a page that is a URL is a redirect
+class PagesFetcher inherits WebFetcher {
+    private {
+        hash<auto> pages;
+    }
+
+    constructor(hash<auto> pages) : WebFetcher({"allow_private": True}) {
+        self.pages = pages;
+    }
+
+    hash<auto> get(string url, *hash<auto> headers, *hash<auto> origin_headers, *string origin_url,
+            *code<bool(string)> accept_redirect) {
+        string page = pages{url} ?? "";
+        if (page.startsWith("http")) {
+            if (!accept_redirect(page)) {
+                throw "WEB-FETCH-REDIRECT-ERROR", "refused";
+            }
+            return get(page, headers, origin_headers, origin_url, accept_redirect);
+        }
+        return {"status_code": page.val() ? 200 : 404, "headers": {"content-type": "text/html"}, "body": page,
+            "final_url": url};
+    }
+}
+
+# crawls pages without a network; the robots.txt files of the hosts "closed" are unreachable
+class PagesCrawler inherits WebCrawler {
+    public {
+        list<string> robots_read;
+    }
+    private {
+        hash<auto> robots_files;
+    }
+
+    constructor(string seed, hash<auto> opts, hash<auto> pages, hash<auto> robots_files)
+            : WebCrawler(seed, opts + {"respect_robots": False}) {
+        fetcher = new PagesFetcher(pages);
+        self.robots_files = robots_files;
+        respect_robots = True;
+        requireRobots(seed);
+    }
+
+    # returns the number and the size of the URLs that are left
+    list<int> getLinksLeft() {
+        return (num_links_left, size_links_left);
+    }
+
+    # returns the number and the size of the URLs that are left of a list, after 20 of them were queued
+    list<int> getLinksLeft(list<string> urls) {
+        queueUrls(urls, 0, scope);
+        return getLinksLeft();
+    }
+
+    # returns the number and the size of the sitemap errors that are kept
+    list<int> getSitemapErrors() {
+        return (sitemap_errors.size(), (foldl $1 + $2, (map $1.size(), keys sitemap_errors)) ?? 0);
+    }
+
+    # returns True if the calling thread holds the lock of the crawl
+    bool isLocked() {
+        return state_mutex.lockOwner();
+    }
+
+    private *RobotsTxt readRobots(string origin) {
+        robots_read = (robots_read ?? ()) + origin;
+        return origin =~ /closed/ ? RobotsTxt::fetch("http://127.0.0.1:1/", "x") : robots_files{origin};
+    }
+}
+
 #! Static HTML site handler for crawler integration test
 class StaticSiteHandler inherits AbstractHttpRequestHandler {
     public {
@@ -134,6 +238,20 @@ public class WebContentUtilTest inherits QUnit::Test {
             \testWebCrawlerMaxAttempts());
         addTestCase("WebCrawler max_attempts defaults to four times max_pages",
             \testWebCrawlerMaxAttemptsDefault());
+        addTestCase("WebCrawler max_attempts counts every request", \testWebCrawlerEveryRequest());
+        addTestCase("WebCrawler and long URLs", \testWebCrawlerUrlLength());
+        addTestCase("limits of the links of a page", \testLinkLimits());
+        addTestCase("WebCrawler and an unreachable robots.txt", \testWebCrawlerRobotsUnreachable());
+        addTestCase("WebCrawler and a robots.txt at another host", \testWebCrawlerRobotsMoved());
+        addTestCase("WebCrawler checks the robots.txt of the target of a redirect", \testWebCrawlerRobotsTarget());
+        addTestCase("WebCrawler cancel_check is asked before each request", \testWebCrawlerCancelRequests());
+        addTestCase("WebCrawler takes no more links than requests are left", \testWebCrawlerManyLinks());
+        addTestCase("WebCrawler reports sitemaps that cannot be read", \testWebCrawlerSitemapErrors());
+        addTestCase("WebCrawler gives the status codes of redirects", \testWebCrawlerRedirectCodes());
+        addTestCase("WebCrawler is destroyed after the crawl", \testWebCrawlerDestroyed());
+        addTestCase("WebCrawler page_domains", \testWebCrawlerPageDomains());
+        addTestCase("WebCrawler reports a page that is too large or not HTML", \testWebCrawlerResponseSize());
+        addTestCase("hosts and sites of URLs", \testHosts());
         addTestCase("WebCrawler max_attempts does not limit a crawl that succeeds",
             \testWebCrawlerMaxAttemptsSuccess());
         addTestCase("WebCrawler max_depth", \testWebCrawlerMaxDepth());
@@ -229,6 +347,12 @@ public class WebContentUtilTest inherits QUnit::Test {
             \testWebCrawlerRobotsDisallow());
         addTestCase("WebCrawler resolves links against the post-redirect URL",
             \testWebCrawlerRedirectBaseUrl());
+        addTestCase("WebCrawler scope is an origin and a path", \testWebCrawlerScope());
+        addTestCase("WebCrawler follows the seed on its site", \testWebCrawlerSeedRedirect());
+        addTestCase("WebCrawler reports the final URL of a page", \testWebCrawlerFinalUrl());
+        addTestCase("WebCrawler skips an invalid link", \testWebCrawlerInvalidLink());
+        addTestCase("WebFetcher follows redirects", \testWebFetcher());
+        addTestCase("SsrfFilter IPv6 address forms", \testSsrfFilterIpv6Forms());
         set_return_value(main());
     }
 
@@ -802,9 +926,12 @@ public class WebContentUtilTest inherits QUnit::Test {
     #! starts a site serving the given pages on the loopback host that the test's crawl connects to
     private hash<auto> startSite(hash<string, string> pages, *hash<string, string> redirects,
             string node = "localhost") {
+        return startHandler(new StaticSiteHandler(pages, redirects), node);
+    }
+
+    private hash<auto> startHandler(AbstractHttpRequestHandler handler, string node = "localhost") {
         Logger lg("test", LoggerLevel::getLevelInfo());
         HttpServer srv(<HttpServerOptionInfo>{"logger": lg});
-        StaticSiteHandler handler(pages, redirects);
         srv.setHandler("static", "", NOTHING, handler);
         srv.setDefaultHandler("static", handler);
         hash<auto> linfo = srv.addListener(<HttpListenerOptionInfo>{"node": node, "service": 0});
@@ -891,10 +1018,11 @@ public class WebContentUtilTest inherits QUnit::Test {
         on_exit site.server.stop();
 
         list<hash<auto>> result = WebCrawler::crawl(sprintf("http://localhost:%d/", site.port),
-            {"max_depth": 5, "max_attempts": 6, "concurrency": 4, "allow_private_ips": True});
+            {"max_depth": 5, "max_attempts": 7, "concurrency": 4, "allow_private_ips": True});
 
         assertEq(1, result.size(), "the page that exists is returned");
-        assertEq(6, requestedPaths(site.handler), "the seed and five failing links were requested, and no more");
+        assertEq(6, requestedPaths(site.handler), "robots.txt, the seed and five failing links were requested, and no "
+            "more");
     }
 
     testWebCrawlerMaxAttemptsDefault() {
@@ -906,9 +1034,817 @@ public class WebContentUtilTest inherits QUnit::Test {
         on_exit site.server.stop();
 
         WebCrawler::crawl(sprintf("http://localhost:%d/", site.port),
-            {"max_depth": 5, "max_pages": 2, "concurrency": 4, "allow_private_ips": True});
+            {"max_depth": 5, "max_pages": 6, "concurrency": 4, "allow_private_ips": True});
+        assertEq(23, requestedPaths(site.handler), "the default cap is four times max_pages, with robots.txt");
 
-        assertEq(8, requestedPaths(site.handler), "the default cap is four times max_pages");
+        site.handler.captured_headers = {};
+        WebCrawler::crawl(sprintf("http://localhost:%d/", site.port),
+            {"max_depth": 5, "max_pages": 2, "concurrency": 4, "allow_private_ips": True});
+        assertEq(19, requestedPaths(site.handler), "but at least 20");
+    }
+
+    testWebCrawlerEveryRequest() {
+        AnswerHandler handler();
+        hash<auto> site = startHandler(handler);
+        on_exit site.server.stop();
+        string url = sprintf("http://localhost:%d", site.port);
+        list<string> errors = ();
+        hash<auto> opts = {"allow_private_ips": True, "respect_robots": False, "concurrency": 1, "max_attempts": 2,
+            "error_callback": sub (string u, hash<ExceptionInfo> ex) { push errors, ex.err; }};
+
+        # an answer that asks for another try
+        handler.answers = {"/": {"code": 503}};
+        assertEq((), WebCrawler::crawl(url, opts));
+        assertEq((("/", "/"), ("WEBCRAWLER-HTTP-STATUS-ERROR",)), (handler.take(), errors));
+
+        # URLs that are left are reported
+        errors = ();
+        handler.answers = {"/": {"code": 200, "body": longBody("Home", ("a", "b", "c"))}};
+        assertEq(2, WebCrawler::crawl(url, opts).size());
+        assertEq((("/", "/a"), ("WEBCRAWLER-LIMIT-ERROR",)), (handler.take(), errors));
+        errors = ();
+        assertEq(2, WebCrawler::crawl(url, opts + {"max_pages": 2}).size());
+        assertEq((("/", "/a"), ()), (handler.take(), errors));
+
+        # redirects
+        errors = ();
+        handler.answers = {"/": {"code": 302, "to": "/a"}, "/a": {"code": 302, "to": "/b"}};
+        assertEq((), WebCrawler::crawl(url, opts));
+        assertEq((("/", "/a"), ("WEBCRAWLER-LIMIT-ERROR",)), (handler.take(), errors));
+
+        # sitemaps can use half of the requests
+        string index = "<sitemapindex>" + (foldl $1 + $2, (map sprintf("<sitemap><loc>%s/s%d.xml</loc></sitemap>", url,
+            $1), xrange(1, 20))) + "</sitemapindex>";
+        handler.answers = {"/sitemap.xml": {"code": 200, "body": index}};
+        hash<string, string> sitemap_errors = {};
+        WebCrawler::crawl(url, opts + {"use_sitemap": True, "max_attempts": 6,
+            "error_callback": sub (string u, hash<ExceptionInfo> ex) { sitemap_errors{u} = ex.err; }});
+        assertEq(("/sitemap.xml", "/s1.xml", "/s2.xml", "/"), handler.take());
+        # the first one for which no request is left is named
+        assertEq("WEBCRAWLER-LIMIT-ERROR", sitemap_errors{url + "/s3.xml"});
+        assertNothing(sitemap_errors{url + "/s4.xml"});
+
+        # they are not read after the crawl was canceled
+        int checks = 0;
+        WebCrawler::crawl(url, opts + {"use_sitemap": True, "max_attempts": 100,
+            "cancel_check": bool sub () { return ++checks > 2; }});
+        assertEq(("/sitemap.xml", "/s1.xml"), handler.take());
+    }
+
+    testWebCrawlerUrlLength() {
+        list<string> errors = ();
+        hash<auto> opts = {"allow_private_ips": True, "error_callback": sub (string u, hash<ExceptionInfo> ex) {
+            push errors, sprintf("%s %s %s", u, ex.err, ex.desc);
+        }};
+        string site = "http://www.example.com/";
+        string ok = strmul("a", WebCrawler::MaxUrlLength - site.size());
+        # the longest URL is requested; longer ones are reported once for a page
+        hash<auto> pages = {site: longBody("Home", (ok, ok + "b", ok + "c", "p")),
+            site + ok: longBody("Long", (ok + "d",)), site + ok + "b": longBody("B", ()),
+            site + "p": longBody("P", ())};
+        PagesCrawler crawler(site, opts, pages, {});
+        assertEq((site, site + ok, site + "p"), sort(map $1.url, crawler.run()));
+        assertEq((site + " WEBCRAWLER-URL-LENGTH-ERROR 2 links of the page are longer than 2048 bytes and not "
+            "requested",
+            site + ok + " WEBCRAWLER-URL-LENGTH-ERROR 1 link of the page is longer than 2048 bytes and not requested"),
+            sort(errors));
+        # long links that would not be requested anyway are no error
+        errors = ();
+        hash<auto> other_pages = {site: longBody("Home", ("http://other.example.org/?return=" + ok, ok + ".png",
+            "refused" + ok, "p")), site + "p": longBody("P", ("http://other.example.org/?return=" + ok,))};
+        crawler = new PagesCrawler(site, opts + {"url_filter": bool sub (string u) { return u !~ /refused/; }},
+            other_pages, {});
+        assertEq((site, site + "p"), sort(map $1.url, crawler.run()));
+        assertEq((), errors);
+        # nor does an error of the filter of the caller for one of them end the processing of the others
+        crawler = new PagesCrawler(site, opts + {"url_filter": bool sub (string u) {
+            if (u =~ /refused/) {
+                throw "FILTER-ERROR", "error";
+            }
+            return True;
+        }}, other_pages, {});
+        assertEq((site, site + "p"), sort(map $1.url, crawler.run()));
+        assertEq((), errors);
+        # an error of the caller's code changes nothing
+        crawler = new PagesCrawler(site, opts + {"error_callback": sub (string u, hash<ExceptionInfo> ex) {
+            throw "CALLBACK-ERROR", "error"; }}, pages, {});
+        assertEq(3, crawler.run().size());
+        # no callback
+        crawler = new PagesCrawler(site, {"allow_private_ips": True}, pages, {});
+        assertEq(3, crawler.run().size());
+
+        # the target of a redirect
+        errors = ();
+        foreach string path in ((ok, ok + "b")) {
+            pages{site} = site + path;
+            crawler = new PagesCrawler(site, opts + {"max_depth": 0}, pages, {});
+            assertEq(path == ok ? (site + ok,) : (), (map $1.url, crawler.run()));
+        }
+        assertEq((site + " WEB-FETCH-REDIRECT-ERROR refused",), errors);
+
+        # the seed
+        assertThrows("WEBCRAWLER-URL-LENGTH-ERROR", "2049 bytes", sub () { new WebCrawler(site + ok + "b", opts); });
+        assertEq(site + ok, (new PagesCrawler(site + ok, opts, pages, {})).run()[0].url);
+
+        # sitemaps
+        AnswerHandler handler();
+        hash<auto> http = startHandler(handler);
+        on_exit http.server.stop();
+        string url = sprintf("http://localhost:%d", http.port);
+        errors = ();
+        string long_path = strmul("a", WebCrawler::MaxUrlLength - url.size() - 1);
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sprintf("<sitemapindex><sitemap><loc>%s/%sb</loc></sitemap><sitemap>"
+                "<loc>%s/s1.xml</loc></sitemap></sitemapindex>", url, long_path, url)},
+            "/s1.xml": {"code": 200, "body": sprintf("<urlset><url><loc>%s/%sc</loc></url><url><loc>%s/%s</loc></url>"
+                "</urlset>", url, long_path, url, long_path)},
+        };
+        hash<auto> sitemap_opts = {"error_callback": opts.error_callback};
+        assertEq((url + "/" + long_path,), SitemapParser::fetchAndParse(url + "/sitemap.xml", sitemap_opts
+            + {"max_url_length": WebCrawler::MaxUrlLength}));
+        assertEq(("/sitemap.xml", "/s1.xml"), handler.take());
+        assertEq((url + "/s1.xml SITEMAP-URL-LENGTH-ERROR 1 URL of sitemap \"" + url
+            + "/s1.xml\" is longer than 2048 bytes and not used",
+            url + "/sitemap.xml SITEMAP-URL-LENGTH-ERROR 1 URL of sitemap \"" + url
+            + "/sitemap.xml\" is longer than 2048 bytes and not used"), errors);
+        errors = ();
+        # no limit by default: the sitemap with the long URL is requested
+        assertEq((url + "/" + long_path + "c", url + "/" + long_path),
+            SitemapParser::fetchAndParse(url + "/sitemap.xml", sitemap_opts));
+        assertEq(("/sitemap.xml", "/" + long_path + "b", "/s1.xml"), handler.take());
+        errors = ();
+        WebCrawler::crawl(url, opts + {"use_sitemap": True, "respect_robots": False});
+        assertEq(("/", "/" + long_path, "/s1.xml", "/sitemap.xml"), sort(handler.take()));
+        assertEq(2, (select errors, $1 =~ /SITEMAP-URL-LENGTH-ERROR/).size());
+        # long URLs of other sites are no error
+        errors = ();
+        string other_url = "http://other.example.org/" + long_path;
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sprintf("<sitemapindex><sitemap><loc>%s</loc></sitemap><sitemap>"
+                "<loc>%s/s1.xml</loc></sitemap></sitemapindex>", other_url, url)},
+            "/s1.xml": {"code": 200, "body": sprintf("<urlset><url><loc>%s</loc></url><url><loc>%s/p</loc></url>"
+                "</urlset>", other_url, url)},
+        };
+        handler.take();
+        WebCrawler::crawl(url, opts + {"use_sitemap": True, "respect_robots": False});
+        assertEq(("/", "/p", "/s1.xml", "/sitemap.xml"), sort(handler.take()));
+        assertEq((), (select errors, $1 =~ /LENGTH|ORIGIN/));
+        # the sitemap client reports those of pages without a filter
+        errors = ();
+        assertEq((url + "/p",), SitemapParser::fetchAndParse(url + "/sitemap.xml", sitemap_opts
+            + {"max_url_length": WebCrawler::MaxUrlLength}));
+        assertEq((url + "/s1.xml SITEMAP-URL-LENGTH-ERROR",), (map regex_extract($1, "^(\\S+ \\S+)")[0], errors));
+    }
+
+    testLinkLimits() {
+        string base = "http://www.example.com/dir/";
+        string html = "<html><head><link rel='canonical' href='c'><link rel='sitemap' href='s1'><link rel='sitemap' "
+            "href='long-s'></head><body><a href='a'>a</a><a href='long-a'>b</a><a href='b'>b</a></body></html>";
+        hash<LinkInfo> all = HtmlExtractor::extractLinks(html, base);
+        assertEq(((base + "a", base + "long-a", base + "b"), base + "c", (base + "s1", base + "long-s"), 0, False),
+            (all.hrefs, all.canonical, all.sitemaps, all.long_urls, all.truncated));
+        hash<LinkInfo> info = HtmlExtractor::extractLinks(html, base, {"max_url_length": base.size() + 2});
+        assertEq(((base + "a", base + "b"), base + "c", (base + "s1",), 2, False),
+            (info.hrefs, info.canonical, info.sitemaps, info.long_urls,
+            info.truncated));
+        info = HtmlExtractor::extractLinks(html, base, {"max_url_length": base.size()});
+        assertEq(((), NOTHING, (), 6, False), (info.hrefs, info.canonical, info.sitemaps, info.long_urls,
+            info.truncated));
+        # with a filter only the links that it accepts are counted
+        list<string> asked = ();
+        foreach bool accept in ((True, False)) {
+            info = HtmlExtractor::extractLinks(html, base, {"max_url_length": base.size() + 1,
+                "long_url_filter": bool sub (string u) { push asked, u; return accept; }});
+            assertEq(((base + "a", base + "b"), base + "c", (), accept ? 1 : 0),
+                (info.hrefs, info.canonical, info.sitemaps, info.long_urls));
+        }
+        assertEq((base + "long-a", base + "long-a"), asked);
+        # all URLs are too long: only the 3 anchors count
+        info = HtmlExtractor::extractLinks(html, base, {"max_url_length": base.size(),
+            "long_url_filter": bool sub (string u) { return True; }});
+        assertEq(((), NOTHING, (), 3), (info.hrefs, info.canonical, info.sitemaps, info.long_urls));
+        # the size of all links and sitemaps: 3 links and 2 sitemaps
+        int size = 5 * base.size() + "along-ab".size() + "s1long-s".size();
+        info = HtmlExtractor::extractLinks(html, base, {"max_total_size": size});
+        assertEq(all, info);
+        info = HtmlExtractor::extractLinks(html, base, {"max_total_size": size - 1});
+        assertEq((all.hrefs, (base + "s1",), True), (info.hrefs, info.sitemaps, info.truncated));
+        info = HtmlExtractor::extractLinks(html, base, {"max_total_size": base.size() + 1});
+        assertEq(((base + "a",), (), True), (info.hrefs, info.sitemaps, info.truncated));
+    }
+
+    testWebCrawlerRobotsUnreachable() {
+        AnswerHandler handler();
+        hash<auto> site = startHandler(handler);
+        on_exit site.server.stop();
+        string url = sprintf("http://localhost:%d", site.port);
+        hash<auto> opts = {"allow_private_ips": True};
+
+        foreach hash<auto> answer in (({"code": 500}, {"code": 503},
+                {"code": 302, "to": "http://127.0.0.1:1/robots.txt"}, {"code": 302, "to": "/robots.txt"})) {
+            handler.answers = {"/robots.txt": answer};
+            assertThrows("WEBCRAWLER-ROBOTS-ERROR", "robots.txt", \WebCrawler::crawl(), (url, opts));
+            assertEq(("/robots.txt",), handler.take());
+            RobotsTxt robots = RobotsTxt::fetch(url, "MyBot/1.0");
+            assertFalse(robots.isAllowed("/"));
+            assertTrue(robots.getError().val());
+            handler.take();
+        }
+        foreach int code in ((403, 404, 429)) {
+            handler.answers = {"/robots.txt": {"code": code}};
+            assertEq(1, WebCrawler::crawl(url, opts).size());
+            assertNothing(RobotsTxt::fetch(url, "MyBot/1.0"));
+        }
+        handler.answers = {"/robots.txt": {"code": 302, "to": "/r.txt"}, "/r.txt": {"code": 200,
+            "body": "User-agent: *\nDisallow: /a\n"}};
+        RobotsTxt robots = RobotsTxt::fetch(url, "MyBot/1.0");
+        assertEq((False, True, NOTHING), (robots.isAllowed("/a"), robots.isAllowed("/b"), robots.getError()));
+    }
+
+    testWebCrawlerRobotsMoved() {
+        AnswerHandler handler();
+        hash<auto> site = startHandler(handler, "127.0.0.1");
+        on_exit site.server.stop();
+        AnswerHandler other();
+        hash<auto> other_site = startHandler(other);
+        on_exit other_site.server.stop();
+        string url = sprintf("http://127.0.0.1:%d", site.port);
+        string other_url = sprintf("http://localhost:%d", other_site.port);
+        hash<auto> opts = {"allow_private_ips": True, "concurrency": 1, "headers": {"X-Key": "dummy"}};
+
+        handler.answers = {"/robots.txt": {"code": 301, "to": other_url + "/robots.txt"},
+            "/": {"code": 200, "body": longBody("Home", ("no", "yes"))}};
+        other.answers = {"/robots.txt": {"code": 200, "body": "User-agent: *\nDisallow: /no\n"}};
+        WebCrawler::crawl(url, opts);
+        assertEq((("/robots.txt", "/", "/yes"), ("/robots.txt",)), (handler.take(), other.take()));
+        assertNothing(other.last_headers."x-key", "the headers of the caller are not sent there");
+        assertEq("dummy", handler.last_headers."x-key");
+        # the target is checked
+        assertThrows("WEBCRAWLER-ROBOTS-ERROR", "SSRF-BLOCKED-HOSTNAME", \WebCrawler::crawl(), (url,
+            opts + {"blocked_hostnames": ("localhost",)}));
+        assertEq((), other.take());
+
+        # an answer without a body is an empty file
+        foreach int code in ((200, 202, 204)) {
+            handler.answers."/robots.txt" = {"code": code, "body": ""};
+            assertEq(3, WebCrawler::crawl(url, opts).size(), "status " + code);
+            assertNothing(RobotsTxt::fetch(url, "MyBot/1.0").getError(), "status " + code);
+        }
+    }
+
+    testWebCrawlerRobotsTarget() {
+        AnswerHandler handler();
+        hash<auto> site = startHandler(handler);
+        on_exit site.server.stop();
+        AnswerHandler other();
+        hash<auto> other_site = startHandler(other);
+        on_exit other_site.server.stop();
+        string url = sprintf("http://localhost:%d/", site.port);
+        string other_url = sprintf("http://localhost:%d/", other_site.port);
+        list<string> errors = ();
+        hash<auto> opts = {"allow_private_ips": True, "concurrency": 1,
+            "error_callback": sub (string u, hash<ExceptionInfo> ex) { push errors, ex.err; }};
+        other.answers = {"/robots.txt": {"code": 200, "body": "User-agent: *\nDisallow: /no\nCrawl-delay: 1\n"}};
+
+        # pages
+        handler.answers = {"/": {"code": 200, "body": longBody("Home", ("r1", "r2"))},
+            "/r1": {"code": 302, "to": other_url + "no"}, "/r2": {"code": 302, "to": other_url + "yes"}};
+        CrawlerScope crawler(url, opts);
+        assertEq((url, other_url + "yes"), (map $1.url, crawler.run()));
+        assertEq((("/robots.txt", "/yes"), ("WEB-FETCH-REDIRECT-ERROR",)), (other.take(), errors));
+        assertEq(0, crawler.getDelay(), "the delay of another site is not used");
+
+        # the seed
+        errors = ();
+        handler.answers = {"/": {"code": 302, "to": other_url + "no"}};
+        assertEq((), WebCrawler::crawl(url, opts));
+        assertEq((("/robots.txt",), ("WEB-FETCH-REDIRECT-ERROR",)), (other.take(), errors));
+        handler.answers = {"/": {"code": 302, "to": other_url + "yes"}};
+        crawler = new CrawlerScope(url, opts + {"url_filter": bool sub (string u) { return True; }});
+        assertEq((other_url + "yes",), (map $1.url, crawler.run()));
+        assertEq(1000, crawler.getDelay(), "but that of the new site is");
+
+        # without robots.txt files
+        other.take();
+        handler.answers = {"/": {"code": 302, "to": other_url + "no"}};
+        assertEq(1, WebCrawler::crawl(url, opts + {"respect_robots": False}).size());
+        assertEq(("/no",), other.take());
+    }
+
+    testWebCrawlerCancelRequests() {
+        AnswerHandler handler();
+        hash<auto> site = startHandler(handler);
+        on_exit site.server.stop();
+        string url = sprintf("http://localhost:%d", site.port);
+        list<string> errors = ();
+        code<hash<auto>(string)> opts = hash<auto> sub (string path) {
+            return {"allow_private_ips": True, "concurrency": 1,
+                "cancel_check": bool sub () { return handler.saw(path); },
+                "error_callback": sub (string u, hash<ExceptionInfo> ex) { push errors, ex.err; }};
+        };
+        handler.answers = {"/": {"code": 302, "to": "/a"}, "/a": {"code": 302, "to": "/b"},
+            "/robots.txt": {"code": 302, "to": "/r.txt"}, "/r.txt": {"code": 200, "body": ""}};
+        assertEq((), WebCrawler::crawl(url, opts("/a")));
+        assertEq((("/robots.txt", "/r.txt", "/", "/a"), ()), (handler.take(), errors), "page");
+        assertEq((), WebCrawler::crawl(url, opts("/robots.txt")));
+        assertEq((("/robots.txt",), ()), (handler.take(), errors), "robots.txt");
+        handler.answers."/sitemap.xml" = {"code": 200, "body": "<sitemapindex><loc>" + url
+            + "/s.xml</loc></sitemapindex>"};
+        assertEq((), WebCrawler::crawl(url, opts("/sitemap.xml") + {"use_sitemap": True}));
+        assertEq((("/robots.txt", "/r.txt", "/sitemap.xml"), ()), (handler.take(), errors), "sitemap");
+        # it is not asked again after it has returned True
+        int calls = 0;
+        assertEq((), WebCrawler::crawl(url, opts("/a") + {"cancel_check": bool sub () { return ++calls == 1; }}));
+        assertEq((1, ()), (calls, handler.take()));
+        # the links of a page
+        calls = 0;
+        handler.answers = {"/": {"code": 200, "body": longBody("Home", ("a", "b"))}};
+        assertEq(1, WebCrawler::crawl(url, opts("/") + {"url_filter": bool sub (string u) { return ++calls > 0; }})
+            .size());
+        assertEq((0, ("/robots.txt", "/")), (calls, handler.take()), "links");
+    }
+
+    testWebCrawlerManyLinks() {
+        list<string> links = map "p" + $1, xrange(3000);
+        hash<auto> pages = {"http://www.example.com/": longBody("Home", links)};
+        list<string> errors = ();
+        int calls = 0;
+        PagesCrawler crawler;
+        int locked = 0;
+        hash<auto> opts = {"allow_private_ips": True, "concurrency": 1, "max_attempts": 20,
+            "error_callback": sub (string u, hash<ExceptionInfo> ex) { push errors, u + " " + ex.err; },
+            "url_filter": bool sub (string u) {
+                ++calls;
+                if (crawler.isLocked()) {
+                    ++locked;
+                }
+                return u !~ /p[1-9]$/;
+            }};
+        crawler = new PagesCrawler("http://www.example.com/", opts, pages, {});
+        assertEq(1, crawler.run().size());
+        # one page, 19 links that are missing, and one more that is left, which is looked at again at the end; nine are
+        # refused
+        assertEq((30, 0), (calls, locked), "only the links that can be requested are looked at, without the lock");
+        assertEq((map sprintf("http://www.example.com/p%s WEBCRAWLER-HTTP-STATUS-ERROR", $1), ("0",) + (map $1,
+            xrange(10, 28))) + "http://www.example.com/ WEBCRAWLER-LIMIT-ERROR", errors);
+
+        # a URL that is refused just before its request takes no place of others
+        foreach int num in ((50, 3000)) {
+            errors = ();
+            links = (map "known" + $1, xrange(num)) + (map "new" + $1, xrange(30));
+            pages = {"http://www.example.com/": longBody("Home", links)} + (map {"http://www.example.com/new"
+                + $1: longBody($1.toString(), ())}, xrange(30));
+            # one request at a time: otherwise the order of the answers decides which page is the last one
+            hash<auto> known_opts = {"allow_private_ips": True, "concurrency": 1, "error_callback": opts.error_callback,
+                "should_fetch_callback": bool sub (string u) { return u !~ /known/; }};
+            crawler = new PagesCrawler("http://www.example.com/", known_opts + {"max_pages": 10}, pages, {});
+            assertEq(("http://www.example.com/",) + (map "http://www.example.com/new" + $1, xrange(9)),
+                sort(map $1.url, crawler.run()), num + " known links");
+            assertEq((), errors);
+            # all requests are used, and the rest is reported
+            crawler = new PagesCrawler("http://www.example.com/", known_opts + {"max_attempts": 21}, pages, {});
+            assertEq(21, crawler.run().size());
+            assertEq(("http://www.example.com/ WEBCRAWLER-LIMIT-ERROR",), errors);
+            errors = ();
+            crawler = new PagesCrawler("http://www.example.com/", known_opts + {"max_attempts": 31}, pages, {});
+            assertEq((31, ()), (crawler.run().size(), errors), "no request is left, and no URL");
+            # more than one request at a time
+            crawler = new PagesCrawler("http://www.example.com/", known_opts + {"concurrency": 8}, pages, {});
+            assertEq((31, ()), (crawler.run().size(), errors));
+            # all links are refused: each is asked about once
+            int asked = 0;
+            crawler = new PagesCrawler("http://www.example.com/", known_opts + {"max_pages": 10,
+                "should_fetch_callback": bool sub (string u) {
+                    if (u =~ /example.com\/$/) {
+                        return True;
+                    }
+                    ++asked;
+                    return False;
+                }}, pages, {});
+            assertEq((1, num + 30, ()), (crawler.run().size(), asked, errors), "all links are refused");
+        }
+
+        # the rest of the links is not kept without a limit, which is reported
+        foreach int num in ((WebCrawler::MaxLinksLeft - 100, WebCrawler::MaxLinksLeft)) {
+            errors = ();
+            pages = {"http://www.example.com/": longBody("Home", ("a",) + (map "known" + $1, xrange(100))),
+                "http://www.example.com/a": longBody("A", (map "known", xrange(num)))};
+            crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "concurrency": 1,
+                "max_attempts": 20, "error_callback": opts.error_callback,
+                "should_fetch_callback": bool sub (string u) { return u !~ /known/; }}, pages, {});
+            assertEq(2, crawler.run().size());
+            assertEq(num == WebCrawler::MaxLinksLeft ? ("http://www.example.com/ WEBCRAWLER-LIMIT-ERROR",) : (), errors);
+        }
+
+        # nor without a limit of their size: 19 links of the first page are queued and 82 left, which count with the
+        # links of the other page; links that were refused or queued do not count
+        string long_path = strmul("x", 1900);
+        int fit = WebCrawler::MaxLinksLeftSize / ("http://www.example.com/" + long_path + "/known00").size();
+        foreach int num in ((fit - 82, fit - 81)) {
+            errors = ();
+            pages = {
+                "http://www.example.com/": longBody("Home", (map sprintf("%s/refused%d", long_path, $1), xrange(5))
+                    + "a" + (map sprintf("%s/known%02d", long_path, $1), xrange(100))),
+                "http://www.example.com/a": longBody("A", (map long_path + "/known00", xrange(num))),
+            };
+            crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "concurrency": 1,
+                "max_attempts": 20, "error_callback": opts.error_callback,
+                "url_filter": bool sub (string u) { return u !~ /refused/; },
+                "should_fetch_callback": bool sub (string u) { return u !~ /known/; }}, pages, {});
+            assertEq(2, crawler.run().size());
+            assertEq(num == fit - 81 ? ("http://www.example.com/ WEBCRAWLER-LIMIT-ERROR",) : (), errors,
+                "links: " + num);
+            assertEq((0, 0), crawler.getLinksLeft());
+        }
+
+        # as many of a list are kept as there is room for, from its start; the seed is one of the 20 requests
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "max_attempts": 20}, {}, {});
+        list<string> list_urls = map sprintf("http://www.example.com/%s/%06d", long_path, $1), xrange(fit + 100);
+        int url_size = list_urls[0].size();
+        int room = WebCrawler::MaxLinksLeftSize / url_size;
+        assertEq((room, room * url_size), crawler.getLinksLeft(list_urls));
+        # there is room for one short URL
+        string short_url = "http://www.example.com/s";
+        assertTrue(WebCrawler::MaxLinksLeftSize - room * url_size >= short_url.size());
+        assertEq((room + 1, room * url_size + short_url.size()), crawler.getLinksLeft((short_url, list_urls[0])));
+        assertEq((room + 1, room * url_size + short_url.size()), crawler.getLinksLeft((list_urls[0], short_url)));
+        # the first URL of a list fills the room to the last byte
+        string last_url = "http://www.example.com/" + strmul("z", WebCrawler::MaxLinksLeftSize - room * url_size
+            - short_url.size() - "http://www.example.com/".size());
+        assertEq((room + 1, room * url_size + short_url.size()), crawler.getLinksLeft((last_url + "z", short_url)));
+        assertEq((room + 2, WebCrawler::MaxLinksLeftSize), crawler.getLinksLeft((last_url, short_url)));
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "max_attempts": 20}, {}, {});
+        list_urls = map sprintf("http://www.example.com/%06d", $1), xrange(WebCrawler::MaxLinksLeft + 100);
+        url_size = list_urls[0].size();
+        assertEq((WebCrawler::MaxLinksLeft, WebCrawler::MaxLinksLeft * url_size), crawler.getLinksLeft(list_urls));
+        # the last URL that fits is requested, and the rest is reported: 19 URLs are queued before
+        foreach int last in ((room + 18, room + 19)) {
+            errors = ();
+            list_urls = map sprintf("http://www.example.com/%s/%06d", long_path, $1), xrange(fit + 100);
+            pages = {"http://www.example.com/": longBody("Home", ()), (list_urls[last]): longBody("Last", ())};
+            crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "max_attempts": 20,
+                "error_callback": opts.error_callback,
+                "should_fetch_callback": bool sub (string u) { return pages{u}.val(); }}, pages, {});
+            crawler.getLinksLeft(list_urls);
+            assertEq(last == room + 18 ? 2 : 1, crawler.run().size());
+            assertEq(("http://www.example.com/ WEBCRAWLER-LIMIT-ERROR",), errors);
+        }
+
+        # a page with more links than are kept: the first ones are requested, and the missing ones are reported
+        string dir = "http://www.example.com/" + strmul("y", 2000) + "/";
+        errors = ();
+        string first = dir + "i.html";
+        pages = {first: longBody("Home", ("a",) + (map "a", xrange(WebCrawler::MaxLinksLeftSize / dir.size())) + "b"),
+            dir + "a": longBody("A", ()), dir + "b": longBody("B", ())};
+        crawler = new PagesCrawler(first, {"allow_private_ips": True, "error_callback": opts.error_callback}, pages,
+            {});
+        assertEq((first, dir + "a"), (map $1.url, crawler.run()));
+        assertEq((first + " WEBCRAWLER-LIMIT-ERROR",), errors);
+
+        # links that were looked at do not count any more
+        errors = ();
+        list<string> many = map "known", xrange(WebCrawler::MaxLinksLeft - 50000);
+        pages = {"http://www.example.com/": longBody("Home", ("a",) + (map "known" + $1, xrange(100))),
+            "http://www.example.com/a": longBody("A", many + "b"),
+            "http://www.example.com/b": longBody("B", ("c",) + (map "known-b" + $1, xrange(100)) + many),
+            "http://www.example.com/c": longBody("C", ("d",)), "http://www.example.com/d": longBody("D", ())};
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "concurrency": 1,
+            "max_attempts": 20, "max_depth": 9, "error_callback": opts.error_callback,
+            "should_fetch_callback": bool sub (string u) { return u !~ /known/; }}, pages, {});
+        assertEq((5, ()), (crawler.run().size(), errors));
+
+        # the links found first are requested first
+        errors = ();
+        pages = {"http://www.example.com/": longBody("Home", ("a",) + (map "known" + $1, xrange(100)) + "z"),
+            "http://www.example.com/a": longBody("A", ("later",)), "http://www.example.com/z": longBody("Z", ()),
+            "http://www.example.com/later": longBody("L", ())};
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "concurrency": 1,
+            "max_attempts": 20, "error_callback": opts.error_callback,
+            "should_fetch_callback": bool sub (string u) { return u !~ /known/; }}, pages, {});
+        assertEq((map "http://www.example.com/" + $1, ("", "a", "z", "later")), (map $1.url, crawler.run()));
+        assertEq((), errors);
+
+        # canceled while the rest of the links is looked at: no error for the links of the other page
+        pages = {"http://www.example.com/": longBody("Home", ("a",) + (map "known" + $1, xrange(100))),
+            "http://www.example.com/a": longBody("A", (map "other" + $1, xrange(100)))};
+        bool cancel = False;
+        int asked = 0;
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "concurrency": 1,
+            "max_attempts": 20, "error_callback": opts.error_callback, "cancel_check": bool sub () { return cancel; },
+            "url_filter": bool sub (string u) {
+                if (asked < 18) {
+                    return True;
+                }
+                # the time after which the crawler asks again
+                cancel = True;
+                usleep(WebCrawler::CancelSlice + 50ms);
+                return False;
+            },
+            "should_fetch_callback": bool sub (string u) {
+                if (u !~ /known/) {
+                    return True;
+                }
+                ++asked;
+                return False;
+            }}, pages, {});
+        assertEq((2, (), 18, True), (crawler.run().size(), errors, asked, cancel), "canceled");
+
+        # no URL is left if the others are refused
+        errors = ();
+        pages = {"http://www.example.com/": longBody("Home", ("p0", "p1", "x.pdf"))};
+        crawler = new PagesCrawler("http://www.example.com/", opts + {"max_attempts": 2}, pages, {});
+        crawler.run();
+        assertEq(("http://www.example.com/p0 WEBCRAWLER-HTTP-STATUS-ERROR",), errors);
+
+        # two pages that name the same link at the same time
+        errors = ();
+        pages = {"http://www.example.com/": longBody("Home", ("a", "b")), "http://www.example.com/a": longBody("A",
+            ("x",)), "http://www.example.com/b": longBody("B", ("x",))};
+        Counter both(2);
+        int timeouts = 0;
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "concurrency": 2,
+            "error_callback": opts.error_callback,
+            "url_filter": bool sub (string u) {
+                if (u =~ /x$/) {
+                    both.dec();
+                    if (both.waitForZero(20s)) {
+                        ++timeouts;
+                    }
+                }
+                return True;
+            }}, pages, {});
+        assertEq((3, 0), (crawler.run().size(), timeouts));
+        assertEq(("http://www.example.com/x WEBCRAWLER-HTTP-STATUS-ERROR",), errors, "requested once");
+
+        # a refused host is refused for each of its links
+        errors = ();
+        pages = {"http://www.example.com/": longBody("Home", ("http://b.example.com/1", "http://b.example.com/2"))};
+        crawler = new PagesCrawler("http://www.example.com/", {"allow_private_ips": True, "error_callback":
+            opts.error_callback, "page_domains": "example.com", "blocked_hostnames": ("b.example.com",)}, pages, {});
+        assertEq((1, ()), (crawler.run().size(), errors));
+        remove crawler;
+    }
+
+    testWebCrawlerSitemapErrors() {
+        AnswerHandler handler();
+        hash<auto> site = startHandler(handler);
+        on_exit site.server.stop();
+        string url = sprintf("http://localhost:%d", site.port);
+        list<string> errors = ();
+        hash<auto> opts = {"allow_private_ips": True, "respect_robots": False, "concurrency": 1, "use_sitemap": True,
+            "error_callback": sub (string u, hash<ExceptionInfo> ex) { push errors, replace(u, url, "") + " " + ex.err; }};
+        code<string(string, list<string>)> sitemap = string sub (string tag, list<string> urls) {
+            return "<" + tag + ">" + (foldl $1 + $2, (map "<x><loc>" + $1 + "</loc></x>", urls)) + "</" + tag + ">";
+        };
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sitemap("sitemapindex", (url + "/s1.xml", "http://127.0.0.1:1/s.xml",
+                url + "/s2.xml", url + "/s3.xml"))},
+            "/s1.xml": {"code": 500},
+            "/s2.xml": {"code": 200, "body": "no XML"},
+            "/s3.xml": {"code": 200, "body": sitemap("urlset", (url + "/p",))},
+        };
+        # an entry that is not requested is reported with the URL of the index
+        list<string> expected = ("/s1.xml SITEMAP-HTTP-STATUS-ERROR", "/s2.xml XMLDOC-CONSTRUCTOR-ERROR",
+            "/sitemap.xml SITEMAP-ORIGIN-ERROR");
+        assertEq((url + "/", url + "/p"), (map $1.url, WebCrawler::crawl(url, opts)));
+        assertEq(expected, errors);
+        # an error of the caller's code changes nothing
+        errors = ();
+        assertEq(2, WebCrawler::crawl(url, opts + {"error_callback": sub (string u, hash<ExceptionInfo> ex) {
+            push errors, replace(u, url, "") + " " + ex.err;
+            throw "CALLBACK-ERROR", "error";
+        }}).size());
+        assertEq(expected, errors);
+        # once if the sitemap is read again as the seed is redirected
+        errors = ();
+        hash<auto> old = startSite({}, {"": url + "/"});
+        on_exit old.server.stop();
+        WebCrawler::crawl(sprintf("http://localhost:%d", old.port), opts + {"sitemap_url": url + "/sitemap.xml",
+            "url_filter": bool sub (string u) { return True; }});
+        assertEq(expected, errors);
+        # more levels than are read
+        errors = ();
+        handler.answers = map {sprintf("/i%d.xml", $1): {"code": 200, "body": sitemap("sitemapindex",
+            (sprintf("%s/i%d.xml", url, $1 + 1),))}}, xrange(6);
+        WebCrawler::crawl(url, opts + {"sitemap_url": url + "/i0.xml"});
+        assertEq(("/i3.xml SITEMAP-DEPTH-ERROR",), errors);
+
+        # entries that are not requested are reported once for each index and kind of error, and are not kept
+        list<string> descs = ();
+        hash<auto> many_opts = opts + {"error_callback": sub (string u, hash<ExceptionInfo> ex) {
+            push descs, sprintf("%s %s %s", replace(u, url, ""), ex.err, replace(ex.desc, url, ""));
+        }};
+        code<list<string>(string, int)> foreign = list<string> sub (string name, int num) {
+            return map sprintf("http://127.0.0.1:1/%s%d.xml", name, $1), xrange(num);
+        };
+        list<string> index_urls = (url + "/i1.xml", url + "/i2.xml", url + "/i3.xml");
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sitemap("sitemapindex", index_urls)},
+            "/i1.xml": {"code": 200, "body": sitemap("sitemapindex", foreign("a", 500) + foreign("a", 1))},
+            "/i2.xml": {"code": 200, "body": sitemap("sitemapindex", foreign("b", 300) + "http://[::1/x"
+                + (url + "/s3.xml"))},
+            "/i3.xml": {"code": 200, "body": sitemap("sitemapindex", foreign("c", 1))},
+            "/s3.xml": {"code": 200, "body": sitemap("urlset", (url + "/p",))},
+        };
+        PagesCrawler crawler(url + "/", many_opts, {(url + "/"): longBody("Home", ()), (url + "/p"): longBody("P", ())},
+            {});
+        assertEq(2, crawler.run().size());
+        assertEq((
+            "/i1.xml SITEMAP-ORIGIN-ERROR 501 entries of sitemap \"/i1.xml\" are not read; the first error: sitemap "
+            "\"http://127.0.0.1:1/a0.xml\" is not read, as it has another origin",
+            "/i2.xml SITEMAP-ORIGIN-ERROR 301 entries of sitemap \"/i2.xml\" are not read; the first error: sitemap "
+            "\"http://127.0.0.1:1/b0.xml\" is not read, as it has another origin",
+            "/i3.xml SITEMAP-ORIGIN-ERROR 1 entry of sitemap \"/i3.xml\" is not read; the first error: sitemap "
+            "\"http://127.0.0.1:1/c0.xml\" is not read, as it has another origin"), descs);
+        assertEq((3, 3 * ("SITEMAP-ORIGIN-ERROR " + index_urls[0]).size()), crawler.getSitemapErrors());
+
+        # hosts that are refused before the request, together with other errors of the same index
+        descs = ();
+        handler.take();
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sitemap("sitemapindex", ("http://a.example.org/1.xml",
+                "http://127.0.0.1:1/x.xml", "http://b.example.org/2.xml", url + "/s3.xml"))},
+            "/s3.xml": {"code": 200, "body": sitemap("urlset", (url + "/p",))},
+        };
+        hash<auto> client_opts = {"error_callback": many_opts.error_callback,
+            "allowed_origins": ("http://a.example.org", "http://b.example.org"),
+            "blocked_hostnames": ("a.example.org", "b.example.org")};
+        assertEq((url + "/p",), SitemapParser::fetchAndParse(url + "/sitemap.xml", client_opts));
+        assertEq(("/sitemap.xml SSRF-BLOCKED-HOSTNAME 2", "/sitemap.xml SITEMAP-ORIGIN-ERROR 1"),
+            (map regex_extract($1, "^(\\S+ \\S+ \\d+)")[0], descs));
+        assertEq(("/sitemap.xml", "/s3.xml"), handler.take());
+
+        # the entries of all index files count
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sitemap("sitemapindex", index_urls + (url + "/s3.xml"))},
+            "/i1.xml": {"code": 200, "body": sitemap("sitemapindex", foreign("a", 5))},
+            "/i2.xml": {"code": 200, "body": sitemap("sitemapindex", (url + "/s4.xml",) + foreign("b", 3))},
+            "/i3.xml": {"code": 200, "body": sitemap("sitemapindex", (url + "/s3.xml",))},
+            "/s3.xml": {"code": 200, "body": sitemap("urlset", (url + "/p",))},
+            "/s4.xml": {"code": 200, "body": sitemap("urlset", (url + "/q",))},
+        };
+        list<string> all_paths = ("/sitemap.xml", "/i1.xml", "/i2.xml", "/s4.xml", "/i3.xml", "/s3.xml");
+        # 4 entries of the first file, and 5, 4 and 1 of the others
+        hash<auto> limits = {14: "", 13: "/sitemap.xml", 12: "/i3.xml", 8: "/i2.xml", 7: "/i2.xml"};
+        foreach hash<auto> i in (limits.pairIterator()) {
+            descs = ();
+            int max_urls = i.key.toInt();
+            list<string> found = SitemapParser::fetchAndParse(url + "/sitemap.xml", {"max_urls": max_urls,
+                "error_callback": many_opts.error_callback});
+            list<string> limit_errors = map regex_extract($1, "^(\\S+)")[0], descs, $1 =~ / SITEMAP-LIMIT-ERROR /;
+            assertEq(i.value ? (i.value,) : (), limit_errors, "limit: " + max_urls);
+            assertEq(max_urls >= 13 ? all_paths : max_urls == 12 ? all_paths[0..4] : max_urls == 8 ? all_paths[0..3]
+                : all_paths[0..2], handler.take(), "limit: " + max_urls);
+            assertEq(max_urls >= 13 ? (url + "/q", url + "/p") : max_urls >= 8 ? (url + "/q",) : (), found);
+        }
+
+        # a site without a sitemap is no error, unless the caller names it
+        errors = ();
+        foreach int code in ((410, 404)) {
+            handler.answers = {"/sitemap.xml": {"code": code}};
+            WebCrawler::crawl(url, opts);
+            assertEq((), errors, "status " + code);
+        }
+        # any other status is, as the site can have one
+        foreach int code in ((401, 403, 429)) {
+            handler.answers = {"/sitemap.xml": {"code": code}};
+            WebCrawler::crawl(url, opts);
+            assertEq(("/sitemap.xml SITEMAP-HTTP-STATUS-ERROR",), errors, "status " + code);
+            errors = ();
+        }
+        handler.answers = {"/sitemap.xml": {"code": 404}};
+        WebCrawler::crawl(url, opts + {"sitemap_url": url + "/sitemap.xml"});
+        handler.answers = {"/sitemap.xml": {"code": 500}};
+        WebCrawler::crawl(url, opts);
+        assertEq(("/sitemap.xml SITEMAP-HTTP-STATUS-ERROR", "/sitemap.xml SITEMAP-HTTP-STATUS-ERROR"), errors);
+    }
+
+    testWebCrawlerRedirectCodes() {
+        AnswerHandler handler();
+        hash<auto> site = startHandler(handler);
+        on_exit site.server.stop();
+        string url = sprintf("http://localhost:%d/", site.port);
+        handler.answers = {"/": {"code": 200, "body": longBody("Home", ("r1",))}, "/r1": {"code": 301, "to": "/r2"},
+            "/r2": {"code": 303, "to": "/login"}};
+        list<hash<auto>> pages = ();
+        hash<auto> opts = {"allow_private_ips": True, "respect_robots": False};
+        list<hash<auto>> result = WebCrawler::crawl(url, opts);
+        WebCrawler::crawl(url, opts + {"page_callback": *hash<auto> sub (hash<auto> page) { push pages, page; }});
+        foreach list<hash<auto>> l in ((result, pages)) {
+            assertEq((url, url + "login"), (map $1.url, l));
+            assertFalse(l[0].hasKey("redirect_codes"));
+            assertEq((url + "r1", (301, 303)), (l[1].requested_url, l[1].redirect_codes));
+        }
+    }
+
+    testWebCrawlerDestroyed() {
+        hash<auto> site = startSite({"index.html": longBody("Home", ("a.html",)), "a.html": longBody("A", ()),
+            "sitemap.xml": "<urlset/>"});
+        on_exit site.server.stop();
+        Counter alive(1);
+        DestroyedCrawler crawler(sprintf("http://localhost:%d", site.port), {"allow_private_ips": True,
+            "use_sitemap": True, "cancel_check": bool sub () { return False; }}, alive);
+        assertEq(2, crawler.run().size());
+        remove crawler;
+        assertEq(0, alive.waitForZero(20s), "nothing refers to the crawler");
+    }
+
+    testWebCrawlerPageDomains() {
+        hash<auto> pages = {
+            "http://www.example.com/": longBody("Home", ("http://docs.example.net/", "https://example.net/x",
+                "http://notexample.net/", "http://example.net:8080/", "http://example.net.example.org/",
+                "http://closed.example.net/", "http://docs.example.net/no", "http://docs.example.net/r",
+                "http://closed.example.net/2")),
+            "http://docs.example.net/": longBody("Docs", ("http://docs.example.net/more",)),
+            "http://docs.example.net/more": longBody("More", ()),
+            "http://docs.example.net/r": "http://docs.example.net/no2",
+            "https://example.net/x": longBody("X", ()),
+        };
+        hash<auto> robots = {
+            "http://docs.example.net": new RobotsTxt("User-agent: *\nDisallow: /no\n"),
+        };
+        list<string> errors = ();
+        hash<auto> opts = {"allow_private_ips": True, "concurrency": 1,
+            "error_callback": sub (string url, hash<ExceptionInfo> ex) { push errors, url + " " + ex.err; }};
+
+        PagesCrawler crawler("http://www.example.com/", opts, pages, robots);
+        assertEq(("http://www.example.com/",), (map $1.url, crawler.run()), "the default scope");
+
+        errors = ();
+        crawler = new PagesCrawler("http://www.example.com/", opts + {"page_domains": "Example.NET"}, pages, robots);
+        list<hash<auto>> result = crawler.run();
+        assertEq(("http://docs.example.net/", "http://docs.example.net/more", "http://www.example.com/",
+            "https://example.net/x"), sort(map $1.url, result));
+        assertEq((), (select result, $1.out_of_scope));
+        assertEq(("http://closed.example.net", "http://docs.example.net", "http://www.example.com",
+            "https://example.net"), sort(crawler.robots_read), "each file is read once");
+        assertEq(("http://closed.example.net/ WEBCRAWLER-ROBOTS-ERROR",
+            "http://closed.example.net/2 WEBCRAWLER-ROBOTS-ERROR",
+            "http://docs.example.net/r WEB-FETCH-REDIRECT-ERROR"), sort(errors));
+
+        # they stay in the scope when the seed is redirected
+        crawler = new PagesCrawler("http://www.example.com/", opts + {"page_domains": "docs.example.net"}, {
+            "http://www.example.com/": "https://example.com/",
+            "https://example.com/": longBody("Home", ("http://docs.example.net/",)),
+        } + (pages - "http://www.example.com/"), robots);
+        assertEq(("http://docs.example.net/", "http://docs.example.net/more", "https://example.com/"),
+            sort(map $1.url, crawler.run()));
+
+        foreach string domain in (("", ".example.net", "*.example.net", "https://example.net", "example.net/x")) {
+            assertThrows("WEBCRAWLER-OPTION-ERROR", \WebCrawler::crawl(), ("http://www.example.com/",
+                opts + {"page_domains": domain}), domain);
+        }
+    }
+
+    testWebCrawlerResponseSize() {
+        AnswerHandler handler();
+        hash<auto> site = startHandler(handler);
+        on_exit site.server.stop();
+        string url = sprintf("http://localhost:%d/", site.port);
+        handler.answers = {"/": {"code": 200, "body": longBody("Home", ("a",))}, "/a": {"code": 200,
+            "body": longBody("A", ()) + strmul(" ", 100000)}};
+        list<string> errors = ();
+        hash<auto> opts = {"allow_private_ips": True, "respect_robots": False, "max_response_bytes": 50000,
+            "error_callback": sub (string u, hash<ExceptionInfo> ex) { push errors, ex.err; }};
+        assertEq(((url,), ("HTTP-CLIENT-RESPONSE-BODY-TOO-LARGE",)), ((map $1.url, WebCrawler::crawl(url, opts)),
+            errors));
+        errors = ();
+        handler.answers."/" = {"code": 200, "body": longBody("Home", ("a.txt",))};
+        assertEq(((url,), ("WEBCRAWLER-CONTENT-TYPE-ERROR",)), ((map $1.url, WebCrawler::crawl(url, opts)), errors));
+        # the limit applies while the page is received
+        assertThrows("HTTP-CLIENT-RESPONSE-BODY-TOO-LARGE", \(new CrawlerScope(url, opts)).getPage(), url + "a");
+
+        # the headers of the caller replace others whatever the case of their names
+        WebFetcher fetcher({"allow_private": True});
+        handler.take();
+        fetcher.get(url, {"User-Agent": "a", "Accept": "x"}, {"user-agent": "b"});
+        assertEq(("b", "x"), (handler.last_headers."user-agent", handler.last_headers.accept));
+
+        assertThrows("HTTP-CLIENT-RESPONSE-BODY-TOO-LARGE",
+            \(new WebFetcher({"allow_private": True, "max_response_bytes": 50000})).get(), url + "a");
+    }
+
+    testHosts() {
+        assertEq("https://example.com/x", UrlNormalizer::normalize("https://example.com/docs/%2e%2E/x"));
+        string label = strmul("a", 63);
+        string name = label + "." + label + "." + label + "." + strmul("a", 61);
+        map assertTrue(SsrfFilter::isValidHost($1), $1), ("example.com", "EXAMPLE.com.", "a_b-c.example", "127.0.0.1",
+            "::1", "::ffff:192.0.2.1", "localhost", "1.example", "x", "xn--tda.example", name, name + ".");
+        map assertFalse(SsrfFilter::isValidHost($1), $1), ("", ".", "a..b", ".a", "a b", "a/b", "a%2fb", "a@b", "a:1",
+            "[::1]", "a\n", "a=b", "\xc3\xbc.example", "-a.example", "a-.example", "127.1", "0177.0.0.1", "127.0.0.1.",
+            "2130706433", "a.0x7f", "a.1", "fe80::1%eth0", name + "a", label + "a");
+        map assertTrue(WebFetcher::isSameSite($1[0], $1[1]), $1.join(" ")), (
+            ("http://example.com/a", "https://www.example.com/b"),
+            ("http://www.example.com", "http://EXAMPLE.com:80"),
+            ("http://example.com:8080", "https://example.com:8080"),
+        );
+        map assertFalse(WebFetcher::isSameSite($1[0], $1[1]), $1.join(" ")), (
+            ("https://example.com", "http://example.com"),
+            ("https://example.com:8080", "http://example.com:8080"),
+            ("http://example.com", "https://example.com:8443"),
+            ("http://example.com", "https://docs.example.com"),
+            ("http://example.com", "https://www.www.example.com"),
+        );
     }
 
     testWebCrawlerMaxAttemptsSuccess() {
@@ -922,7 +1858,7 @@ public class WebContentUtilTest inherits QUnit::Test {
         on_exit site.server.stop();
 
         list<hash<auto>> result = WebCrawler::crawl(sprintf("http://localhost:%d/", site.port),
-            {"max_depth": 5, "max_pages": 4, "max_attempts": 4, "concurrency": 4, "allow_private_ips": True});
+            {"max_depth": 5, "max_pages": 4, "max_attempts": 5, "concurrency": 4, "allow_private_ips": True});
 
         assertEq(4, result.size(), "a crawl in which every request succeeds fetches every page");
     }
@@ -2014,5 +2950,169 @@ public class WebContentUtilTest inherits QUnit::Test {
         assertEq(seed, errors[0].url, "the report names the URL that failed");
         assertRegex("HTTP 404", errors[0].desc,
             sprintf("the report carries the status code: %y", errors[0].desc));
+    }
+
+    testWebCrawlerScope() {
+        foreach list<auto> row in ((
+            # seed, URL, in scope
+            ("https://example.com", "https://example.com/x", True),
+            ("https://example.com", "https://example.community/x", False),
+            ("https://example.com:8443", "https://example.com:8443/x", True),
+            ("https://example.com:8443", "https://example.com:84430/x", False),
+            ("https://user@example.com/", "https://example.com/x", True),
+            ("HTTPS://Example.com/", "https://example.com/x", True),
+            ("https://example.com?x=1", "https://example.com/x", True),
+            ("https://example.com/docs", "https://example.com/docs?x=1", True),
+            ("https://example.com/docs/", "https://example.com/docs/x", True),
+            ("https://example.com/docs", "https://example.com/docs-old", False),
+            ("https://example.com/docs/a.html", "https://example.com/docs/b.html", True),
+            ("https://example.com/docs/", "https://example.com/docs/%2e%2e/x", False),
+            ("https://example.com/", "http://example.com/x", False),
+            ("https://example.com/docs/node.js/", "https://example.com/docs/node.js/x", True),
+            ("https://example.com/docs/node.js/", "https://example.com/docs/x", False),
+            ("https://example.com/docs/node.js/?x=1", "https://example.com/docs/x", False),
+            ("https://example.com/docs/node.js", "https://example.com/docs/x", True),
+            ("https://example.com/docs", "https://example.com/docs/..%2fx", False),
+            ("https://example.com/docs", "https://example.com/docs/a%5C..%5c..%5cx", False),
+            ("https://example.com/docs", "https://example.com/docs/..;a=1/x", False),
+            ("https://example.com/docs", "https://example.com/docs/a%2fb..c;d/x", True),
+            ("http://[::1]:8080/", "http://[::1]:8080/x", True),
+        )) {
+            assertEq(row[2], CrawlerScope::covers(row[0], row[1]), sprintf("%s: %s", row[0], row[1]));
+        }
+        foreach list<auto> row in ((
+            # seed, target of its redirect, on the same site
+            ("http://example.com/", "https://example.com/", True),
+            ("http://example.com/", "https://www.example.com/", True),
+            ("https://www.example.com/", "https://example.com/a", True),
+            ("https://example.com/", "http://example.com/", False),
+            ("https://example.com/", "https://docs.example.com/", False),
+            ("https://example.com/", "https://www.example.org/", False),
+            ("http://example.com/", "https://example.com:8443/", False),
+        )) {
+            assertEq(row[2], CrawlerScope::sameSite(row[0], row[1]), sprintf("%s to %s", row[0], row[1]));
+        }
+    }
+
+    testWebCrawlerSeedRedirect() {
+        # the seed is redirected to another origin: the crawl continues there if url_filter accepts it
+        hash<auto> site = startSite({"index.html": longBody("Home", ("a.html",)), "a.html": longBody("A", ())}, NOTHING,
+            "127.0.0.1");
+        on_exit site.server.stop();
+        string target = sprintf("http://127.0.0.1:%d/", site.port);
+        hash<auto> old = startSite({"index.html": ""}, {"": target}, "127.0.0.1");
+        on_exit old.server.stop();
+        string old_url = sprintf("http://127.0.0.1:%d/", old.port);
+
+        hash<auto> opts = {"allow_private_ips": True, "max_depth": 2, "concurrency": 1};
+        list<hash<auto>> result = WebCrawler::crawl(old_url, opts + {"url_filter": bool sub (string url) {
+            return url.startsWith(target); }});
+        assertEq((target, target + "a.html"), (map $1.url, result));
+        assertEq(old_url, result[0].requested_url);
+        assertFalse(exists result[0].out_of_scope);
+        assertFalse(exists result[1].requested_url);
+
+        # without url_filter, the page is reported, and the site is not crawled
+        result = WebCrawler::crawl(old_url, opts);
+        assertEq((target,), (map $1.url, result));
+        assertTrue(result[0].out_of_scope);
+    }
+
+    testWebCrawlerFinalUrl() {
+        hash<auto> site = startSite({"index.html": longBody("Home", ("old", "older", "new")), "new": longBody("New", ())},
+            {"old": "/new", "older": "/old"}, "127.0.0.1");
+        on_exit site.server.stop();
+        string base = sprintf("http://127.0.0.1:%d/", site.port);
+        list<hash<auto>> result = WebCrawler::crawl(base, {"allow_private_ips": True, "concurrency": 1});
+        assertEq((base, base + "new"), (map $1.url, result), "a page is reported once, with its final URL");
+    }
+
+    testWebCrawlerInvalidLink() {
+        hash<auto> site = startSite({"index.html": longBody("Home", ("http://a/b@c", "http:///x", "a.html")),
+            "a.html": longBody("A", ())}, NOTHING, "127.0.0.1");
+        on_exit site.server.stop();
+        string base = sprintf("http://127.0.0.1:%d/", site.port);
+        assertEq((base, base + "a.html"), (map $1.url, WebCrawler::crawl(base, {"allow_private_ips": True})));
+    }
+
+    testWebFetcher() {
+        hash<string, string> redirects = {"1": "2", "2": "3?x=1", "loop": "/loop2", "loop2": "/loop", "empty": "",
+            "ftp": "ftp://127.0.0.1/"};
+        for (int i = 1; i <= 6; ++i) {
+            redirects{"r" + i} = i == 6 ? "/3" : "/r" + (i + 1);
+        }
+        hash<auto> site = startSite({"3": "text"}, redirects, "127.0.0.1");
+        on_exit site.server.stop();
+        string base = sprintf("http://127.0.0.1:%d", site.port);
+        WebFetcher fetcher({"allow_private": True});
+        hash<auto> resp = fetcher.get(base + "/1#top", {"X-Test": "1"});
+        assertEq((200, base + "/3?x=1", (301, 301)), (resp.status_code, resp.final_url, resp.redirect_codes));
+        assertEq("1", site.handler.captured_headers{"3"}."x-test");
+        assertEq(200, fetcher.get(base + "/r2").status_code, "five redirects");
+        assertThrows("WEB-FETCH-REDIRECT-ERROR", "more than 5", \fetcher.get(), base + "/r1");
+        assertThrows("WEB-FETCH-REDIRECT-ERROR", "leads back", \fetcher.get(), base + "/loop");
+        assertThrows("WEB-FETCH-REDIRECT-ERROR", "one location", \fetcher.get(), base + "/empty");
+        assertThrows("WEB-FETCH-URL-ERROR", "http or https", \fetcher.get(), base + "/ftp");
+        assertThrows("WEB-FETCH-REDIRECT-ERROR", "not accepted", \fetcher.get(), (base + "/1", NOTHING, NOTHING, NOTHING,
+            bool sub (string url) { return url !~ /3/; }));
+
+        assertEq("https://example.com", WebFetcher::getOrigin("HTTPS://u:p@Example.com:443/x?y"));
+        assertEq("http://[::1]:8080", WebFetcher::getOrigin("http://[::1]:8080"));
+        assertThrows("WEB-FETCH-URL-ERROR", \WebFetcher::getOrigin(), "ftp://example.com/");
+        assertThrows("WEB-FETCH-URL-ERROR", \WebFetcher::getOrigin(), "http://[::1/x");
+        assertEq("https://[::1]", WebFetcher::getOrigin("[::1]/@#%23"));
+        assertTrue(WebFetcher::hasOrigin("https://example.com/x", ("http://a.example", "https://example.com:443/y")));
+        assertFalse(WebFetcher::hasOrigin("https://example.com/x", "http://example.com"));
+        assertFalse(WebFetcher::hasOrigin("no URL", "http://example.com"));
+    }
+
+    testSsrfFilterIpv6Forms() {
+        map assertTrue(SsrfFilter::isPrivateIp($1), $1), ("::1", "0000::0001", "::", "::ffff:10.0.0.1", "::ffff:a00:1",
+            "0:0:0:0:0:ffff:0a00:0001", "::10.0.0.1", "::ffff:0:a00:1", "64:ff9b::a00:1", "64:ff9b:1::1", "2002:a00:1::",
+            "2001::1", "2001:db8::1", "5f00::1", "fec0::1", "FE80::1", "fd00::1", "ff02::1");
+        map assertFalse(SsrfFilter::isPrivateIp($1), $1), ("::ffff:8.8.8.8", "::ffff:808:808", "64:ff9b::808:808",
+            "2002:808:808::", "2001:4860:4860::8888", "2001:db9::1", "5f01::1", "2606:4700::1111");
+        hash<auto> opts = {"allow_private": True, "blocked_hostnames": ("Host.example", "192.0.2.1", "2001:db8::1")};
+        foreach string host in (("host.example.", "[::ffff:c000:201]", "[2001:db8:0:0::1]")) {
+            assertThrows("SSRF-BLOCKED-HOSTNAME", \SsrfFilter::checkUrl(), ("http://" + host + "/", opts));
+        }
+        SsrfFilter::checkUrl("http://192.0.2.2/", opts);
+    }
+}
+
+#! Tells when it is destroyed
+class DestroyedCrawler inherits WebCrawler {
+    private {
+        Counter alive;
+    }
+
+    constructor(string seed, hash<auto> opts, Counter alive) : WebCrawler(seed, opts) {
+        self.alive = alive;
+    }
+
+    destructor() {
+        alive.dec();
+    }
+}
+
+#! Gives the tests access to the rules for the scope of a crawl
+class CrawlerScope inherits WebCrawler {
+    constructor(string seed, hash<auto> opts) : WebCrawler(seed, opts) {
+    }
+
+    hash<auto> getPage(string url) {
+        return fetcher.get(url);
+    }
+
+    int getDelay() {
+        return delay_ms;
+    }
+
+    static bool covers(string seed, string url) {
+        return exists WebCrawler::getUrlInScope(url, WebCrawler::getScope(seed));
+    }
+
+    static bool sameSite(string from, string to) {
+        return WebFetcher::isSameSite(from, to);
     }
 }

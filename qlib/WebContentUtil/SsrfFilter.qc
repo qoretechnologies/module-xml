@@ -39,7 +39,8 @@ public namespace WebContentUtil {
     - <b>IPv6 loopback</b>: ::1
     - <b>IPv6 unique local</b>: fc00::/7
     - <b>IPv6 link-local</b>: fe80::/10
-    - <b>IPv6 IPv4-mapped</b>: \c &#58;&#58;ffff:0:0/96 (so a mapped IPv4 still goes through IPv4 checks)
+    - <b>IPv6 with an IPv4 address</b>, such as \c &#58;&#58;ffff:0:0/96 (IPv4-mapped), NAT64 and 6to4: the IPv4
+      checks apply
     - <b>Hostnames</b>: localhost, *.local, *.svc.cluster.local, *.cluster.local,
       kubernetes.default*, metadata.google.internal, metadata.azure.com
     - <b>Local-only schemes</b>: a \c file:// URL addresses the machine running the
@@ -209,8 +210,6 @@ if (pinned_ip) {
         @throw SSRF-BLOCKED-HOSTNAME if the URL targets an explicitly blocked hostname
     */
     static *string resolveAndValidate(string url, *hash<auto> opts) {
-        bool allow_private = opts.allow_private ?? False;
-        *list<string> blocked_hostnames = opts.blocked_hostnames;
 
         hash<auto> parts;
         try {
@@ -224,22 +223,7 @@ if (pinned_ip) {
             throw "SSRF-BLOCKED", sprintf("URL %y has no host", SsrfFilter::maskUrl(url));
         }
 
-        # Caller-supplied blocklist (case-insensitive exact match)
-        if (blocked_hostnames) {
-            string lhost = host.lwr();
-            foreach string blocked in (blocked_hostnames) {
-                if (lhost == blocked.lwr()) {
-                    throw "SSRF-BLOCKED-HOSTNAME",
-                        sprintf("URL %y targets explicitly-blocked hostname %y", SsrfFilter::maskUrl(url), host);
-                }
-            }
-        }
-
-        # Hostname pattern check (loopback, k8s DNS, etc.)
-        if (!allow_private && SsrfFilter::isPrivateHostname(host)) {
-            throw "SSRF-BLOCKED",
-                sprintf("URL %y targets a private/internal address (host: %y)", SsrfFilter::maskUrl(url), host);
-        }
+        SsrfFilter::checkHost(url, host, opts);
 
         # A local-only scheme addresses this machine, so there is no remote
         # address to pin; the target has already been validated above
@@ -249,10 +233,6 @@ if (pinned_ip) {
 
         # Already an IP literal — no pinning needed (caller can use the URL as-is)
         if (ip_address_type(host) != "invalid") {
-            if (!allow_private && SsrfFilter::isPrivateIp(host)) {
-                throw "SSRF-BLOCKED",
-                    sprintf("URL %y targets a private/internal address (host: %y)", SsrfFilter::maskUrl(url), host);
-            }
             return NOTHING;
         }
 
@@ -281,11 +261,7 @@ if (pinned_ip) {
             if (!addr.val()) {
                 continue;
             }
-            if (!allow_private && SsrfFilter::isPrivateIp(addr)) {
-                throw "SSRF-BLOCKED",
-                    sprintf("URL %y resolves to private/reserved IP address %y",
-                        SsrfFilter::maskUrl(url), addr);
-            }
+            SsrfFilter::checkAddress(url, addr, opts);
             string addr_type = ip_address_type(addr);
             if (!first_ipv4 && addr_type == "IPv4") {
                 first_ipv4 = addr;
@@ -303,12 +279,12 @@ if (pinned_ip) {
           - \c blocked_hostnames (\c *list&lt;string&gt;): additional hostnames to reject
             (e.g., the host's own hostname/IP, the Qorus instance hostname)
 
-        @throw SSRF-BLOCKED if the URL targets a blocked address and allow_private is not True
+        @throw SSRF-BLOCKED if the URL targets a blocked address and allow_private is not True, or if its host is not
+        valid (see @ref isValidHost())
         @throw SSRF-BLOCKED-HOSTNAME if the URL targets an explicitly blocked hostname
     */
     static checkUrl(string url, *hash<auto> opts) {
         bool allow_private = opts.allow_private ?? False;
-        *list<string> blocked_hostnames = opts.blocked_hostnames;
 
         hash<auto> parts;
         try {
@@ -323,16 +299,7 @@ if (pinned_ip) {
             throw "SSRF-BLOCKED", sprintf("URL %y has no host", SsrfFilter::maskUrl(url));
         }
 
-        # Caller-supplied blocklist (case-insensitive exact match)
-        if (blocked_hostnames) {
-            string lhost = host.lwr();
-            foreach string blocked in (blocked_hostnames) {
-                if (lhost == blocked.lwr()) {
-                    throw "SSRF-BLOCKED-HOSTNAME",
-                        sprintf("URL %y targets explicitly-blocked hostname %y", SsrfFilter::maskUrl(url), host);
-                }
-            }
-        }
+        SsrfFilter::checkHost(url, host, opts);
 
         if (allow_private) {
             return;
@@ -344,6 +311,98 @@ if (pinned_ip) {
         }
     }
 
+    #! Returns True if a host is an IP address or a plain hostname
+    /** - An IPv4 address has four decimal numbers without leading zeros; an IPv6 address has no zone.
+        - A hostname has at most 253 characters, not counting a final dot, in labels of 1 to 63 ASCII letters, digits,
+          \c "-" and \c "_" that do not start or end with \c "-"; the last label is not a number, so that forms of
+          addresses such as \c "127.1" are no hostnames. A name with other letters is given in its ASCII form
+          (\c "xn--...").
+
+        @param host the hostname or IP address, without brackets
+
+        @since %WebContentUtil 1.2
+    */
+    static bool isValidHost(string host) {
+        if (host =~ /\A[0-9.]*\z/) {
+            return ip_address_type(host) == "IPv4" && host !~ /(\A|\.)0[0-9]/;
+        }
+        if (host.contains(":")) {
+            return host =~ /\A[0-9A-Fa-f:.]+\z/ && ip_address_type(host) == "IPv6";
+        }
+        string name = host.endsWith(".") ? host.substr(0, host.size() - 1) : host;
+        return name.size() <= 253
+            && name =~ /\A([A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\.)*[A-Za-z0-9_]([A-Za-z0-9_-]{0,61}[A-Za-z0-9_])?\z/
+            && name !~ /(\A|\.)([0-9]+|0[xX][0-9A-Fa-f]*)\z/;
+    }
+
+    #! Checks a host against the blocked hostnames and the private names and addresses, without a DNS lookup
+    /** A final dot of the host, which makes a DNS name absolute, is ignored
+
+        @param url the URL of the host, for the error message
+        @param host the hostname or IP address
+        @param opts validation options; see @ref checkUrl()
+
+        @throw SSRF-BLOCKED if the host is an internal name or a private address and allow_private is not True, or if
+        it is not valid (see @ref isValidHost())
+        @throw SSRF-BLOCKED-HOSTNAME if the host is an explicitly blocked hostname
+
+        @since %WebContentUtil 1.2
+    */
+    static checkHost(string url, string host, *hash<auto> opts) {
+        if (!SsrfFilter::isValidHost(host)) {
+            throw "SSRF-BLOCKED", sprintf("URL %y has an invalid host", SsrfFilter::maskUrl(url));
+        }
+        string name = SsrfFilter::normalizeHost(host);
+        *list<string> blocked_hostnames = opts.blocked_hostnames;
+        # Caller-supplied blocklist (case-insensitive exact match)
+        if (blocked_hostnames && (select blocked_hostnames, SsrfFilter::normalizeHost($1) == name)) {
+            throw "SSRF-BLOCKED-HOSTNAME",
+                sprintf("URL %y targets explicitly-blocked hostname %y", SsrfFilter::maskUrl(url), host);
+        }
+        if (!(opts.allow_private ?? False) && (SsrfFilter::isPrivateHostname(name)
+                || (ip_address_type(name) != "invalid" && SsrfFilter::isPrivateIp(name)))) {
+            throw "SSRF-BLOCKED",
+                sprintf("URL %y targets a private/internal address (host: %y)", SsrfFilter::maskUrl(url), host);
+        }
+    }
+
+    #! Checks an address that a hostname resolved to
+    /** @param url the URL of the host, for the error message
+        @param address the IP address
+        @param opts validation options; see @ref checkUrl(); an address in \c blocked_hostnames is rejected too
+
+        @throw SSRF-BLOCKED if the address is private and allow_private is not True
+        @throw SSRF-BLOCKED-HOSTNAME if the address is explicitly blocked
+
+        @since %WebContentUtil 1.2
+    */
+    static checkAddress(string url, string address, *hash<auto> opts) {
+        if (!(opts.allow_private ?? False) && SsrfFilter::isPrivateIp(address)) {
+            throw "SSRF-BLOCKED",
+                sprintf("URL %y resolves to private/reserved IP address %y", SsrfFilter::maskUrl(url), address);
+        }
+        string name = SsrfFilter::normalizeHost(address);
+        if (opts.blocked_hostnames && (select opts.blocked_hostnames, SsrfFilter::normalizeHost($1) == name)) {
+            throw "SSRF-BLOCKED-HOSTNAME",
+                sprintf("URL %y resolves to explicitly-blocked address %y", SsrfFilter::maskUrl(url), address);
+        }
+    }
+
+    #! Returns a host in the form in which hosts are compared
+    /** A hostname is in lower case and without a final dot; an IPv6 address has one form, and is an IPv4 address if it
+        stands for one
+
+        @since %WebContentUtil 1.2
+    */
+    static string normalizeHost(string host) {
+        if (ip_address_type(host) == "IPv6") {
+            list<int> groups = SsrfFilter::parseIpv6(host);
+            return SsrfFilter::getEmbeddedIpv4(groups) ?? (foldl $1 + ":" + $2, (map sprintf("%x", $1), groups));
+        }
+        host = host.lwr();
+        return host.size() > 1 && host.endsWith(".") ? host.substr(0, host.size() - 1) : host;
+    }
+
     #! Returns True if a hostname or IP address is private/internal
     /** Combines hostname pattern matching with DNS resolution + IP range checking.
 
@@ -351,6 +410,9 @@ if (pinned_ip) {
         @return True if the host is private/internal
     */
     static bool isHostPrivate(string host) {
+        if (!SsrfFilter::isValidHost(host)) {
+            return True;
+        }
         # Pattern check first (catches localhost, k8s DNS, etc. without DNS lookup)
         if (SsrfFilter::isPrivateHostname(host)) {
             return True;
@@ -389,7 +451,7 @@ if (pinned_ip) {
         @return True if the hostname matches an internal pattern
     */
     static bool isPrivateHostname(string hostname) {
-        string h = hostname.lwr();
+        string h = SsrfFilter::normalizeHost(hostname);
         foreach string pat in (InternalHostnamePatterns) {
             if (pat[0] == ".") {
                 # Suffix match for patterns starting with .
@@ -482,49 +544,68 @@ if (pinned_ip) {
     }
 
     #! IPv6-specific blocked range check
-    /** Blocked: ::1 (loopback), fc00::/7 (ULA), fe80::/10 (link-local),
-        \c &#58;&#58;ffff:0:0/96 (IPv4-mapped — recursively check the embedded IPv4).
+    /** Blocked: fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast), 2001::/32 (Teredo),
+        2001:db8::/32 (documentation), 5f00::/16 (segment routing), 64:ff9b:1::/48 (local-use NAT64), and the
+        addresses that carry a blocked IPv4 address, such as \c &#58;&#58;ffff:0:0/96 (IPv4-mapped); see
+        @ref getEmbeddedIpv4(). ::1 (loopback) and :: are among the latter.
 
         @param ip valid IPv6 textual address
         @return True if blocked
     */
     private static bool isPrivateIpv6(string ip) {
-        string l = ip.lwr();
+        list<int> g = SsrfFilter::parseIpv6(ip);
+        if (*string ipv4 = SsrfFilter::getEmbeddedIpv4(g)) {
+            return SsrfFilter::isPrivateIpv4(ipv4);
+        }
+        return (g[0] & 0xfe00) == 0xfc00
+            || (g[0] & 0xff80) == 0xfe80
+            || (g[0] & 0xff00) == 0xff00
+            || (g[0] == 0x2001 && (!g[1] || g[1] == 0xdb8)) || g[0] == 0x5f00
+            || (g[0] == 0x64 && g[1] == 0xff9b && g[2] == 1);
+    }
 
-        # Loopback ::1 (also "0:0:0:0:0:0:0:1" expanded)
-        if (l == "::1" || l == "0:0:0:0:0:0:0:1") {
-            return True;
+    #! Returns the eight 16-bit groups of an IPv6 address in any of its textual forms
+    private static list<int> parseIpv6(string ip) {
+        # without a zone ID
+        ip = regex_subst(ip, "%.*$", "");
+        # an IPv4 address at the end is two groups
+        if (*list<*string> m = (ip =~ x/^(.*:)([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$/)) {
+            ip = sprintf("%s%x:%x", m[0], m[1].toInt() * 256 + m[2].toInt(), m[3].toInt() * 256 + m[4].toInt());
         }
-        # Unspecified ::
-        if (l == "::" || l == "0:0:0:0:0:0:0:0") {
-            return True;
+        code<list<int>(string)> parse = list<int> sub (string str) {
+            return cast<list<int>>(map strtoint($1, 16), str.split(":"), $1.val());
+        };
+        int pos = ip.find("::");
+        if (pos < 0) {
+            return parse(ip);
         }
-        # IPv4-mapped IPv6 — recursively check the embedded IPv4
-        # Format: ::ffff:a.b.c.d  or  ::ffff:hex:hex
-        if (l =~ /^::ffff:/i) {
-            *list<*string> m = regex_extract(l, "^::ffff:(.+)$");
-            if (m && m[0].val()) {
-                string suffix = m[0];
-                # Try as IPv4 dotted-quad
-                if (ip_address_type(suffix) == "IPv4") {
-                    return SsrfFilter::isPrivateIpv4(suffix);
-                }
-                # Otherwise it's hex form — fall through to ULA/LL checks
-            }
+        list<int> head = parse(ip.substr(0, pos));
+        list<int> tail = parse(ip.substr(pos + 2));
+        while (head.size() + tail.size() < 8) {
+            head += 0;
         }
-        # Unique Local fc00::/7 — first byte is 0xfc or 0xfd
-        if (l =~ /^f[cd][0-9a-f]{0,2}:/) {
-            return True;
+        return head + tail;
+    }
+
+    #! Returns the IPv4 address that an IPv6 address stands for
+    /** @param g the groups of the address
+
+        @return the address in \c ::/96 (IPv4-compatible), \c ::ffff:0:0/96 (IPv4-mapped), \c ::ffff:0:0:0/96
+        (IPv4-translated), \c 64:ff9b::/96 (NAT64) or \c 2002::/16 (6to4); @ref nothing for any other address
+    */
+    private static *string getEmbeddedIpv4(list<int> g) {
+        code<string(int, int)> make = string sub (int high, int low) {
+            return sprintf("%d.%d.%d.%d", high >> 8, high & 0xff, low >> 8, low & 0xff);
+        };
+        if (g[0] == 0x2002) {
+            return make(g[1], g[2]);
         }
-        # Link-local fe80::/10
-        if (l =~ /^fe[89ab][0-9a-f]{0,2}:/) {
-            return True;
+        bool zero = !g[2] && !g[3];
+        if (zero && ((!g[0] && !g[1] && ((!g[4] && (!g[5] || g[5] == 0xffff)) || (g[4] == 0xffff && !g[5])))
+                || (g[0] == 0x64 && g[1] == 0xff9b && !g[4] && !g[5]))) {
+            return make(g[6], g[7]);
         }
-        # Multicast ff00::/8
-        if (l =~ /^ff[0-9a-f]{0,2}:/) {
-            return True;
-        }
-        return False;
+        return NOTHING;
     }
 }
 
