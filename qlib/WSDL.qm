@@ -480,6 +480,24 @@ if (policy.required) {
         return {"^body^": request.body, "^headers^": {}, "^parts^": request.parts};
     }
     @endcode
+
+    @subsection wsdl_href_binary Binary Content From href Attributes
+
+    An element of a \c base64Binary or \c hexBinary type can take its content from a MIME part with an \c href
+    attribute.  The class of the value depends on the type:
+    - a type without patterns gives binary data, also for content that is written in the element
+    - a union without patterns of its own gives binary data for a part.  For content that is written in the element, a
+      member with a pattern gives an @ref WSDL::XsdBinaryValue "XsdBinaryValue"; a list of such elements can hold both.
+    - a restriction with a pattern, in itself or in a base type, that is not a member of a union gives an
+      @ref WSDL::XsdBinaryValue "XsdBinaryValue" with its own text and octets for each reference
+    - a union with patterns of its own does not accept an \c href attribute
+
+    A pattern is compared with the text that the octets are given: for \c hexBinary with lower-case digits, so a
+    pattern for \c A to \c F refuses the letters.
+
+    When binary data is serialized as the value of a union, its text is given by the first \c base64Binary or
+    \c hexBinary member, or list of such a type, that accepts it.  A receiver of this text selects the first member that
+    accepts the text, which can be another one, such as a \c string member before the binary one.
 */
 
 /** @page wsdlreleasenotes WSDL Release Notes
@@ -538,6 +556,14 @@ if (policy.required) {
     - a document that was read by a handler that does not report the location (as for \c ftp, \c ftps and \c sftp) has
       the location that was asked for, without its read options
     - a MIME part that several \c swaRef values of a message reference is decoded once (see @ref wsdl_swaref)
+    - the content of a MIME part that an \c href attribute references is validated as it is for restrictions of
+      \c base64Binary and \c hexBinary without patterns
+    - fixed an error for each \c href attribute that references a MIME part as the value of a union with a
+      \c base64Binary or \c hexBinary member, or of a binary element with a fixed value; unions with patterns of
+      their own still raise it (see @ref wsdl_href_binary)
+    - fixed an error when binary data was serialized as the value of a union with a text member before the binary one
+    - an error for binary data gives the number of its octets instead of the data where a value of a simple type is
+      refused
 
     @section wsdl_0_5_9 WSDL v0.5.9
     - environment variables in a bare or legacy WSDL file location, or in a file location given as URL parts, expand
@@ -7055,6 +7081,11 @@ class XsdScalarTextHelper {
         return comments;
     }
 
+    # the form of a value in an error text: octets are given by their number
+    static auto shown(auto value) {
+        return value.typeCode() == NT_BINARY ? sprintf("binary data with %d octets", value.size()) : value;
+    }
+
     static auto value(auto data, string error) {
         if (data.typeCode() != NT_HASH) {
             return data;
@@ -7161,7 +7192,8 @@ class XsdBooleanLexicalHelper {
                 }
                 break;
         }
-        throw error, sprintf("type boolean requires true, false, 1 or 0; got %Y", value);
+        throw error, sprintf("type boolean requires true, false, 1 or 0; got %Y",
+            XsdScalarTextHelper::shown(value));
     }
 }
 
@@ -8084,7 +8116,8 @@ class XsdDecimalLexicalHelper {
                 }
                 break;
         }
-        throw error, sprintf("type decimal requires finite numeric input or XML decimal text; got %Y", value);
+        throw error, sprintf("type decimal requires finite numeric input or XML decimal text; got %Y",
+            XsdScalarTextHelper::shown(value));
     }
 
     static auto decode(string lexical) {
@@ -13279,18 +13312,32 @@ class XsdBinaryFacetHelper {
                 }
             }
             if (!matched) {
-                throw error, sprintf("binary spelling %Y does not match a pattern of %Y", text, facets.name);
+                throw error, sprintf("binary spelling %Y does not match a pattern of %Y",
+                    value.typeCode() == NT_BINARY ? XsdScalarTextHelper::shown(value) : text, facets.name);
             }
         }
-        if (exists facets.enumeration) {
-            foreach string lexical in (facets.enumeration) {
-                if (decoded == XsdBinaryLexicalHelper::decode(facets.base_name, lexical, error)) {
-                    return text;
-                }
-            }
-            throw error, sprintf("binary value for %Y is outside its enumeration", facets.name);
-        }
+        validateEnumeration(facets, decoded, error);
         return text;
+    }
+
+    # Validates octets that have no spelling, such as the content of a MIME part, without making one: only
+    # patterns depend on it.
+    static validateOctets(hash<XsdBinaryFacetInfo> facets, binary octets, string error) {
+        @assert(!facets.patterns);
+        XsdSizedFacetHelper::validate(lengths(facets), octets, {}, error);
+        validateEnumeration(facets, octets, error);
+    }
+
+    private static validateEnumeration(hash<XsdBinaryFacetInfo> facets, binary octets, string error) {
+        if (!exists facets.enumeration) {
+            return;
+        }
+        foreach string lexical in (facets.enumeration) {
+            if (octets == XsdBinaryLexicalHelper::decode(facets.base_name, lexical, error)) {
+                return;
+            }
+        }
+        throw error, sprintf("binary value for %Y is outside its enumeration", facets.name);
     }
 }
 
@@ -15712,7 +15759,8 @@ public class XsdBaseType inherits WSDL::XsdAbstractType {
             case "ENTITY":
             case "ENTITIES":
                 if (exists val && !val.strp()) {
-                    throw SOAP_DESERIALIZATION_ERROR, sprintf("type %y does not accept values of type %y (val: %y)", type, val.type(), val);
+                    throw SOAP_DESERIALIZATION_ERROR, sprintf("type %y does not accept values of type %y "
+                        "(val: %y)", type, val.type(), XsdScalarTextHelper::shown(val));
                 }
                 return nsc.opt_empty_string_is_nothing ? val : string(val);
 
@@ -17591,8 +17639,9 @@ public class XsdElement inherits WSDL::XsdTypedData {
         if (!getValueConstraint().fixed) {
             return;
         }
-        string text = XsdFixedValueHelper::text(content, error);
-        if (!text.length()) {
+        # the content of a MIME part that an href attribute references is octets, which have no text to check
+        auto scalar = content.typeCode() == NT_HASH ? content."^value^" : content;
+        if (scalar.typeCode() != NT_BINARY && !XsdFixedValueHelper::text(content, error).length()) {
             return;
         }
         *hash<XsdUnionValueIdentity> expected = getConstraintIdentity();
@@ -21695,7 +21744,10 @@ class XsdIdentityTupleNode {
                     complete = False;
                     continue;
                 }
-                string value_key = XsdUnionValueHelper::key(field.value);
+                # binary content, which several elements can share, has a key of a fixed size
+                string value_key = field.value.value.typeCode() == NT_BINARY
+                    ? sprintf("%s:%s", field.value.family, digest("sha256", field.value.value).toHex())
+                    : XsdUnionValueHelper::key(field.value);
                 # a value with a NUL character cannot be written to a document, nor be part of a tuple's key
                 if (!WsdlLibPriv::isKey(value_key)) {
                     throw error, sprintf("identity constraint %Y field %d has a value with a NUL character",
@@ -22198,6 +22250,21 @@ class XsdUnionValueHelper {
             string error) {
         *hash<XsdUnionAtomicInfo> info = describeAtomic(member);
         return info ? atomicIdentity(info, input, converted, error) : NOTHING;
+    }
+
+    # octets are a value of the binary types only; a member of another type, such as string, or a list of such a type
+    # leaves them to the members after it
+    static checkOctets(auto input, *hash<XsdUnionAtomicInfo> info) {
+        if (!info || XsdBinaryLexicalHelper::isType(info.builtin)) {
+            return;
+        }
+        auto scalar = input.typeCode() == NT_HASH ? input."^value^" : input;
+        foreach auto item in (scalar) {
+            if (item.typeCode() == NT_BINARY) {
+                throw SOAP_SERIALIZATION_ERROR, sprintf("type %Y does not accept %s", info.builtin,
+                    XsdScalarTextHelper::shown(item));
+            }
+        }
     }
 
     static auto serializeInput(XsdAbstractType member, auto input) {
@@ -27735,6 +27802,8 @@ public class XsdSimpleType inherits WSDL::XsdAbstractType {
             if (!trial.results.hasKey(key)) {
                 try {
                     *hash<XsdUnionListInfo> list_info = XsdUnionValueHelper::describeList(member);
+                    XsdUnionValueHelper::checkOctets(val, list_info ? list_info.item
+                        : XsdUnionValueHelper::describeAtomic(member));
                     auto value = member.serializeValue(nsc, list_info
                         ? XsdUnionValueHelper::listInput(val, SOAP_SERIALIZATION_ERROR, list_info)
                         : XsdUnionValueHelper::serializeInput(member, val), omitType);
@@ -27778,7 +27847,8 @@ public class XsdSimpleType inherits WSDL::XsdAbstractType {
             namespace_sensitive = namespace_sensitive || XsdScopedLexicalHelper::schema(member, XsdScopedLexicalHelper::inputText(val));
             rejected += result.rejection;
         }
-        throw SOAP_SERIALIZATION_ERROR, sprintf("value %Y cannot be serialized with union types for %Y: %Y", val, name, rejected);
+        throw SOAP_SERIALIZATION_ERROR, sprintf("value %Y cannot be serialized with union types for %Y: %Y",
+            XsdScalarTextHelper::shown(val), name, rejected);
     }
 
     private auto preserveUnionLexical(Namespaces namespaces, auto input, hash<XsdSchemaUnionTrialResult> result) {
@@ -27876,9 +27946,20 @@ public class XsdSimpleType inherits WSDL::XsdAbstractType {
             }
             hash<XsdSchemaUnionTrialResult> result = trial.results{key};
             if (result.accepted) {
-                string lexical = XsdUnionValueHelper::text(val, SOAP_DESERIALIZATION_ERROR);
-                lexical = normalizeWhiteSpace(lexical, result.white_space ?? "preserve");
-                validateUnionFacets(lexical, result.identity, "deserialize");
+                # the content of a MIME part has no spelling; only patterns need one
+                bool octets = val.typeCode() == NT_BINARY && !patterns && result.identity;
+                string lexical;
+                if (octets) {
+                    @assert(XsdBinaryLexicalHelper::isType(result.identity.family));
+                    validateUnionOctets(val, result.identity);
+                    # a member with a pattern makes a spelling to check it; the value is the octets
+                    # themselves, without a copy
+                    result.value = val;
+                } else {
+                    lexical = XsdUnionValueHelper::text(val, SOAP_DESERIALIZATION_ERROR);
+                    lexical = normalizeWhiteSpace(lexical, result.white_space ?? "preserve");
+                    validateUnionFacets(lexical, result.identity, "deserialize");
+                }
                 trial.selected_white_spaces{identity} = result.white_space ?? "preserve";
                 if (patterns) {
                     if (result.identity && result.identity.family == "list" && result.value.typeCode() == NT_LIST
@@ -27908,7 +27989,7 @@ public class XsdSimpleType inherits WSDL::XsdAbstractType {
             rejected += result.rejection;
         }
         throw SOAP_DESERIALIZATION_ERROR, sprintf("value %Y cannot be deserialized with union types for %Y in element %Y: %Y",
-            val, name, en, rejected);
+            XsdScalarTextHelper::shown(val), name, en, rejected);
     }
 
     private validateUnionFacets(string lexical, *hash<XsdUnionValueIdentity> identity, string operation) {
@@ -27926,6 +28007,22 @@ public class XsdSimpleType inherits WSDL::XsdAbstractType {
             }
         }
         throw error, sprintf("union value %Y for %Y is outside its enumeration", lexical, name);
+    }
+
+    # validates octets without a spelling against the enumeration of a union without patterns
+    private validateUnionOctets(binary octets, hash<XsdUnionValueIdentity> identity) {
+        if (!enumValues) {
+            return;
+        }
+        foreach auto allowed in (getUnionEnumerationValues()) {
+            hash<XsdSchemaUnionTrialResult> candidate = cast<XsdSimpleType>(type).deserializeUnion("enumeration",
+                new hash<string, XsdAbstractType>(), NOTHING, allowed);
+            if (candidate.identity && XsdUnionValueHelper::same(identity, candidate.identity)) {
+                return;
+            }
+        }
+        throw SOAP_DESERIALIZATION_ERROR, sprintf("union value of %d octets for %Y is outside its enumeration",
+            octets.size(), name);
     }
 
     private auto preserveUnionValue(string en, hash<string, XsdAbstractType> tmap, *hash<auto> mrh, auto input,
@@ -29125,8 +29222,13 @@ public class XsdSimpleType inherits WSDL::XsdAbstractType {
             return patterns ? lexical : converted;
         }
         if (getBinaryBaseName()) {
-            string lexical = XsdBinaryFacetHelper::validate(getBinaryFacets(),
-                XsdScalarTextHelper::value(val, SOAP_DESERIALIZATION_ERROR), SOAP_DESERIALIZATION_ERROR);
+            auto content = XsdScalarTextHelper::value(val, SOAP_DESERIALIZATION_ERROR);
+            # the content of a MIME part that an href attribute references is shared by its references
+            if (content.typeCode() == NT_BINARY && !patterns) {
+                XsdBinaryFacetHelper::validateOctets(getBinaryFacets(), content, SOAP_DESERIALIZATION_ERROR);
+                return type.deserializeValue(en, tmap, mrh, content);
+            }
+            string lexical = XsdBinaryFacetHelper::validate(getBinaryFacets(), content, SOAP_DESERIALIZATION_ERROR);
             auto converted = type.deserializeValue(en, tmap, mrh, lexical);
             return patterns ? new XsdBinaryValue(getBinaryBaseName(), lexical) : converted;
         }
