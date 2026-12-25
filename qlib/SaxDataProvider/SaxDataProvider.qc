@@ -29,6 +29,9 @@ public namespace SaxDataProvider {
 
     @note If the SAX iterator does not return a hash for each iteration, then this data provider will return A
     hash with the deserialized XML data returned in the \c data key
+
+    A search of a supplied stream from another thread raises \c ITERATOR-THREAD-ERROR and leaves the
+    stream available for the thread that created the provider.
 */
 public class SaxDataProvider inherits DataProvider::AbstractDataProvider {
     public {
@@ -90,6 +93,7 @@ public class SaxDataProvider inherits DataProvider::AbstractDataProvider {
         # Each location search opens its own parser. A supplied stream belongs to one search.
         *code new_iterator;
         *SaxIteratorWrapper stream_iterator;
+        int stream_tid;
 
         #! the source location
         string location;
@@ -116,6 +120,7 @@ public class SaxDataProvider inherits DataProvider::AbstractDataProvider {
             return;
         }
         if (copts.stream) {
+            stream_tid = gettid();
             stream_iterator = new SaxIteratorWrapper(new InputStreamSaxIterator(copts.stream, copts.element_name,
                 copts.encoding));
             return;
@@ -129,6 +134,10 @@ public class SaxDataProvider inherits DataProvider::AbstractDataProvider {
     private synchronized SaxIteratorWrapper takeStreamIterator() {
         if (!stream_iterator) {
             throw "SAXDATAPROVIDER-ERROR", "an XML input stream can be searched only once";
+        }
+        # Refuse a foreign thread before handing out the owner's only iterator.
+        if (gettid() != stream_tid) {
+            throw "ITERATOR-THREAD-ERROR", "the stream must be searched in the thread that created the provider";
         }
         return remove stream_iterator;
     }
