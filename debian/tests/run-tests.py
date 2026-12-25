@@ -52,7 +52,9 @@ if args.installed:
         if p.endswith('.qm')
     }
 env.update(QORE_MODULE_DIR=':'.join(paths), QORE_MODULE_DIR_ONLY='1',
-           QORE_XML_REQUIRE_LITMUS='1', LC_ALL='C.UTF-8', TZ='UTC')
+           QORE_XML_REQUIRE_LITMUS='1', LC_ALL='C.UTF-8', TZ='UTC',
+           # RestrictedProgramLoad.qtest loads these from the module path, as no module sources are copied
+           QORE_XML_TEST_USER_MODULES=','.join(modules))
 # No Salesforce credentials are supplied by package qualification.
 for key in list(env):
     if key.startswith('SALESFORCE_'):
