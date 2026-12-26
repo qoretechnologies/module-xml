@@ -253,7 +253,9 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         Counter done(1);
         background sub () {
             on_exit done.dec();
-            while (*Socket c = s.accept(60s)) {
+            on_exit s.close();
+            while (True) {
+                Socket c = s.accept();
                 hash<auto> h = c.readHTTPHeader(30s);
                 *string text = docs{substr(h.path, 1)};
                 c.sendHTTPResponse(text ? 200 : 404, "OK", "1.1", {"Content-Type": "text/xml", "Connection": "close"},
@@ -442,11 +444,9 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
         Counter done(1);
         background sub () {
             on_exit done.dec();
+            on_exit s.close();
             while (True) {
-                *Socket c = s.accept(30s);
-                if (!c) {
-                    return;
-                }
+                Socket c = s.accept();
                 hash<auto> h = c.readHTTPHeader(30s);
                 *string text;
                 if (h.path =~ /^\/[0-9]+\.wsdl$/) {
