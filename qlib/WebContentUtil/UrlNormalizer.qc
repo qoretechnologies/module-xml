@@ -68,6 +68,8 @@ public class UrlNormalizer {
             set this to True for callers that need directory-significant URL semantics.
         @return normalized URL string
 
+        @throw URL-HOST-ERROR the host is not valid (see @ref SsrfFilter::isValidHost()); since %WebContentUtil 1.2
+
         @par Example
         @code{.py}
 string n = UrlNormalizer::normalize("https://example.com/docs/../api/?b=2&a=1#top");
@@ -88,6 +90,9 @@ string n = UrlNormalizer::normalize("https://example.com/docs/../api/?b=2&a=1#to
             parts.protocol = parts.protocol.lwr();
         }
         if (parts.host.val()) {
+            if (!SsrfFilter::isValidHost(parts.host)) {
+                throw "URL-HOST-ERROR", sprintf("URL %y has an invalid host", SsrfFilter::maskUrl(url));
+            }
             parts.host = parts.host.lwr();
         }
 
@@ -113,6 +118,14 @@ string n = UrlNormalizer::normalize("https://example.com/docs/../api/?b=2&a=1#to
 
             # Step 6: Decode unreserved percent-encodings in the path
             path_only = UrlNormalizer::decodeUnreservedPercentEncodings(path_only);
+            # an encoded dot segment ("%2e%2e") is one for servers too
+            if (path_only =~ /\/\.\.?(\/|$)/) {
+                path_only = parse_url(resolve_url("", "http://host" + path_only,
+                    RESOLVE_URL_RELATIVE_BASE)).path ?? "/";
+                if (path_only != "/" && path_only.endsWith("/") && !preserve_trailing_slash) {
+                    path_only = path_only.substr(0, path_only.size() - 1);
+                }
+            }
 
             # Step 7: Sort query parameters
             if (query.val()) {
@@ -138,7 +151,7 @@ string n = UrlNormalizer::normalize("https://example.com/docs/../api/?b=2&a=1#to
         # Reconstruct
         return sprintf("%s://%s%s%s",
             parts.protocol ?? "https",
-            parts.host,
+            WebFetcher::bracketHost(parts.host ?? ""),
             port ? sprintf(":%d", port) : "",
             parts.path ?? "/");
     }

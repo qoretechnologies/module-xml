@@ -41,7 +41,8 @@ hashdecl RobotsGroup {
     - \c Crawl-delay extension (non-standard but widely honored)
     - \c Sitemap directives
 
-    Per RFC 9309 §2.3.1.3, an unreachable robots.txt is treated as fully permissive.
+    As in RFC 9309, a file that is unavailable (a 4xx status) allows everything (section 2.3.1.3), and one that is
+    unreachable (another error, or a redirect that is not followed) disallows everything (section 2.3.1.4).
 
     @par Example
     @code{.py}
@@ -58,6 +59,9 @@ public class RobotsTxt {
     #! Default request timeout for fetching robots.txt
     const DefaultRequestTimeout = 10s;
 
+    #! The maximum size of a robots.txt file in bytes; a larger one is unreachable
+    const MaxResponseBytes = 10485760;
+
     private {
         #! Allow rules for the matching User-agent group (path prefixes)
         list<string> allow_rules;
@@ -69,12 +73,17 @@ public class RobotsTxt {
         list<string> sitemap_urls;
         #! The User-agent that this instance was matched against
         string matched_ua;
+        #! Why the file is unreachable
+        *string fetch_error;
     }
 
     #! Fetch and parse robots.txt for a base URL
     /** Builds the robots.txt URL from the base URL's scheme, host, and port.
-        On any HTTP error (404, 5xx, network failure), returns @ref nothing — per
-        RFC 9309 §2.3.1.3 the caller should treat this as "everything allowed".
+        Redirects are followed, also to another host, up to @ref WebFetcher::MaxRedirects; the address of each target
+        is checked.  A 2xx response without a body is an empty file.
+
+        Since %WebContentUtil 1.2, an unreachable file gives an object that disallows everything, and
+        @ref getError() returns the reason; before, it was @ref nothing, as for an unavailable one.
 
         @param base_url the base URL of the site (only scheme/host/port are used)
         @param user_agent the User-Agent string (used both as the request header
@@ -82,63 +91,56 @@ public class RobotsTxt {
         @param request_timeout per-request HTTP timeout
         @param extra_headers optional extra HTTP headers (auth tokens, cookies)
             merged into the robots.txt request — required for sites that gate
-            even robots.txt behind authentication
-        @return parsed RobotsTxt instance, or NOTHING if unreachable / not present
+            even robots.txt behind authentication; they are not sent to another origin
+        @param opts options for the check of the target and of each redirect (since %WebContentUtil 1.2):
+          - \c allow_private (bool, default @ref True): allow private and internal targets
+          - \c blocked_hostnames (\c *list&lt;string&gt;): hostnames to reject
+          - \c origin_url (\c *string): a URL of the origin that \a extra_headers are for; default: \a base_url
+          - \c before_request (\c *code<nothing(string)>): called with the URL before each request; an exception
+            makes the file unreachable
+        @return parsed RobotsTxt instance, or NOTHING if there is no such file (a 4xx status): everything is allowed
     */
     static *RobotsTxt fetch(string base_url, *string user_agent,
-            *timeout request_timeout, *hash<string, string> extra_headers) {
+            *timeout request_timeout, *hash<string, string> extra_headers, *hash<auto> opts) {
         timeout effective_timeout = request_timeout ?? DefaultRequestTimeout;
         string ua = user_agent ?? "*";
 
-        # Build the robots.txt URL: scheme://host[:port]/robots.txt
-        hash<auto> parts;
-        try {
-            parts = parse_url(base_url);
-        } catch (hash<ExceptionInfo> ex) {
-            return NOTHING;
-        }
-        if (!parts.host.val()) {
-            return NOTHING;
-        }
-        string robots_url = sprintf("%s://%s%s/robots.txt",
-            parts.protocol ?? "https",
-            parts.host,
-            parts.port ? sprintf(":%d", parts.port) : "");
-
-        # Fetch with a short timeout — robots.txt should be fast or skipped
-        HttpClientIo::HttpClientConnectionManager mgr(
-            <HttpClientIo::HttpClientConnectionManagerOptions>{
-                "connect_timeout": 5s,
-                "request_timeout": effective_timeout,
-            });
-
-        string base_only = sprintf("%s://%s%s",
-            parts.protocol ?? "https",
-            parts.host,
-            parts.port ? sprintf(":%d", parts.port) : "");
-        hash<auto> req_headers = {
-            "User-Agent": ua,
-            "Accept": "text/plain, */*",
-        };
-        if (extra_headers) {
-            req_headers += extra_headers;
-        }
+        # Fetch with a short timeout — robots.txt should be fast
         hash<auto> resp;
         try {
-            resp = mgr.request(base_only, "GET", "/robots.txt", req_headers);
+            WebFetcher fetcher({
+                "allow_private": opts.allow_private ?? True,
+                "blocked_hostnames": opts.blocked_hostnames,
+                "connect_timeout": 5s,
+                "request_timeout": effective_timeout,
+                "max_response_bytes": MaxResponseBytes,
+                "before_request": opts.before_request,
+            });
+            resp = fetcher.get(WebFetcher::getOrigin(base_url) + "/robots.txt", {
+                "User-Agent": ua,
+                "Accept": "text/plain, */*",
+            }, extra_headers, opts.origin_url ?? base_url);
         } catch (hash<ExceptionInfo> ex) {
-            # Network failure — treat as permissive (RFC 9309 §2.3.1.3)
-            return NOTHING;
+            return RobotsTxt::getUnreachable(ua, ex.err + ": " + ex.desc);
         }
 
-        if (resp.status_code != 200) {
-            # 404, 5xx, etc. — treat as permissive
+        if (resp.status_code >= 400 && resp.status_code < 500) {
             return NOTHING;
+        }
+        if (resp.status_code < 200 || resp.status_code >= 300) {
+            return RobotsTxt::getUnreachable(ua, sprintf("HTTP status %d", resp.status_code));
         }
 
         string body = resp.body.typeCode() == NT_BINARY
-            ? resp.body.toString("UTF-8") : resp.body;
+            ? resp.body.toString("UTF-8") : (resp.body ?? "");
         return new RobotsTxt(body, ua);
+    }
+
+    #! Returns the object for an unreachable file
+    private static RobotsTxt getUnreachable(string user_agent, string error) {
+        RobotsTxt rv("User-agent: *\nDisallow: /\n", user_agent);
+        rv.fetch_error = error;
+        return rv;
     }
 
     #! Construct from raw robots.txt content
@@ -297,6 +299,13 @@ public class RobotsTxt {
     */
     *int getCrawlDelay() {
         return crawl_delay;
+    }
+
+    #! Returns the reason why the file is unreachable, or @ref nothing if it was read
+    /** @since %WebContentUtil 1.2
+    */
+    *string getError() {
+        return fetch_error;
     }
 
     #! Returns the list of Sitemap URLs declared in robots.txt

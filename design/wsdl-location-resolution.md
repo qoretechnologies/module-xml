@@ -164,3 +164,50 @@ the resolved resource now has a canonical file URI. WSDL roots supplied inline
 compare normalized containing directories when recognizing a root cycle.
 All resource state is owned by the construction call; no process working-directory
 change or shared cache is introduced.
+
+## Where a reference may lead
+
+A reference is judged by its resolved location and by the place that its own
+document was read from, not by the place of the first document. The check is
+made where a document is about to be read, before the blocking or the
+non-blocking load, so documents that the caller supplied are not affected.
+
+- A local file is accepted only if the document was read from a local file, or
+  is a text that the caller gave without a location or a directory. A location
+  without `://` after its scheme is the path of a file for
+  `FileLocationHandler`.
+- A named connection (`conn://name/path`) is accepted only if the document was
+  read through the same connection. The path may not begin with `/`, have a
+  `.` or `..` segment (also in a query, as a connection can use the complete
+  text as a path), a backslash, or an escaped dot, slash or backslash. The
+  segments of a relative reference are removed when it is resolved, and cannot
+  lead above the connection.
+- A location with any other scheme is accepted only if the document was read from
+  the same object with the same scheme, or is a text that the caller gave
+  without a location or a directory. The schemes of network addresses (`http`,
+  `https`, `ftp`, `ftps`, `sftp`, `rest`, `rests`) and `data` are listed, not
+  the ones to refuse, so that the scheme of a handler that is registered later
+  is covered: such a location can name an object of the program or server
+  (`resource://service:orders.wsdl`). The name of the object ends at the last
+  colon, or without one at the first slash; the path is checked like the one of
+  a connection, and also for an escaped colon.
+- A filesystem connection reports the file that it read. The location of the
+  connection is kept as the location of such a document instead, so that the
+  references in it are read through the connection.
+- The caller gives the name of a file to a filesystem connection as it is, so
+  `conn://fs/p%20q/a.wsdl` is the file `p%20q/a.wsdl`. The location that is kept
+  for the document is a URI (`conn://fs/p%2520q/a.wsdl`), and a reference in a
+  document is a URI too: its path is decoded once when it is read, after the
+  check of its place, and what is decoded is checked again (variables, read
+  options). The location in the document, not the decoded one, is the base of
+  the next references. Another connection gets the path as it is, as it is the
+  path of a URL.
+- A handler that does not report the location that it read (`ftp`, `ftps`,
+  `sftp`, a handler registered by a program) leaves the location that was asked
+  for, without its read options, as the location of the document. Without one
+  the document would count as a text that the caller gave. The text in a `data:`
+  location has no location.
+- An HTTP connection reports the address on the server; the document then
+  counts as one of the server, and may not name the connection.
+
+The errors name the kind of the reference and not the address.

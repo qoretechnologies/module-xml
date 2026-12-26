@@ -102,9 +102,12 @@ http.waitStop();
     - <b>Security fix</b>: a log message callback of a restricted %Program gets the request context without the
       credentials of the request and without the objects of the server, and the method's hash without code or
       objects (<a href="https://github.com/qoretechnologies/qore/issues/7303">qore#7303</a>)
+    - an exception whose argument is no number, such as a hash, gives a fault with the fault code 0; the server answered
+      with the HTTP status 500 instead
     - a fault keeps the text of an exception that contains a character that XML cannot contain, such as NUL, and
       shows each such character as an escape (\c \\u{0000}), as SoapHandler does; such an exception made the fault
-      response itself fail with \c XMLRPC-SERIALIZATION-ERROR
+      response itself fail with \c XMLRPC-SERIALIZATION-ERROR; a text that is not valid in its encoding is shown with
+      escapes for its bytes (\c \\x{FF})
     - a \c GET request whose path contains an escaped NUL character (\c %00), or whose query cannot be parsed, is
       answered with status 400 (Bad Request) instead of an internal error; a method text with a NUL character is
       refused (\c XML-RPC-CONSTRUCTOR-ERROR, \c XML-RPC-ADDMETHOD-ERROR)
@@ -401,9 +404,76 @@ without the values that are or hold an object or code (its \c function only as t
             return rv;
         }
 
+        # Returns the fault code for the argument of an exception: 0 for one that is no number, such as the hash of an
+        # exception with structured information
+        private static int faultCode(auto arg) {
+            # the type is checked with a function, as an object or a hash can have code of its own for a method
+            switch (type(arg)) {
+                case Type::Int:
+                case Type::Float:
+                case Type::Number:
+                case Type::String:
+                case Type::Boolean:
+                case Type::Date:
+                    return int(arg);
+            }
+            return 0;
+        }
+
+        # Returns the text of an exception with its call stack.  The argument of the exception can have code of its own
+        # that get_exception_string() calls and that can fail; the text is then made without the arguments
+        private static string debugText(hash<ExceptionInfo> ex) {
+            try {
+                return get_exception_string(ex);
+            } catch (hash<ExceptionInfo> failure) {
+                string str;
+                *hash<auto> next = ex;
+                while (next) {
+                    str += (str ? "\nchained exception: " : "") + get_exception_string(next - ("arg", "next")
+                        + {"err": validText(next.err), "desc": validText(next.desc)});
+                    next = next.next;
+                }
+                return str + sprintf("\nthe argument is not shown, as showing it raised %s: %s",
+                    validText(failure.err), validText(failure.desc));
+            }
+        }
+
+        # Returns the error or the description of an exception, which can have any type, as text; if the text is not
+        # valid in its encoding, with each byte that is no printable ASCII character as a visible escape
+        private static string validText(auto value) {
+            if (!exists value) {
+                return "";
+            }
+            string text;
+            try {
+                # the conversion of an object can run code, which can fail
+                text = value.typeCode() == NT_STRING ? value : sprintf("%s", value);
+            } catch (hash<ExceptionInfo> ex) {
+                # not the method of the value, which can be code of the value itself
+                return sprintf("<%s>", type(value));
+            }
+            try {
+                # the match checks all characters
+                if (text =~ /^/) {
+                    return text;
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                # not valid: see below
+            }
+            binary bytes = binary(text);
+            string result = "";
+            for (int i = 0, int size = bytes.size(); i < size; ++i) {
+                int byte = get_byte(bytes, i);
+                result += byte == 9 || byte == 10 || byte == 13 || (byte >= 0x20 && byte < 0x7F)
+                    ? chr(byte) : sprintf("\\x{%02X}", byte);
+            }
+            return result;
+        }
+
         # an exception can carry characters that XML cannot contain, which make_xmlrpc_fault() refuses; keep the
         # rest of the text and show each such character as a visible escape, as SoapHandler does for SOAP faults
         private static string faultText(string text) {
+            text = validText(text);
             if (text !~ /[^\x{9}\x{A}\x{D}\x{20}-\x{D7FF}\x{E000}-\x{FFFD}\x{10000}-\x{10FFFF}]/) {
                 return text;
             }
@@ -565,16 +635,14 @@ without the values that are or hold an object or code (its \c function only as t
                 #log(LL_CRITICAL, getExceptionString(ex));
 
                 # show complete exception trace if system debug option is enabled
-                string str = !debug
-                    ? sprintf("%s: %s", ex.err, ex.desc)
-                    : get_exception_string(ex);
+                string str = debug ? debugText(ex) : sprintf("%s: %s", validText(ex.err), validText(ex.desc));
 
                 hash<auto> rv = {
                     "code": 200,
                     "errlog": str,
                     "hdr": {"Content-Type": MimeTypeXml},
                     "body": buildXml(string sub (int flags) {
-                        return make_xmlrpc_fault(int(ex.arg), faultText(str), flags, cx."response-encoding");
+                        return make_xmlrpc_fault(faultCode(ex.arg), faultText(str), flags, cx."response-encoding");
                     }),
                 };
                 return utf8 ? utf8Response(rv) : rv;
