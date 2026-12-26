@@ -137,9 +137,11 @@ public class SoapClientIo {
         - \c wsdl: the URL of the web service or a @ref WSDL::WebService "WebService" object itself
         - \c wsdl_file: a path to use to load the %WSDL and create the @ref WSDL::WebService "WebService" object
         - \c url: override the complete endpoint URL given in the %WSDL; see @ref soapclientio_urls;
-          without it, the login (\c username and \c password) and the \c Authorization and \c Cookie headers in
-          \c headers are sent to the address in the %WSDL only if the %WSDL is local or has the same origin; see
-          @ref WSDL::WSDLLib::isLoginAddress() "WSDLLib::isLoginAddress()"
+          without it, the login (\c username and \c password) and the headers in \c headers that carry credentials
+          (see @ref Qore::HTTPClient::isCredentialHeader() "HTTPClient::isCredentialHeader()") are sent to the
+          address in the %WSDL only if the %WSDL is local or has the same origin; see
+          @ref WSDL::WSDLLib::isLoginAddress() "WSDLLib::isLoginAddress()"; other headers are sent to any address.
+          A %WSDL given as text counts as local: give this option if the text comes from another server
         - \c service: in case multiple service entries are found in the WSDL, give the one to be used here
         - \c port: in case multiple port entries are found in the WSDL, give the one to be used here;
           a port name containing NUL is unknown and raises \c SOAP-CLIENT-IO-ERROR
@@ -277,7 +279,8 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
             }
             wsdl = parsed instanceof WSDL::WebService ? parsed : new WSDL::WebService(parsed, {
                 "http_client": http_client, "http_headers": h.headers, "def_path": def_path,
-                "document_location": document_location ?? requested_location, "resource_locations": aliases,
+                "document_location": document_location ?? requested_location,
+                "requested_location": requested_location, "resource_locations": aliases,
             } + h.wsdl_opt);
         }
 
@@ -323,7 +326,7 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
         if (h.headers.typeCode() == NT_HASH) {
             headers += h.headers;
             if (!send_login) {
-                kept_back += (map $1, keys headers, $1.lwr() == "authorization" || $1.lwr() == "cookie");
+                kept_back += (map $1, keys headers, HTTPClient::isCredentialHeader($1));
                 headers -= kept_back;
             }
         }

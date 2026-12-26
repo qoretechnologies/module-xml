@@ -30,7 +30,8 @@ class RecordingHandler inherits HttpServer::AbstractHttpRequestHandler {
 
     hash<HttpResponseInfo> handleRequest(HttpListenerInterface listener, Socket s, hash<auto> cx, hash<auto> hdr,
             *data body) {
-        requests.push({"method": hdr.method, "auth": hdr.authorization, "cookie": hdr.cookie, "app": hdr."x-app"});
+        requests.push({"method": hdr.method, "auth": hdr.authorization, "cookie": hdr.cookie,
+            "key": hdr."x-api-key", "vendor": hdr."x-vendor-token", "own": hdr."x-example", "app": hdr."x-app"});
         if (hdr.method == "GET" && hdr.path =~ /redirect/) {
             return <HttpResponseInfo>{"code": 302, "body": "", "hdr": {"Location": target}};
         }
@@ -63,6 +64,9 @@ class SoapLoginOriginTest inherits QUnit::Test {
         const Login = {"username": "example-user", "password": "example-word"};
         const Basic = "Basic " + make_base64_string("example-user:example-word");
         const Certs = get_script_dir() + "/certs/";
+        # a name of the definition of HTTPClient::isCredentialHeader(), and one that only its pattern finds
+        const KeyHeaders = {"X-API-Key": "example-key", "X-Vendor-Token": "example-vendor"};
+        const KeyValues = {"key": "example-key", "vendor": "example-vendor"};
 
         RecordingHandler a();
         RecordingHandler b();
@@ -95,6 +99,7 @@ class SoapLoginOriginTest inherits QUnit::Test {
             addTestCase(name + ": from https to http", \httpAddress(), name);
         }
         addTestCase("SoapClient: requests without an operation", \httpRequests());
+        addTestCase("SoapClient: declared headers", \declaredHeaders());
         addTestCase("connections", \connections());
         set_return_value(main());
     }
@@ -228,13 +233,35 @@ class SoapLoginOriginTest inherits QUnit::Test {
     #! credentials in the headers of the caller; the other headers are still sent
     private headers(string name) {
         a.wsdl = wsdl(b_url);
-        # a WSDL is not retrieved with such headers, so it is given as an object
-        hash<auto> opts = {"wsdl": WSDLLib::getWebServiceFromUrl(a_url + "/service?wsdl"),
-            "headers": {"authorization": "Bearer example-token", "Cookie": "example-cookie", "X-App": "orders"}};
-        assertEq({"method": "POST", "auth": NOTHING, "cookie": NOTHING, "app": "orders"}, call(name, b, opts));
-        checkLog("authorization, Cookie");
-        assertEq({"method": "POST", "auth": "Bearer example-token", "cookie": "example-cookie", "app": "orders"},
-            call(name, b, opts + {"url": b_url + "/service"}));
+        # a WSDL is not retrieved with an Authorization or a Cookie header, so it is given as an object
+        checkHeaders(name, {"wsdl": WSDLLib::getWebServiceFromUrl(a_url + "/service?wsdl")},
+            {"authorization": "Bearer example-token", "Cookie": "example-cookie"} + KeyHeaders,
+            {"auth": "Bearer example-token", "cookie": "example-cookie"} + KeyValues,
+            "authorization, Cookie, X-API-Key, X-Vendor-Token");
+        checkHeaders(name, {"wsdl": a_url + "/service?wsdl"}, KeyHeaders, KeyValues, "X-API-Key, X-Vendor-Token");
+    }
+
+    private checkHeaders(string name, hash<auto> opts, hash<auto> credentials, hash<auto> expected, string kept_back) {
+        hash<auto> none = {"method": "POST", "auth": NOTHING, "cookie": NOTHING, "key": NOTHING, "vendor": NOTHING,
+            "own": NOTHING, "app": "orders"};
+        opts = opts + {"headers": credentials + {"X-App": "orders"}};
+        assertEq(none, call(name, b, opts), kept_back);
+        checkLog(kept_back);
+        assertEq(none + expected, call(name, b, opts + {"url": b_url + "/service"}), kept_back + ": url");
+        assertNotLogged();
+    }
+
+    #! a SoapClient takes the names of further headers that carry credentials
+    private declaredHeaders() {
+        a.wsdl = wsdl(b_url);
+        hash<auto> opts = {"wsdl": a_url + "/service?wsdl", "sensitive_headers": ("X-Example",),
+            "headers": {"x-example": "example-value", "X-App": "orders"}};
+        hash<auto> request = call("SoapClient", b, opts);
+        assertNothing(request.own);
+        assertEq("orders", request.app);
+        checkLog("x-example");
+        assertEq("example-value", call("SoapClient", b, opts + {"url": b_url + "/service"}).own);
+        assertEq("example-value", call("SoapClient", b, opts - "sensitive_headers").own, "not declared");
         assertNotLogged();
     }
 
@@ -249,7 +276,8 @@ class SoapLoginOriginTest inherits QUnit::Test {
             SoapClient client(opts + (explicit ? {"url": b_url + "/service"} : {}));
             client.get("/state");
             assertEq({"method": "GET", "auth": explicit ? "Bearer example-token" : NOTHING,
-                "cookie": explicit ? "example-cookie" : NOTHING, "app": "orders"}, b.take("GET"),
+                "cookie": explicit ? "example-cookie" : NOTHING, "key": NOTHING, "vendor": NOTHING, "own": NOTHING,
+                "app": "orders"}, b.take("GET"),
                 explicit ? "explicit address" : "address in a remote WSDL");
         }
     }
@@ -288,8 +316,50 @@ class SoapLoginOriginTest inherits QUnit::Test {
     private redirectedWsdl(string name) {
         a.target = b_url + "/service?wsdl";
         b.wsdl = wsdl(b_url);
-        assertNothing(call(name, b, Login + {"wsdl": a_url + "/redirect?wsdl"}).auth);
+        string url = a_url + "/redirect?wsdl";
+        assertNothing(call(name, b, Login + {"wsdl": url}).auth, "URL");
         checkLog("the login");
+
+        # an object keeps the location that was asked for, also when it is saved
+        WebService ws = WSDLLib::getWebServiceFromUrl(url);
+        assertEq((url,), ws.getRequestedLocations());
+        assertNothing(call(name, b, Login + {"wsdl": ws}).auth, "object");
+        checkLog("the login");
+        ws = cast<WebService>(Serializable::deserialize(ws.serialize()));
+        assertNothing(call(name, b, Login + {"wsdl": ws}).auth, "restored object");
+        checkLog("the login");
+        assertFalse(WSDLLib::isLoginAddress(ws, b_url + "/service"));
+        assertTrue(WSDLLib::isLoginAddress(ws, a_url + "/service"));
+
+        # the object that a client makes
+        hash<auto> client_opts = {"wsdl": url, "port": "Port12"};
+        ws = name == "SoapClient"
+            ? new SoapClient(client_opts).getWebService()
+            : new SoapClientIo(client_opts).getWebService();
+        assertEq((url,), ws.getRequestedLocations());
+
+        # the asynchronous operation
+        WsdlPollOperation op(url);
+        while (*hash<SocketPollInfo> info = op.continuePoll()) {
+            Socket::poll((info,), 10000);
+        }
+        assertEq((url,), cast<WebService>(op.getOutput()).getRequestedLocations());
+
+        # without the option, an address must have the origin of each location
+        *string directory;
+        *string location;
+        hash<string, string> aliases();
+        string text = WSDLLib::getWSDL(url, NOTHING, NOTHING, \directory, \location, \aliases);
+        hash<auto> opts = {"def_path": directory, "document_location": location, "resource_locations": aliases};
+        ws = new WebService(text, opts);
+        assertEq((b_url + "/service?wsdl", url), ws.getRequestedLocations());
+        assertFalse(WSDLLib::isLoginAddress(ws, a_url + "/service"));
+        assertFalse(WSDLLib::isLoginAddress(ws, b_url + "/service"));
+        assertNothing(call(name, b, Login + {"wsdl": ws}).auth, "object without the option");
+        checkLog("the login");
+        ws = new WebService(text, opts + {"requested_location": url});
+        assertTrue(WSDLLib::isLoginAddress(ws, a_url + "/service"));
+        assertFalse(WSDLLib::isLoginAddress(ws, b_url + "/service"));
     }
 
     private httpAddress(string name) {
