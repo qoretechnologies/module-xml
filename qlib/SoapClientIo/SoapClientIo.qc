@@ -118,11 +118,11 @@ public class SoapClientIo {
         #! the maximum response body size in bytes, as received and decoded; 0 for no limit
         int max_response_body_size = 0;
 
-        #! accept any server certificate; for test and development servers only
-        bool accept_all_certs = False;
-
-        #! the TLS certificate verification mode, or NOTHING for the connection manager's default
-        *int ssl_verify_mode;
+        #! the TLS options and the proxy of the connection managers of the client, from the options of the client
+        /** Read when the client is created (the client certificate and key are loaded then) and given to every
+            manager that the client creates, also the managers that close() creates again
+        */
+        hash<auto> conn_mgr_opts = {};
 
         #! default headers sent with every request
         hash<auto> headers = Headers;
@@ -168,6 +168,13 @@ public class SoapClientIo {
         - \c ssl_verify_mode: a TLS certificate verification mode, such as @ref Qore::SSL_VERIFY_PEER
           "SSL_VERIFY_PEER"; if not set, the default verification mode of the \c HttpClientIo connection
           manager applies
+        - the TLS client options of @ref HttpClientIo::HttpClientTlsOptions "HttpClientTlsOptions"
+          (\c ssl_verify_cert, \c ssl_ca_file, \c ssl_ca_path, \c ssl_trust_store, \c ssl_pinned_cert,
+          \c ssl_cert_path, \c ssl_cert_data, \c ssl_key_path, \c ssl_key_data, \c ssl_key_password and the others
+          of the list) and \c ssl_ca_cert_data: they apply to every connection of the client, also after close(); with
+          \c ssl_verify_cert @ref Qore::True "True" the server's certificate is verified whatever the process-wide TLS
+          verification mode is; without it, that mode applies, which verifies the server by default
+        - \c proxy: the URL of the HTTP proxy that every connection of the client uses
         - \c max_response_body_size: the maximum size in bytes of a response body, as received and after its
           content encoding is decoded; a larger body, such as a small compressed body that expands to a huge size,
           fails the call with \c HTTP-CLIENT-RESPONSE-BODY-TOO-LARGE as soon as the limit is exceeded (default: 0,
@@ -179,8 +186,8 @@ public class SoapClientIo {
         that cannot be selected
         @throw HTTP-ENDPOINT-URL-ERROR the selected endpoint is not a valid absolute HTTP(S) URL
 
-        @note A remote %WSDL is retrieved with an ordinary HTTP client owned by the @ref wsdlintro "WSDL" module;
-        only SOAP operation traffic uses the async connection manager.
+        @note A remote %WSDL and the documents that it imports are retrieved with an ordinary HTTP client with the
+        same TLS client options and proxy; only SOAP operation traffic uses the async connection manager.
 
         @par Example
         @code{.py}
@@ -224,6 +231,26 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
             throw "SOAP-CLIENT-IO-ERROR", "only one of 'wsdl' or 'wsdl_file' keys can be given; both were "
                 "passed";
         }
+        if (exists h.accept_all_certs) {
+            if (h.accept_all_certs.typeCode() != NT_BOOLEAN) {
+                throw "SOAP-CLIENT-IO-ERROR", sprintf("the accept_all_certs option must be a bool; got %y",
+                    h.accept_all_certs.type());
+            }
+        }
+        if (exists h.ssl_verify_mode) {
+            if (h.ssl_verify_mode.typeCode() != NT_INT) {
+                throw "SOAP-CLIENT-IO-ERROR", sprintf("the ssl_verify_mode option must be an int; got %y",
+                    h.ssl_verify_mode.type());
+            }
+        }
+        # the TLS client options of the caller, for the retrieval of the WSDL and for the connection managers; the
+        # client certificate and key are read now
+        conn_mgr_opts = ConnectionProvider::HttpConnection::getAsyncTlsManagerOptions(
+            HttpClientIo::http_client_tls_client_options(h, True, "SOAP-CLIENT-IO-ERROR"));
+        # an empty proxy URL means no proxy
+        if (exists h.proxy && (h.proxy.typeCode() != NT_STRING || h.proxy.val())) {
+            conn_mgr_opts.proxy_url = h.proxy;
+        }
         if (h.wsdl instanceof WSDL::WebService) {
             wsdl = h.wsdl;
         } else {
@@ -235,7 +262,8 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
             *string def_path;
             *string document_location;
             hash<string, string> aliases();
-            auto parsed = WSDL::WSDLLib::getWSDL(source, NOTHING, h.headers, \def_path, \document_location,
+            *HTTPClient http_client = getDocumentClient();
+            auto parsed = WSDL::WSDLLib::getWSDL(source, http_client, h.headers, \def_path, \document_location,
                 \aliases);
             if (!exists parsed) {
                 throw "SOAP-CLIENT-IO-ERROR", "missing wsdl in SoapClientIo::constructor()";
@@ -245,7 +273,7 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
                 aliases{requested_location} = document_location;
             }
             wsdl = parsed instanceof WSDL::WebService ? parsed : new WSDL::WebService(parsed, {
-                "http_headers": h.headers, "def_path": def_path,
+                "http_client": http_client, "http_headers": h.headers, "def_path": def_path,
                 "document_location": document_location ?? requested_location, "resource_locations": aliases,
             } + h.wsdl_opt);
         }
@@ -277,20 +305,6 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
         connect_timeout = h.connect_timeout ?? DefaultConnectTimeout;
         io_timeout = h.timeout ?? DefaultTimeout;
         http_protocol = h.http_protocol ?? "auto";
-        if (exists h.accept_all_certs) {
-            if (h.accept_all_certs.typeCode() != NT_BOOLEAN) {
-                throw "SOAP-CLIENT-IO-ERROR", sprintf("the accept_all_certs option must be a bool; got %y",
-                    h.accept_all_certs.type());
-            }
-            accept_all_certs = h.accept_all_certs;
-        }
-        if (exists h.ssl_verify_mode) {
-            if (h.ssl_verify_mode.typeCode() != NT_INT) {
-                throw "SOAP-CLIENT-IO-ERROR", sprintf("the ssl_verify_mode option must be an int; got %y",
-                    h.ssl_verify_mode.type());
-            }
-            ssl_verify_mode = h.ssl_verify_mode;
-        }
         if (exists h.max_response_body_size) {
             if (h.max_response_body_size.typeCode() != NT_INT || h.max_response_body_size < 0) {
                 throw "SOAP-CLIENT-IO-ERROR", sprintf("the max_response_body_size option must be a non-negative int; "
@@ -724,6 +738,32 @@ auto result = client.getSoapResponse("echo", "/resource");
         return supplied;
     }
 
+    #! returns the client that retrieves the WSDL and its imports, or NOTHING if no TLS or proxy option is given
+    /** An \c HTTPClient takes the verification of the server as \c ssl_verify_cert only, and the client certificate
+        and key that were already read as data
+    */
+    private *HTTPClient getDocumentClient() {
+        if (!conn_mgr_opts) {
+            return;
+        }
+        hash<auto> opts = conn_mgr_opts{"ssl_ca_file", "ssl_ca_path", "ssl_trust_store", "ssl_pinned_cert"};
+        if (conn_mgr_opts.proxy_url) {
+            opts.proxy = conn_mgr_opts.proxy_url;
+        }
+        if (conn_mgr_opts.accept_all_certs) {
+            opts.ssl_verify_cert = False;
+        } else if (exists conn_mgr_opts.ssl_verify_mode) {
+            opts.ssl_verify_cert = (conn_mgr_opts.ssl_verify_mode & SSL_VERIFY_PEER) != 0;
+        }
+        if (conn_mgr_opts.client_cert) {
+            opts.ssl_cert_data = conn_mgr_opts.client_cert.getDER();
+        }
+        if (conn_mgr_opts.client_pk) {
+            opts.ssl_key_data = conn_mgr_opts.client_pk.getDER();
+        }
+        return new HTTPClient(opts);
+    }
+
     #! returns the current connection manager; a concurrent close() swaps it under the lock
     private HttpClientIo::HttpClientConnectionManager getManager() {
         AutoLock al(mgr_lock);
@@ -732,15 +772,15 @@ auto result = client.getSoapResponse("echo", "/resource");
 
     #! creates the async connection manager used for every request
     private HttpClientIo::HttpClientConnectionManager createConnectionManager() {
-        return new HttpClientIo::HttpClientConnectionManager(
+        hash<HttpClientIo::HttpClientConnectionManagerOptions> mgr_opts =
             <HttpClientIo::HttpClientConnectionManagerOptions>{
                 "connect_timeout": connect_timeout,
                 "request_timeout": io_timeout,
                 "protocol": http_protocol,
                 "max_response_body_size": max_response_body_size,
-                "accept_all_certs": accept_all_certs,
-                "ssl_verify_mode": ssl_verify_mode,
-            });
+            };
+        mgr_opts += conn_mgr_opts;
+        return new HttpClientIo::HttpClientConnectionManager(mgr_opts);
     }
     #! @endcond
 }

@@ -74,6 +74,12 @@ public class XmlRpcClientIo {
         #! Async I/O connection manager for all HTTP requests
         HttpClientIo::HttpClientConnectionManager mgr;
 
+        #! the TLS options and the proxy of the connection managers of the client, from the options of the client
+        /** Read when the client is created (the client certificate and key are loaded then) and given to every
+            manager that the client creates, also the managers that close() creates again
+        */
+        hash<auto> conn_mgr_opts = {};
+
         #! Connect timeout in milliseconds
         int connect_timeout;
 
@@ -103,9 +109,18 @@ public class XmlRpcClientIo {
         - \c headers: extra default headers as a hash; a value that is not a string is converted to a string, and
           the elements of a list are sent as repeated headers; a hash, \c NULL or missing value raises
           \c RUNTIME-TYPE-ERROR
+        - the TLS client options of @ref HttpClientIo::HttpClientTlsOptions "HttpClientTlsOptions"
+          (\c ssl_verify_cert, \c ssl_ca_file, \c ssl_ca_path, \c ssl_trust_store, \c ssl_pinned_cert,
+          \c ssl_cert_path, \c ssl_cert_data, \c ssl_key_path, \c ssl_key_data, \c ssl_key_password and the others
+          of the list) and \c ssl_ca_cert_data: they apply to every connection of the client, also after close(); with
+          \c ssl_verify_cert @ref Qore::True "True" the server's certificate is verified whatever the process-wide TLS
+          verification mode is; without it, that mode applies, which verifies the server by default
+        - \c proxy: the URL of the HTTP proxy that every connection of the client uses
 
         @see xmlrpcclientio_urls
         @throw HTTP-ENDPOINT-URL-ERROR the endpoint URL or fallback path is invalid
+        @throw HTTPCLIENT-OPTION-ERROR a TLS client option is invalid; the exception names the option but not its
+        value
 
         @par Example:
         @code{.py}
@@ -121,6 +136,12 @@ XmlRpcClientIo client("http://localhost:8080/RPC2", {"timeout": 30000});
         io_timeout = opts.timeout ?? DefaultTimeout;
         http_protocol = opts.http_protocol;
         logger = opts.logger;
+        # the TLS client options of the caller; the client certificate and key are read now
+        conn_mgr_opts = ConnectionProvider::HttpConnection::getAsyncTlsManagerOptions(opts);
+        # an empty proxy URL means no proxy
+        if (exists opts.proxy && (opts.proxy.typeCode() != NT_STRING || opts.proxy.val())) {
+            conn_mgr_opts.proxy_url = opts.proxy;
+        }
 
         default_headers = {
             "Content-Type": DefaultContentType,
@@ -142,6 +163,8 @@ XmlRpcClientIo client("http://localhost:8080/RPC2", {"timeout": 30000});
 
         @see xmlrpcclientio_urls
         @throw HTTP-ENDPOINT-URL-ERROR the endpoint URL or fallback path is invalid
+        @throw HTTPCLIENT-OPTION-ERROR a TLS client option is invalid; the exception names the option but not its
+        value
 
         @par Example:
         @code{.py}
@@ -161,6 +184,12 @@ XmlRpcClientIo client({"url": "http://localhost:8080/RPC2", "timeout": 30000});
         io_timeout = opts.timeout ?? DefaultTimeout;
         http_protocol = opts.http_protocol;
         logger = opts.logger;
+        # the TLS client options of the caller; the client certificate and key are read now
+        conn_mgr_opts = ConnectionProvider::HttpConnection::getAsyncTlsManagerOptions(opts);
+        # an empty proxy URL means no proxy
+        if (exists opts.proxy && (opts.proxy.typeCode() != NT_STRING || opts.proxy.val())) {
+            conn_mgr_opts.proxy_url = opts.proxy;
+        }
 
         default_headers = {
             "Content-Type": DefaultContentType,
@@ -368,12 +397,14 @@ hash<auto> result = client.callArgsWithInfo(\info, "method.name", arg_list);
 
     #! Internal: Creates a new HttpClientConnectionManager
     private HttpClientIo::HttpClientConnectionManager createConnectionManager() {
-        return new HttpClientIo::HttpClientConnectionManager(
+        hash<HttpClientIo::HttpClientConnectionManagerOptions> mgr_opts =
             <HttpClientIo::HttpClientConnectionManagerOptions>{
                 "connect_timeout": connect_timeout,
                 "request_timeout": io_timeout,
                 "protocol": http_protocol ?? "auto",
-            });
+            };
+        mgr_opts += conn_mgr_opts;
+        return new HttpClientIo::HttpClientConnectionManager(mgr_opts);
     }
 
     #! Internal: Maps custom URL schemes to http/https

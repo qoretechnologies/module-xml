@@ -1,0 +1,410 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# TLS client options and proxy of the async clients: XmlRpcClientIo, WebDavClientIo and SoapClientIo, with their connections
+
+%modern
+
+%requires xml
+%requires QUnit
+%requires HttpServer
+%requires Util
+%requires ../qlib/WSDL.qm
+%requires ../qlib/WebDavClient.qm
+%requires ../qlib/XmlRpcClientIo
+%requires ../qlib/WebDavClientIo
+%requires ../qlib/SoapClientIo
+
+%exec-class TlsClientOptionsTest
+
+#! answers every request and counts them; a WSDL request gets the WSDL
+class CountingHandler inherits HttpServer::AbstractHttpRequestHandler {
+    public {
+        Counter requests();
+        string wsdl;
+        #! the document that the path "/types.xsd" gives
+        string types;
+    }
+
+    constructor(string wsdl) {
+        self.wsdl = wsdl;
+    }
+
+    hash<HttpResponseInfo> handleRequest(HttpListenerInterface listener, Socket s, hash<auto> cx, hash<auto> hdr,
+            *data body) {
+        requests.inc();
+        if (hdr.method == "GET") {
+            return <HttpResponseInfo>{"code": 200, "body": hdr.path =~ /types/ ? types : wsdl,
+                "hdr": {"Content-Type": "text/xml"}};
+        }
+        return hdr.method == "OPTIONS"
+            ? <HttpResponseInfo>{"code": 200, "hdr": {"DAV": "1"}}
+            : <HttpResponseInfo>{"code": 200, "body": make_xmlrpc_response("ok"),
+                "hdr": {"Content-Type": "text/xml"}};
+    }
+}
+
+#! an HTTP proxy on the loopback interface that records the first line of each request and refuses it
+class RefusingProxy {
+    public {
+        string url;
+        Queue lines();
+    }
+
+    private {
+        Socket listener();
+        Counter running(1);
+        bool stopped;
+        int port;
+    }
+
+    constructor() {
+        listener.bindINET("127.0.0.1", 0, True);
+        listener.listen();
+        port = listener.getSocketInfo().port;
+        url = sprintf("http://127.0.0.1:%d", port);
+        background run();
+    }
+
+    #! ends the thread; it has a reference to the object, so the destructor would not run before
+    stop() {
+        stopped = True;
+        # ends the accept() of the thread
+        Socket wake();
+        wake.connectINET("127.0.0.1", port);
+        running.waitForZero();
+    }
+
+    private run() {
+        on_exit running.dec();
+        while (True) {
+            Socket s = listener.accept();
+            if (stopped) {
+                break;
+            }
+            try {
+                hash<auto> hdr = s.readHTTPHeader(10s);
+                lines.push(hdr.method + " " + hdr.path);
+                s.send("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            } catch (hash<ExceptionInfo> ex) {
+                lines.push(ex.err);
+            }
+        }
+    }
+}
+
+class TlsClientOptionsTest inherits QUnit::Test {
+    private {
+        const Certs = get_script_dir() + "/certs/tls/";
+
+        HttpServer server;
+        CountingHandler handler;
+        #! certificate name -> URL
+        hash<string, string> urls;
+        string ca = ReadOnlyFile::readTextFile(Certs + "ca.pem");
+        string other_ca = ReadOnlyFile::readTextFile(Certs + "other-ca.pem");
+        string wsdl = ReadOnlyFile::readTextFile(get_script_dir() + "/wsdl-interop/soap-envelope-peer/contract.wsdl");
+
+        #! client name -> code that makes one request with a client of a connection
+        hash<string, code<nothing(string, hash<auto>)>> clients = {
+            "xmlrpcios": \xmlRpcConnection(),
+            "webdavios": \webDavConnection(),
+            "soapios": \soapConnection(),
+            "soapios WSDL": \soapWsdlConnection(),
+            "XmlRpcClientIo": \xmlRpcClient(),
+            "XmlRpcClientIo (hash)": \xmlRpcHashClient(),
+        };
+    }
+
+    constructor() : QUnit::Test("TLS client options of the async clients", "1.0", \ARGV) {
+        foreach string name in (keys clients) {
+            addTestCase(name + ": server certificate", \serverCertificate(), name);
+            addTestCase(name + ": pinned certificate", \pinnedCertificate(), name);
+            addTestCase(name + ": client certificate", \clientCertificate(), name);
+            addTestCase(name + ": proxy", \proxy(), name);
+        }
+        addTestCase("options after close()", \afterClose());
+        addTestCase("SoapClientIo verification mode", \soapVerifyMode());
+        addTestCase("schema that a WSDL imports", \importedSchema());
+        addTestCase("invalid options", \invalidOptions());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        handler = new CountingHandler(wsdl);
+        server = new HttpServer();
+        server.setDefaultHandler("count", handler);
+        foreach string name in ("good", "self-signed", "wrong-name", "expired") {
+            urls{name} = listen(name);
+        }
+        urls.mtls = listen("good", True);
+    }
+
+    globalTearDown() {
+        delete server;
+    }
+
+    private string listen(string cert, bool client_cert = False) {
+        return sprintf("127.0.0.1:%d", server.addListener(<HttpListenerOptionInfo>{
+            "node": "127.0.0.1",
+            "service": 0,
+            "cert": new SSLCertificate(ReadOnlyFile::readTextFile(Certs + cert + ".pem")),
+            "key": new SSLPrivateKey(ReadOnlyFile::readTextFile(Certs + cert + ".key")),
+            "get_remote_certs": client_cert,
+            "ssl_verify_flags": client_cert ? SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT : SSL_VERIFY_NONE,
+        }).port);
+    }
+
+    private nothing xmlRpcConnection(string host, hash<auto> opts) {
+        XmlRpcIoConnection conn({"name": "x", "url": "xmlrpcios://" + host, "opts": opts});
+        XmlRpcClientIo client = conn.get();
+        on_exit client.close();
+        client.call("test");
+    }
+
+    private nothing xmlRpcClient(string host, hash<auto> opts) {
+        XmlRpcClientIo client("https://" + host, opts);
+        on_exit client.close();
+        client.call("test");
+    }
+
+    private nothing xmlRpcHashClient(string host, hash<auto> opts) {
+        XmlRpcClientIo client({"url": "https://" + host} + opts);
+        on_exit client.close();
+        client.call("test");
+    }
+
+    private nothing webDavConnection(string host, hash<auto> opts) {
+        WebDavIoConnection conn("w", "w", "webdavios://" + host, {}, opts);
+        WebDavClientIo client = conn.get();
+        on_exit client.close();
+        client.options();
+    }
+
+    # the WSDL is given as text, so that only the call goes to the server
+    private nothing soapConnection(string host, hash<auto> opts) {
+        SoapIoConnection conn({"name": "s", "url": "soapios://" + host,
+            "opts": opts + {"wsdl": wsdl, "port": "Port11", "target_url": "https://" + host}});
+        SoapClientIo client = conn.get();
+        on_exit client.close();
+        try {
+            client.callOperation("echo", {"body": "x"});
+        } catch (hash<ExceptionInfo> ex) {
+            # the answer of the test server is no SOAP message
+            if (ex.err !~ /^(WSDL|SOAP|PARSE-XML)/) {
+                rethrow;
+            }
+        }
+    }
+
+    # the WSDL is read from the server, and no call is made
+    private nothing soapWsdlConnection(string host, hash<auto> opts) {
+        SoapIoConnection conn({"name": "s", "url": "soapios://" + host, "opts": opts + {"port": "Port11"}});
+        SoapClientIo client = conn.get();
+        client.close();
+    }
+
+    private accepted(string label, string client, string cert, hash<auto> opts) {
+        int count = handler.requests.getCount();
+        try {
+            clients{client}(urls{cert}, opts);
+        } catch (hash<ExceptionInfo> ex) {
+            fail(sprintf("%s: %s: %s", label, ex.err, ex.desc));
+            return;
+        }
+        assertEq(count + 1, handler.requests.getCount(), label);
+    }
+
+    private refused(string label, string client, string cert, hash<auto> opts) {
+        int count = handler.requests.getCount();
+        *hash<ExceptionInfo> error;
+        try {
+            clients{client}(urls{cert}, opts);
+        } catch (hash<ExceptionInfo> ex) {
+            error = ex;
+        }
+        assertRegex("SSL|TLS|certificate", (error.err ?? "no error") + ": " + error.desc, label);
+        assertEq(count, handler.requests.getCount(), label + ": nothing sent");
+    }
+
+    serverCertificate(string client) {
+        TlsVerifyMode saved = get_global_tls_verify_mode();
+        on_exit set_global_tls_verify_mode(saved);
+        foreach TlsVerifyMode mode in (TlsVerifyMode::Strict, TlsVerifyMode::Tolerant) {
+            set_global_tls_verify_mode(mode);
+            bool strict = mode == TlsVerifyMode::Strict;
+            string pfx = (strict ? "strict" : "tolerant") + ": ";
+
+            # without an option, the process-wide mode decides
+            foreach string cert in ("good", "self-signed", "wrong-name", "expired") {
+                if (strict) {
+                    refused(pfx + cert + ", no option", client, cert, {});
+                } else {
+                    accepted(pfx + cert + ", no option", client, cert, {});
+                }
+                # with an option, it does not
+                refused(pfx + cert + ", verified without a CA", client, cert, {"ssl_verify_cert": True});
+                accepted(pfx + cert + ", not verified", client, cert, {"ssl_verify_cert": False});
+            }
+            foreach hash<auto> trust in (
+                {"ssl_ca_file": Certs + "ca.pem"},
+                {"ssl_ca_path": Certs + "ca-dir"},
+                {"ssl_ca_cert_data": ca},
+            ) {
+                string opt = trust.firstKey();
+                accepted(pfx + opt, client, "good", {"ssl_verify_cert": True} + trust);
+                foreach string cert in ("self-signed", "wrong-name", "expired") {
+                    refused(pfx + opt + ", " + cert, client, cert, {"ssl_verify_cert": True} + trust);
+                }
+                # a CA alone is used too
+                accepted(pfx + opt + " alone", client, "good", trust);
+                if (strict) {
+                    refused(pfx + opt + " alone, self-signed", client, "self-signed", trust);
+                }
+            }
+            refused(pfx + "another CA", client, "good", {"ssl_verify_cert": True, "ssl_ca_cert_data": other_ca});
+        }
+    }
+
+    # a pinned certificate is the only one that is accepted, whatever the other options are
+    pinnedCertificate(string client) {
+        TlsVerifyMode saved = get_global_tls_verify_mode();
+        on_exit set_global_tls_verify_mode(saved);
+        string pin = ReadOnlyFile::readTextFile(Certs + "self-signed.pem");
+        foreach TlsVerifyMode mode in (TlsVerifyMode::Strict, TlsVerifyMode::Tolerant) {
+            set_global_tls_verify_mode(mode);
+            string pfx = (mode == TlsVerifyMode::Strict ? "strict" : "tolerant") + ": ";
+            accepted(pfx + "the pinned certificate", client, "self-signed", {"ssl_pinned_cert": pin});
+            refused(pfx + "another certificate", client, "good", {"ssl_pinned_cert": pin});
+            refused(pfx + "another certificate, valid for the CA", client, "good",
+                {"ssl_pinned_cert": pin, "ssl_verify_cert": True, "ssl_ca_cert_data": ca});
+            refused(pfx + "another certificate, no verification", client, "good",
+                {"ssl_pinned_cert": pin, "ssl_verify_cert": False});
+        }
+    }
+
+    # every request goes to the proxy, and none to the server
+    proxy(string client) {
+        RefusingProxy proxy();
+        on_exit proxy.stop();
+        int count = handler.requests.getCount();
+        bool failed;
+        try {
+            clients{client}(urls.good, {"ssl_verify_cert": True, "ssl_ca_cert_data": ca, "proxy": proxy.url});
+        } catch () {
+            failed = True;
+        }
+        assertTrue(failed, "refused by the proxy");
+        assertEq(count, handler.requests.getCount(), "no request to the server");
+        assertEq("CONNECT " + urls.good, proxy.lines.get(10s));
+        # an empty value is no proxy
+        accepted("empty proxy", client, "good", {"ssl_verify_cert": True, "ssl_ca_cert_data": ca, "proxy": ""});
+    }
+
+    clientCertificate(string client) {
+        hash<auto> trust = {"ssl_verify_cert": True, "ssl_ca_cert_data": ca};
+        int count = handler.requests.getCount();
+        # the server ends the connection; which error the client sees depends on the moment
+        bool failed;
+        try {
+            clients{client}(urls.mtls, trust);
+        } catch () {
+            failed = True;
+        }
+        assertTrue(failed, "refused without a client certificate");
+        assertEq(count, handler.requests.getCount(), "without a client certificate: nothing sent");
+        accepted("client certificate as files", client, "mtls", trust
+            + {"ssl_cert_path": Certs + "good.pem", "ssl_key_path": Certs + "good.key"});
+    }
+
+    # close() creates the connection manager again
+    afterClose() {
+        hash<auto> trust = {"ssl_verify_cert": True, "ssl_ca_cert_data": ca};
+        XmlRpcClientIo xmlrpc("https://" + urls.good, trust);
+        xmlrpc.close();
+        assertEq("ok", xmlrpc.call("test").params, "XmlRpcClientIo");
+        xmlrpc.close();
+        WebDavClientIo webdav({"url": "https://" + urls.good} + trust);
+        webdav.close();
+        assertEq(("1",), webdav.options(), "WebDavClientIo");
+        webdav.close();
+        int count = handler.requests.getCount();
+        SoapClientIo soap({"wsdl": wsdl, "port": "Port11", "url": "https://" + urls.good} + trust);
+        soap.close();
+        try {
+            soap.callOperation("echo", {"body": "x"});
+        } catch (hash<ExceptionInfo> ex) {
+            assertRegex("^(WSDL|SOAP|PARSE-XML)", ex.err, "SoapClientIo: no TLS error");
+        }
+        soap.close();
+        assertEq(count + 1, handler.requests.getCount(), "SoapClientIo");
+    }
+
+    # the options that SoapClientIo already had, for the WSDL and for the calls
+    soapVerifyMode() {
+        TlsVerifyMode saved = get_global_tls_verify_mode();
+        on_exit set_global_tls_verify_mode(saved);
+        foreach string client in ("soapios", "soapios WSDL") {
+            set_global_tls_verify_mode(TlsVerifyMode::Strict);
+            code<nothing(string, hash<auto>)> run = client == "soapios" ? \soapClient() : \soapWsdlClient();
+            clients."direct" = run;
+            accepted(client + ": accept_all_certs", "direct", "self-signed", {"accept_all_certs": True});
+            accepted(client + ": SSL_VERIFY_NONE", "direct", "self-signed", {"ssl_verify_mode": SSL_VERIFY_NONE});
+            set_global_tls_verify_mode(TlsVerifyMode::Tolerant);
+            refused(client + ": SSL_VERIFY_PEER", "direct", "self-signed", {"ssl_verify_mode": SSL_VERIFY_PEER});
+        }
+    }
+
+    # a document that the WSDL references is read with the same options as the WSDL
+    importedSchema() {
+        on_exit handler.wsdl = wsdl;
+        handler.types = "<x:schema xmlns:x=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:imported\">"
+            "<x:element name=\"other\" type=\"x:string\"/></x:schema>";
+        handler.wsdl = replace(wsdl, "<w:types>", "<w:types><x:schema><x:import namespace=\"urn:imported\" "
+            "schemaLocation=\"types.xsd\"/></x:schema>");
+        assertNeq(wsdl, handler.wsdl, "the WSDL has the import");
+        int count = handler.requests.getCount();
+        soapWsdlConnection(urls.good, {"ssl_verify_cert": True, "ssl_ca_cert_data": ca});
+        assertEq(count + 2, handler.requests.getCount(), "the WSDL and the schema");
+    }
+
+    private nothing soapClient(string host, hash<auto> opts) {
+        SoapClientIo client({"wsdl": wsdl, "port": "Port11", "url": "https://" + host} + opts);
+        on_exit client.close();
+        try {
+            client.callOperation("echo", {"body": "x"});
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err !~ /^(WSDL|SOAP|PARSE-XML)/) {
+                rethrow;
+            }
+        }
+    }
+
+    private nothing soapWsdlClient(string host, hash<auto> opts) {
+        SoapClientIo client({"wsdl": "https://" + host, "port": "Port11"} + opts);
+        client.close();
+    }
+
+    # a wrong value is refused when the client is created, and is not shown
+    invalidOptions() {
+        hash<auto> bad = {"ssl_verify_cert": "invoice-71"};
+        foreach hash<auto> i in (
+            {"err": "HTTPCLIENT-OPTION-ERROR", "call": sub () { new XmlRpcClientIo("https://127.0.0.1:1", bad); }},
+            {"err": "HTTPCLIENT-OPTION-ERROR",
+                "call": sub () { new WebDavClientIo({"url": "https://127.0.0.1:1"} + bad); }},
+            {"err": "SOAP-CLIENT-IO-ERROR",
+                "call": sub () { new SoapClientIo({"wsdl": wsdl, "port": "Port11"} + bad); }},
+        ) {
+            try {
+                i.call();
+                fail(i.err);
+            } catch (hash<ExceptionInfo> ex) {
+                assertEq(i.err, ex.err);
+                assertRegex("ssl_verify_cert", ex.desc);
+                assertNRegex("invoice-71", ex.desc);
+            }
+        }
+    }
+}
