@@ -116,6 +116,9 @@ public class XmlRpcClientIo {
           \c ssl_verify_cert @ref Qore::True "True" the server's certificate is verified whatever the process-wide TLS
           verification mode is; without it, that mode applies, which verifies the server by default
         - \c proxy: the URL of the HTTP proxy that every connection of the client uses
+        - \c sensitive_headers: a list of names of further headers that carry credentials: they are not sent to
+          another origin on a redirect, as the headers that
+          @ref Qore::HTTPClient::isCredentialHeader() "HTTPClient::isCredentialHeader()" names
 
         @see xmlrpcclientio_urls
         @throw HTTP-ENDPOINT-URL-ERROR the endpoint URL or fallback path is invalid
@@ -141,6 +144,10 @@ XmlRpcClientIo client("http://localhost:8080/RPC2", {"timeout": 30000});
         # an empty proxy URL means no proxy
         if (exists opts.proxy && (opts.proxy.typeCode() != NT_STRING || opts.proxy.val())) {
             conn_mgr_opts.proxy_url = opts.proxy;
+        }
+        if (exists opts.sensitive_headers) {
+            conn_mgr_opts.sensitive_headers = HttpClientIo::HttpClientConnectionManager::checkSensitiveHeaderNames(
+                opts.sensitive_headers);
         }
 
         default_headers = {
@@ -189,6 +196,10 @@ XmlRpcClientIo client({"url": "http://localhost:8080/RPC2", "timeout": 30000});
         # an empty proxy URL means no proxy
         if (exists opts.proxy && (opts.proxy.typeCode() != NT_STRING || opts.proxy.val())) {
             conn_mgr_opts.proxy_url = opts.proxy;
+        }
+        if (exists opts.sensitive_headers) {
+            conn_mgr_opts.sensitive_headers = HttpClientIo::HttpClientConnectionManager::checkSensitiveHeaderNames(
+                opts.sensitive_headers);
         }
 
         default_headers = {

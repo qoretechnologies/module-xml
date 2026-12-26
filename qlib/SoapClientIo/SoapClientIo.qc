@@ -138,10 +138,10 @@ public class SoapClientIo {
         - \c wsdl_file: a path to use to load the %WSDL and create the @ref WSDL::WebService "WebService" object
         - \c url: override the complete endpoint URL given in the %WSDL; see @ref soapclientio_urls;
           without it, the login (\c username and \c password) and the headers in \c headers that carry credentials
-          (see @ref Qore::HTTPClient::isCredentialHeader() "HTTPClient::isCredentialHeader()") are sent to the
-          address in the %WSDL only if the %WSDL is local or has the same origin; see
-          @ref WSDL::WSDLLib::isLoginAddress() "WSDLLib::isLoginAddress()"; other headers are sent to any address.
-          A %WSDL given as text counts as local: give this option if the text comes from another server
+          (see @ref Qore::HTTPClient::isCredentialHeader() "HTTPClient::isCredentialHeader()"; also those named in
+          \c sensitive_headers) are sent to the address in the %WSDL only if the %WSDL is local or has the same
+          origin; see @ref WSDL::WSDLLib::isLoginAddress() "WSDLLib::isLoginAddress()"; other headers are sent to any
+          address. A %WSDL given as text counts as local: give this option if the text comes from another server
         - \c service: in case multiple service entries are found in the WSDL, give the one to be used here
         - \c port: in case multiple port entries are found in the WSDL, give the one to be used here;
           a port name containing NUL is unknown and raises \c SOAP-CLIENT-IO-ERROR
@@ -180,6 +180,9 @@ public class SoapClientIo {
           \c ssl_verify_cert @ref Qore::True "True" the server's certificate is verified whatever the process-wide TLS
           verification mode is; without it, that mode applies, which verifies the server by default
         - \c proxy: the URL of the HTTP proxy that every connection of the client uses
+        - \c sensitive_headers: a list of names of further headers that carry credentials: they are not sent to
+          another origin on a redirect, as the headers that
+          @ref Qore::HTTPClient::isCredentialHeader() "HTTPClient::isCredentialHeader()" names
         - \c max_response_body_size: the maximum size in bytes of a response body, as received and after its
           content encoding is decoded; a larger body, such as a small compressed body that expands to a huge size,
           fails the call with \c HTTP-CLIENT-RESPONSE-BODY-TOO-LARGE as soon as the limit is exceeded (default: 0,
@@ -256,6 +259,10 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
         if (exists h.proxy && (h.proxy.typeCode() != NT_STRING || h.proxy.val())) {
             conn_mgr_opts.proxy_url = h.proxy;
         }
+        if (exists h.sensitive_headers) {
+            conn_mgr_opts.sensitive_headers = HttpClientIo::HttpClientConnectionManager::checkSensitiveHeaderNames(
+                h.sensitive_headers);
+        }
         if (h.wsdl instanceof WSDL::WebService) {
             wsdl = h.wsdl;
         } else {
@@ -326,7 +333,9 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
         if (h.headers.typeCode() == NT_HASH) {
             headers += h.headers;
             if (!send_login) {
-                kept_back += (map $1, keys headers, HTTPClient::isCredentialHeader($1));
+                list<string> declared = (map $1.lwr(), conn_mgr_opts.sensitive_headers) ?? ();
+                kept_back += (map $1, keys headers, HTTPClient::isCredentialHeader($1)
+                    || inlist($1.lwr(), declared));
                 headers -= kept_back;
             }
         }
@@ -776,6 +785,9 @@ auto result = client.getSoapResponse("echo", "/resource");
         hash<auto> opts = conn_mgr_opts{"ssl_ca_file", "ssl_ca_path", "ssl_trust_store", "ssl_pinned_cert"};
         if (conn_mgr_opts.proxy_url) {
             opts.proxy = conn_mgr_opts.proxy_url;
+        }
+        if (conn_mgr_opts.sensitive_headers) {
+            opts.sensitive_headers = conn_mgr_opts.sensitive_headers;
         }
         if (conn_mgr_opts.accept_all_certs) {
             opts.ssl_verify_cert = False;
