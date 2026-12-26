@@ -136,7 +136,10 @@ public class SoapClientIo {
     /** @param h valid option keys:
         - \c wsdl: the URL of the web service or a @ref WSDL::WebService "WebService" object itself
         - \c wsdl_file: a path to use to load the %WSDL and create the @ref WSDL::WebService "WebService" object
-        - \c url: override the complete endpoint URL given in the %WSDL; see @ref soapclientio_urls
+        - \c url: override the complete endpoint URL given in the %WSDL; see @ref soapclientio_urls;
+          without it, the login (\c username and \c password) and the \c Authorization and \c Cookie headers in
+          \c headers are sent to the address in the %WSDL only if the %WSDL is local or has the same origin; see
+          @ref WSDL::WSDLLib::isLoginAddress() "WSDLLib::isLoginAddress()"
         - \c service: in case multiple service entries are found in the WSDL, give the one to be used here
         - \c port: in case multiple port entries are found in the WSDL, give the one to be used here;
           a port name containing NUL is unknown and raises \c SOAP-CLIENT-IO-ERROR
@@ -313,13 +316,34 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
             max_response_body_size = h.max_response_body_size;
         }
         logger = h.logger;
+        # the address in a remote WSDL gets the login only if it has the origin of the WSDL
+        bool send_login = exists h.url || WSDL::WSDLLib::isLoginAddress(h.wsdl_file ?? h.wsdl, url);
+        # what is not sent to the address
+        list<string> kept_back = ();
         if (h.headers.typeCode() == NT_HASH) {
             headers += h.headers;
+            if (!send_login) {
+                kept_back += (map $1, keys headers, $1.lwr() == "authorization" || $1.lwr() == "cookie");
+                headers -= kept_back;
+            }
         }
         # Credentials supplied as options or in the endpoint URL become a Basic authorization default;
         # silently dropping them would send unauthenticated requests to a protected service.
-        *string username = h.username ?? parse_url(url).username;
-        *string password = h.password ?? parse_url(url).password;
+        *string username = parse_url(url).username;
+        *string password = parse_url(url).password;
+        if (exists h.username || exists h.password) {
+            if (send_login) {
+                username = h.username ?? username;
+                password = h.password ?? password;
+            } else {
+                kept_back += "the login";
+            }
+        }
+        if (kept_back && logger) {
+            logger.warn("not sent to %y, the address in the WSDL, because the WSDL has another origin: %s; use the "
+                "\"url\" option (\"target_url\" in a connection) to give the address", WSDL::WSDLLib::maskUrl(url),
+                (foldl $1 + ", " + $2, kept_back));
+        }
         if (exists username || exists password) {
             headers.Authorization = "Basic " + make_base64_string(sprintf("%s:%s", username ?? "",
                 password ?? ""));

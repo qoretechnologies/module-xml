@@ -1,0 +1,346 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# The login of a SOAP client and the address in a remote WSDL: SoapClient, SoapClientIo and their connections
+
+%modern
+
+%requires xml
+%requires QUnit
+%requires HttpServer
+%requires FsUtil
+%requires Logger
+%requires Util
+%requires ../qlib/WSDL.qm
+%requires ../qlib/SoapClient.qm
+%requires ../qlib/SoapClientIo
+
+%exec-class SoapLoginOriginTest
+
+#! serves a WSDL and a SOAP operation and records the login headers of each request
+class RecordingHandler inherits HttpServer::AbstractHttpRequestHandler {
+    public {
+        Queue requests();
+        string wsdl = "";
+        #! where "/redirect" points
+        string target = "";
+    }
+
+    hash<HttpResponseInfo> handleRequest(HttpListenerInterface listener, Socket s, hash<auto> cx, hash<auto> hdr,
+            *data body) {
+        requests.push({"method": hdr.method, "auth": hdr.authorization, "cookie": hdr.cookie, "app": hdr."x-app"});
+        if (hdr.method == "GET" && hdr.path =~ /redirect/) {
+            return <HttpResponseInfo>{"code": 302, "body": "", "hdr": {"Location": target}};
+        }
+        return hdr.method == "GET"
+            ? <HttpResponseInfo>{"code": 200, "body": wsdl, "hdr": {"Content-Type": "text/xml"}}
+            : <HttpResponseInfo>{"code": 200, "body": "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\">"
+                "<s:Body><t:value xmlns:t=\"urn:soap-envelope-test\">ok</t:value></s:Body></s:Envelope>",
+                "hdr": {"Content-Type": "application/soap+xml"}};
+    }
+
+    #! returns the only request with the given method since the last call
+    hash<auto> take(string method) {
+        list<hash<auto>> l = ();
+        while (requests.size()) {
+            hash<auto> h = requests.get();
+            if (h.method == method) {
+                l += h;
+            }
+        }
+        if (l.size() != 1) {
+            throw "TEST-ERROR", sprintf("%d %s requests", l.size(), method);
+        }
+        return l[0];
+    }
+}
+
+class SoapLoginOriginTest inherits QUnit::Test {
+    private {
+        # invented login
+        const Login = {"username": "example-user", "password": "example-word"};
+        const Basic = "Basic " + make_base64_string("example-user:example-word");
+        const Certs = get_script_dir() + "/certs/";
+
+        RecordingHandler a();
+        RecordingHandler b();
+        list<HttpServer> servers = ();
+        #! the origins: http and https server of a, http server of b
+        string a_url;
+        string a_tls_url;
+        string b_url;
+        string source = ReadOnlyFile::readTextFile(get_script_dir()
+            + "/wsdl-interop/soap-envelope-peer/contract.wsdl");
+        #! log texts of the last client
+        list<string> logged = ();
+
+        #! client name -> code that makes one call with a new client
+        hash<string, code<nothing(hash<auto>)>> clients = {
+            "SoapClient": \syncCall(),
+            "SoapClientIo": \ioCall(),
+        };
+    }
+
+    constructor() : QUnit::Test("login of a SOAP client", "1.0", \ARGV) {
+        addTestCase("isLoginAddress()", \loginAddress());
+        foreach string name in (keys clients) {
+            addTestCase(name + ": remote WSDL", \remoteWsdl(), name);
+            addTestCase(name + ": headers", \headers(), name);
+            addTestCase(name + ": explicit address", \explicitAddress(), name);
+            addTestCase(name + ": local WSDL", \localWsdl(), name);
+            addTestCase(name + ": WebService object", \webService(), name);
+            addTestCase(name + ": redirected WSDL", \redirectedWsdl(), name);
+            addTestCase(name + ": from https to http", \httpAddress(), name);
+        }
+        addTestCase("SoapClient: requests without an operation", \httpRequests());
+        addTestCase("connections", \connections());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        a_url = start(a);
+        a_tls_url = start(a, True);
+        b_url = start(b);
+    }
+
+    globalTearDown() {
+        map $1.stop(), servers;
+    }
+
+    private string start(RecordingHandler handler, bool tls = False) {
+        HttpServer server();
+        servers += server;
+        server.setDefaultHandler("soap", handler);
+        server.addListener(<HttpListenerOptionInfo>{
+            "node": "127.0.0.1",
+            "service": 0,
+            "cert": tls ? new SSLCertificate(ReadOnlyFile::readTextFile(Certs + "localhost-cert.pem")) : NOTHING,
+            "key": tls ? new SSLPrivateKey(ReadOnlyFile::readTextFile(Certs + "localhost-key.pem")) : NOTHING,
+        });
+        server.waitForAsyncIo();
+        return sprintf("http%s://127.0.0.1:%d", tls ? "s" : "", server.getListenerInfo(0).port);
+    }
+
+    #! returns the WSDL with the given address in every port
+    private string wsdl(string address) {
+        string rv = regex_subst(source, "location=\"http://example[^\"]*\"", "location=\"" + address + "/service\"",
+            RE_Global);
+        assertTrue(rv.contains(address), "the WSDL has the address");
+        return rv;
+    }
+
+    private syncCall(hash<auto> opts) {
+        SoapClient client({"connect_timeout": 10s, "port": "Port12",
+            "log": sub (string msg) { logged += msg; }} + opts);
+        assertEq("ok", client.callOperation("echo", {"body": "invoice-71"}));
+    }
+
+    private ioCall(hash<auto> opts) {
+        Logger logger("test", LoggerLevel::getLevelWarn());
+        CollectingAppender appender();
+        logger.addAppender(appender);
+        on_exit logged = appender.texts;
+        SoapClientIo client({"connect_timeout": 10000, "port": "Port12", "http_protocol": "h1",
+            "logger": logger} + opts);
+        on_exit client.close();
+        assertEq("ok", client.callOperation("echo", {"body": "invoice-71"}));
+    }
+
+    #! makes a call and returns the request that the service got
+    private hash<auto> call(string name, RecordingHandler service, hash<auto> opts) {
+        a.requests.clear();
+        b.requests.clear();
+        logged = ();
+        clients{name}(opts);
+        return service.take("POST");
+    }
+
+    #! asserts that the log names the address and not the login
+    private checkLog(string what) {
+        string text = foldl $1 + "\n" + $2, (map $1, logged, $1.contains("not sent to"));
+        assertRegex("not sent to.*/service.*" + what + ".*target_url", text, "log");
+        assertFalse(text.contains("example-"), "log without the values");
+    }
+
+    private assertNotLogged() {
+        assertEq((), (map $1, logged, $1.contains("not sent to")) ?? (), "log");
+    }
+
+    private loginAddress() {
+        string w = "http://a.example/s?wsdl";
+        foreach list<auto> row in (
+            # WSDL, address, expected
+            (w, "http://a.example/s", True),
+            (w, "http://A.Example:80/other", True),
+            (w, "https://a.example/s", True),
+            (w, "https://a.example:443/s", True),
+            (w, "https://a.example:8443/s", False),
+            (w, "http://a.example:8080/s", False),
+            (w, "http://b.example/s", False),
+            (w, "http://a.example.b.example/s", False),
+            (w, "http://a.example@b.example/s", False),
+            ("http://a.example:8080/s?wsdl", "https://a.example/s", False),
+            ("https://a.example/s?wsdl", "https://a.example/s", True),
+            ("https://a.example/s?wsdl", "http://a.example/s", False),
+            ("https://a.example/s?wsdl", "http://a.example:443/s", False),
+            ("https://user:word@a.example/s?wsdl", "https://a.example/s", True),
+            ("HTTPS://a.example/s?wsdl", "https://a.example/s", True),
+            ("http://[::1]/s?wsdl", "http://[::1]:80/s", True),
+            ("ftp://a.example/s.wsdl", "http://a.example/s", False),
+            ("ftp://a.example/s.wsdl", "ftp://a.example/s", False),
+            # the location of a scheme with its own handler can be opaque
+            ("example://service:orders.wsdl", "http://service/s", False),
+            ("resource://a.example/s.wsdl", "http://b.example/s", True),
+            # the path of a UNIX socket is case-sensitive
+            ("http://socket=%2Ftmp%2FA/s?wsdl", "http://socket=%2Ftmp%2FA/s", True),
+            ("http://socket=%2Ftmp%2FA/s?wsdl", "http://socket=%2Ftmp%2Fa/s", False),
+            ("file:///tmp/s.wsdl", "http://b.example/s", True),
+            ("/tmp/s.wsdl", "http://b.example/s", True),
+            (source, "http://b.example/s", True),
+        ) {
+            assertEq(row[2], WSDLLib::isLoginAddress(row[0], row[1]),
+                sprintf("%s -> %s", row[0].size() > 100 ? "text" : row[0], row[1]));
+        }
+    }
+
+    private remoteWsdl(string name) {
+        hash<auto> opts = Login + {"wsdl": a_url + "/service?wsdl"};
+        a.wsdl = wsdl(a_url);
+        assertEq(Basic, call(name, a, opts).auth, "same origin");
+        assertNotLogged();
+
+        a.wsdl = wsdl(b_url);
+        hash<auto> request = call(name, b, opts);
+        assertNothing(request.auth, "other origin");
+        checkLog("the login");
+
+        # the same with the other option
+        assertNothing(call(name, b, Login + {"wsdl_file": a_url + "/service?wsdl"}).auth, "wsdl_file");
+        checkLog("the login");
+
+        # nothing to keep back: no message
+        call(name, b, {"wsdl": a_url + "/service?wsdl"});
+        assertNotLogged();
+    }
+
+    #! credentials in the headers of the caller; the other headers are still sent
+    private headers(string name) {
+        a.wsdl = wsdl(b_url);
+        # a WSDL is not retrieved with such headers, so it is given as an object
+        hash<auto> opts = {"wsdl": WSDLLib::getWebServiceFromUrl(a_url + "/service?wsdl"),
+            "headers": {"authorization": "Bearer example-token", "Cookie": "example-cookie", "X-App": "orders"}};
+        assertEq({"method": "POST", "auth": NOTHING, "cookie": NOTHING, "app": "orders"}, call(name, b, opts));
+        checkLog("authorization, Cookie");
+        assertEq({"method": "POST", "auth": "Bearer example-token", "cookie": "example-cookie", "app": "orders"},
+            call(name, b, opts + {"url": b_url + "/service"}));
+        assertNotLogged();
+    }
+
+    #! a SoapClient is an HTTP client: its other requests get the headers of the caller in the same cases
+    private httpRequests() {
+        a.wsdl = wsdl(b_url);
+        hash<auto> opts = {"port": "Port12", "connect_timeout": 10s,
+            "wsdl": WSDLLib::getWebServiceFromUrl(a_url + "/service?wsdl"),
+            "headers": {"authorization": "Bearer example-token", "Cookie": "example-cookie", "X-App": "orders"}};
+        foreach bool explicit in (False, True) {
+            b.requests.clear();
+            SoapClient client(opts + (explicit ? {"url": b_url + "/service"} : {}));
+            client.get("/state");
+            assertEq({"method": "GET", "auth": explicit ? "Bearer example-token" : NOTHING,
+                "cookie": explicit ? "example-cookie" : NOTHING, "app": "orders"}, b.take("GET"),
+                explicit ? "explicit address" : "address in a remote WSDL");
+        }
+    }
+
+    private explicitAddress(string name) {
+        a.wsdl = wsdl(b_url);
+        hash<auto> request = call(name, b, Login + {
+            "wsdl": a_url + "/service?wsdl", "url": b_url + "/service",
+        });
+        assertEq(Basic, request.auth);
+        assertNotLogged();
+    }
+
+    private localWsdl(string name) {
+        assertEq(Basic, call(name, b, Login + {"wsdl": wsdl(b_url)}).auth, "text");
+        TmpDir dir();
+        string path = dir.path + "/service.wsdl";
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY);
+        f.write(wsdl(b_url));
+        f.close();
+        assertEq(Basic, call(name, b, Login + {"wsdl": path}).auth, "file in wsdl");
+        assertEq(Basic, call(name, b, Login + {"wsdl_file": path}).auth, "file in wsdl_file");
+        assertNotLogged();
+    }
+
+    private webService(string name) {
+        assertEq(Basic, call(name, b, Login + {"wsdl": new WebService(wsdl(b_url))}).auth, "text");
+        a.wsdl = wsdl(b_url);
+        WebService remote = WSDLLib::getWebServiceFromUrl(a_url + "/service?wsdl");
+        assertNothing(call(name, b, Login + {"wsdl": remote}).auth, "remote");
+        checkLog("the login");
+    }
+
+    #! the login belongs to the origin of the given URL, not to the one that a redirection names
+    private redirectedWsdl(string name) {
+        a.target = b_url + "/service?wsdl";
+        b.wsdl = wsdl(b_url);
+        assertNothing(call(name, b, Login + {"wsdl": a_url + "/redirect?wsdl"}).auth);
+        checkLog("the login");
+    }
+
+    private httpAddress(string name) {
+        a.wsdl = wsdl(a_url);
+        hash<auto> opts = Login + {"wsdl": a_tls_url + "/service?wsdl", "ssl_verify_cert": False};
+        assertNothing(call(name, a, opts).auth, "http address");
+        checkLog("the login");
+        a.wsdl = wsdl(a_tls_url);
+        assertEq(Basic, call(name, a, opts).auth, "https address");
+    }
+
+    private connections() {
+        hash<auto> opts = {"port": "Port12"};
+        string authority = "example-user:example-word@" + regex_subst(a_url, "^http://", "");
+        foreach string scheme in ("soap", "soapio") {
+            code<hash<auto>(hash<auto>, RecordingHandler)> request = hash<auto> sub (hash<auto> extra,
+                    RecordingHandler service) {
+                AbstractConnection conn = scheme == "soap"
+                    ? new SoapConnection("c", "c", "soap://" + authority + "/service?wsdl", {}, opts + extra)
+                    : new SoapIoConnection("c", "c", "soapio://" + authority + "/service?wsdl", {}, opts + extra);
+                a.requests.clear();
+                b.requests.clear();
+                auto client = conn.get(False);
+                assertEq("ok", client.callOperation("echo", {"body": "invoice-71"}), scheme);
+                return service.take("POST");
+            };
+            a.wsdl = wsdl(b_url);
+            assertNothing(request(Login, b).auth, scheme + ": other origin");
+            assertEq(Basic, request(Login + {"target_url": b_url + "/service"}, b).auth, scheme + ": target_url");
+            # another remote WSDL
+            b.wsdl = wsdl(a_url);
+            assertNothing(request(Login + {"wsdl": b_url + "/service?wsdl"}, a).auth, scheme + ": wsdl option");
+            a.wsdl = wsdl(a_url);
+            assertEq(Basic, request(Login, a).auth, scheme + ": same origin");
+        }
+    }
+}
+
+#! collects the texts of log events
+class CollectingAppender inherits LoggerAppenderWithLayout {
+    public {
+        list<string> texts = ();
+    }
+
+    constructor() : LoggerAppenderWithLayout("collect", new LoggerLayoutPattern("%m")) {
+        open();
+    }
+
+    processEventImpl(int type, auto params) {
+        if (type == LoggerAppender::EVENT_LOG) {
+            texts += string(params);
+        }
+    }
+}
