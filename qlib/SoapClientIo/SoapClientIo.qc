@@ -774,8 +774,10 @@ auto result = client.getSoapResponse("echo", "/resource");
         return supplied;
     }
 
-    #! returns the client that retrieves the WSDL and its imports, or NOTHING if no TLS or proxy option is given
-    /** An \c HTTPClient takes the verification of the server as \c ssl_verify_cert only, and the client certificate
+    #! returns the client that retrieves the WSDL and its imports, or NOTHING if it needs no options
+    /** The options are those for TLS, the proxy and \c sensitive_headers.
+
+        An \c HTTPClient takes the verification of the server as \c ssl_verify_cert only, and the client certificate
         and key that were already read as data
     */
     private *HTTPClient getDocumentClient() {

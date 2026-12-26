@@ -508,6 +508,12 @@ if (policy.required) {
     - added the \c "requested_location" option of @ref WSDL::WebService "WebService" and
       @ref WSDL::WebService::getRequestedLocations() "WebService::getRequestedLocations()": the location that a WSDL
       was asked for, before any redirection
+    - <b>compatibility</b>: headers with credentials that are given for the retrieval of a WSDL (the names that
+      @ref Qore::HTTPClient::isCredentialHeader() "HTTPClient::isCredentialHeader()" accepts and those in the
+      \c sensitive_headers option of the HTTP client) are sent with the requests for the documents that it references
+      only if these have the origin of the WSDL's URL, see
+      @ref WSDL::WSDLLib::isLoginAddress() "WSDLLib::isLoginAddress()"; with a WSDL that is given as a file or as text,
+      they are sent to all origins as before
 
     @section wsdl_0_5_11 WSDL v0.5.11
     - a MIME part that several \c swaRef values of a message reference is decoded once (see @ref wsdl_swaref)
@@ -1858,6 +1864,85 @@ class WsdlUriComponents {
     }
 }
 
+# the rule for the login and the headers with credentials that a caller gives for a WSDL: they are only for the origin
+# that the caller named
+class WsdlLoginHelper {
+    # Returns True if an address may receive the login that was given for a WSDL with the given location
+    static bool isAllowed(*string location, string address) {
+        if (!location.val() || location =~ /^(file|resource):/i) {
+            return True;
+        }
+        # the location of another scheme can be opaque, so it is not parsed
+        if (location !~ /^https?:/i) {
+            return False;
+        }
+        hash<UrlInfo> from = parse_url(location);
+        hash<UrlInfo> to = parse_url(address);
+        string from_scheme = from.protocol.lwr();
+        string to_scheme = (to.protocol ?? "http").lwr();
+        if (!from.host || !to.host) {
+            return False;
+        }
+        # the path of a UNIX socket is case-sensitive
+        if (from.host.startsWith("/") || to.host.startsWith("/")
+                ? from.host != to.host
+                : from.host.lwr() != to.host.lwr()) {
+            return False;
+        }
+        int from_port = from.port ?? (from_scheme == "https" ? 443 : 80);
+        int to_port = to.port ?? (to_scheme == "https" ? 443 : 80);
+        return from_scheme == to_scheme
+            ? from_port == to_port
+            : (from_scheme == "http" && from_port == 80 && to_scheme == "https" && to_port == 443);
+    }
+
+    # Returns True if a document that a WSDL references may be requested with the credentials of the caller
+    static bool isAllowed(list<string> given, string location) {
+        foreach string root in (given) {
+            if (!isAllowed(root, location)) {
+                return False;
+            }
+        }
+        return True;
+    }
+
+    # Returns the headers without those that carry credentials
+    # declared: the names of further headers that the caller declared as credentials
+    static *hash<auto> withoutCredentials(*hash<auto> headers, auto declared) {
+        hash<string, bool> names = (map {$1.lwr(): True}, declared, $1.typeCode() == NT_STRING) ?? {};
+        return headers - (map $1, keys headers, HTTPClient::isCredentialHeader($1) || names{$1.lwr()});
+    }
+
+    # Returns the client for a document of another origin: the given one, or, if this has credentials in its own
+    # headers, which cannot be left out of a single request, a new one with the same configuration without them
+    static HTTPClient getClient(HTTPClient client, string url) {
+        hash<auto> config = client.getHttpConfig();
+        *hash<auto> headers = withoutCredentials(config.headers, config.sensitive_headers);
+        if (headers.size() == config.headers.size()) {
+            return client;
+        }
+        config = config - ("username", "password", "ssl_ca_file", "ssl_ca_path", "ssl_trust_store")
+            + {"url": url, "headers": headers};
+        # as in FileLocationHandler: the CA certificates come from the client itself, as the calling code can have
+        # borrowed it without a right to read the files
+        if (!config.ssl_pinned_cert
+            && (config.ssl_verify_cert ?? (get_global_tls_verify_mode() == TlsVerifyMode::Strict))) {
+            try {
+                if (*SSLTrustStore store = HTTPClient::getCaTrustStore(client)) {
+                    config.ssl_trust_store = store;
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                if (ex.err != "SSLTRUSTSTORE-ERROR" || url !~ /^http:/i) {
+                    rethrow;
+                }
+                # a request to an http:// URL needs no certificates; a redirect to a TLS server is refused
+                config.ssl_trust_store = SSLTrustStore::getEmpty();
+            }
+        }
+        return new HTTPClient(config);
+    }
+}
+
 # Local file URI interpretation is separate from legacy literal file paths.  In the
 # legacy file://relative/path interface the authority is a relative directory.
 class WsdlFileLocation {
@@ -2069,8 +2154,10 @@ class WsdlFileLocation {
 
     # WSDLLib::getFileFromURL() for a location that is used as written: the text of a document that another
     # document references
-    static string fetchReferenced(string location, *HTTPClient http_client, *hash<auto> http_headers,
-            *reference new_def_path, *reference new_document_location,
+    # given: the locations that the caller gave for the first document; a document of another origin is requested
+    # without the credentials of the caller
+    static string fetchReferenced(string location, list<string> given, *HTTPClient http_client,
+            *hash<auto> http_headers, *reference new_def_path, *reference new_document_location,
             *reference<hash<string, string>> new_resource_locations, *string root) {
         if (!isFile(location)) {
             checkReference(location, root);
@@ -2083,6 +2170,13 @@ class WsdlFileLocation {
                 new_def_path = WSDLLib::getLocationBase(new_document_location);
                 new_resource_locations = WsdlResourceHelper::locations(resource.info, location, True);
                 return WsdlResourceHelper::text(resource);
+            }
+            if (location =~ /^https?:/i && !WsdlLoginHelper::isAllowed(given, location)) {
+                http_headers = WsdlLoginHelper::withoutCredentials(http_headers,
+                    http_client ? http_client.getHttpConfig().sensitive_headers : NOTHING);
+                if (http_client) {
+                    http_client = WsdlLoginHelper::getClient(http_client, location);
+                }
             }
             return WSDLLib::getFileFromURL(location, "file", http_client, http_headers, True, NOTHING, \new_def_path,
                 \new_document_location, \new_resource_locations);
@@ -2856,43 +2950,14 @@ bool ok = WSDLLib::isLoginAddress("https://partner.example/orders?wsdl", "https:
     static bool isLoginAddress(auto wsdl, string address) {
         if (wsdl instanceof WebService) {
             foreach string location in (cast<WebService>(wsdl).getRequestedLocations()) {
-                if (!WSDLLib::isLoginOrigin(location, address)) {
+                if (!WsdlLoginHelper::isAllowed(location, address)) {
                     return False;
                 }
             }
             return True;
         }
-        return WSDLLib::isLoginOrigin(wsdl.typeCode() == NT_STRING ? WSDLLib::getUriDocumentLocation(wsdl) : NOTHING,
-            address);
-    }
-
-    # Returns True if an address may receive the login that was given for a WSDL with the given location
-    private static bool isLoginOrigin(*string location, string address) {
-        if (!location.val() || location =~ /^(file|resource):/i) {
-            return True;
-        }
-        # the location of another scheme can be opaque, so it is not parsed
-        if (location !~ /^https?:/i) {
-            return False;
-        }
-        hash<UrlInfo> from = parse_url(location);
-        hash<UrlInfo> to = parse_url(address);
-        string from_scheme = from.protocol.lwr();
-        string to_scheme = (to.protocol ?? "http").lwr();
-        if (!from.host || !to.host) {
-            return False;
-        }
-        # the path of a UNIX socket is case-sensitive
-        if (from.host.startsWith("/") || to.host.startsWith("/")
-                ? from.host != to.host
-                : from.host.lwr() != to.host.lwr()) {
-            return False;
-        }
-        int from_port = from.port ?? (from_scheme == "https" ? 443 : 80);
-        int to_port = to.port ?? (to_scheme == "https" ? 443 : 80);
-        return from_scheme == to_scheme
-            ? from_port == to_port
-            : (from_scheme == "http" && from_port == 80 && to_scheme == "https" && to_port == 443);
+        return WsdlLoginHelper::isAllowed(wsdl.typeCode() == NT_STRING
+            ? WSDLLib::getUriDocumentLocation(wsdl) : NOTHING, address);
     }
 
     #! retrieves XML resource contents using a configured HTTP client
@@ -45493,6 +45558,17 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
     private startFetch(string location, bool caller_location = False) {
         current_location = location;
         if (location =~ /^https?:/) {
+            *hash<auto> http_opts = self.http_opts;
+            *hash<auto> http_headers = self.http_headers;
+            # a document of another origin is requested without the credentials of the caller
+            if (!WsdlLoginHelper::isAllowed(WSDLLib::getUriDocumentLocation(wsdl_url), location)) {
+                http_headers = WsdlLoginHelper::withoutCredentials(http_headers, http_opts.sensitive_headers);
+                http_opts -= ("username", "password");
+                if (http_opts.headers) {
+                    http_opts.headers = WsdlLoginHelper::withoutCredentials(http_opts.headers,
+                        http_opts.sensitive_headers);
+                }
+            }
             HTTPClient hc((http_opts ?? {}) + {"url": location});
             # HTTPClient does not support setLogger()
             AbstractFileLocationHandler handler = FileLocationHandler::getHttpHandlerForClient(hc);
@@ -46327,6 +46403,22 @@ public class XsdSchema inherits WSDL::XsdBase {
             ? WsdlFileLocation::callerDocumentLocation(document_location) : caller_location;
     }
 
+    # Returns the locations that the caller's login and headers with credentials were given for: the one that was asked
+    # for if it is known, otherwise the location or the directory of the first document with all locations that were
+    # redirected to it; an empty list for a local one.  As for getRootLocation(), only the options that the object was
+    # created with count
+    private list<string> getGivenLocations() {
+        *string given = given_options.requested_location ?? given_options.document_location ?? given_options.def_path;
+        if (!given || WsdlFileLocation::isFile(given)) {
+            return ();
+        }
+        list<string> rv = (given,);
+        if (!given_options.requested_location) {
+            rv += map $1.key, resource_locations.pairIterator(), $1.value == given;
+        }
+        return rv;
+    }
+
     # Returns the location or the directory that the caller gave for the first document, as it is used (see
     # WsdlFileLocation::checkReference()).  Only the options that the object was created with count: code that the
     # object was lent to can set the public members, also the options and also before the creator adds a document, and
@@ -46730,8 +46822,8 @@ public class XsdSchema inherits WSDL::XsdBase {
                     "calling code is restricted from the FILESYSTEM functional domain";
             }
             hash<string, string> aliases();
-            xsd = WsdlFileLocation::fetchReferenced(loc, http_client, http_headers, \new_def_path, \source_location,
-                \aliases, getRootLocation());
+            xsd = WsdlFileLocation::fetchReferenced(loc, getGivenLocations(), http_client, http_headers,
+                \new_def_path, \source_location, \aliases, getRootLocation());
             source_location = source_location ?? WsdlFileLocation::documentLocation(loc);
             resource_locations += aliases;
             if (source_location && source_location != dependency_key) {
@@ -47148,7 +47240,8 @@ public class WebService inherits WSDL::XsdSchema {
           takes the original reference string from the importing document and returns its XML source
           bytes. Saved dependencies and asynchronous cache entries take precedence over the callback
         - \c "http_client": a HTTPClient object for retrieving data from import commands
-        - \c "http_headers": a hash of optional HTTP header info to use when retrieving data from import commands
+        - \c "http_headers": a hash of optional HTTP header info to use when retrieving data from import commands;
+          headers with credentials are sent only to the origin of the WSDL, see @ref WSDLLib::isLoginAddress()
         - \c "xsd_cache": resolved WSDL or schema locations mapped to cached XML source for async parsing
         - \c "async_only": if @ref True then external imports must be satisfied by \c "xsd_cache" and no blocking
           I/O is performed
@@ -47873,7 +47966,7 @@ ws.setMessageLimits(<SoapMessageLimits>{"max_xml_depth": 32, "max_mime_parts": 1
             WsdlFileLocation::checkOrigin(location, origin);
             *string effective;
             hash<string, string> aliases();
-            source = WsdlFileLocation::fetchReferenced(location,
+            source = WsdlFileLocation::fetchReferenced(location, getGivenLocations(),
                 opts.http_client instanceof HTTPClient ? opts.http_client : NOTHING, opts.http_headers,
                 NOTHING, \effective, \aliases, getRootLocation());
             resource_locations += aliases;
