@@ -29,6 +29,9 @@ public namespace SaxDataProvider {
 
     @note If the SAX iterator does not return a hash for each iteration, then this data provider will return A
     hash with the deserialized XML data returned in the \c data key
+
+    A search of a supplied stream from another thread raises \c ITERATOR-THREAD-ERROR and leaves the
+    stream available for the thread that created the provider.
 */
 public class SaxDataProvider inherits DataProvider::AbstractDataProvider {
     public {
@@ -87,8 +90,10 @@ public class SaxDataProvider inherits DataProvider::AbstractDataProvider {
     }
 
     private {
-        #! the iterator object
-        SaxIteratorWrapper i;
+        # Each location search opens its own parser. A supplied stream belongs to one search.
+        *code new_iterator;
+        *SaxIteratorWrapper stream_iterator;
+        int stream_tid;
 
         #! the source location
         string location;
@@ -102,19 +107,44 @@ public class SaxDataProvider inherits DataProvider::AbstractDataProvider {
                 error("CONSTRUCTOR-ERROR", "cannot provide both \"stream\" and \"location\" options; use either one "
                     "or the other");
             }
-            i = new SaxIteratorWrapper(
-                    new InputStreamSaxIterator(FileLocationHandler::getBinaryStreamFromLocation(copts.location),
-                    copts.element_name, copts.encoding)
-                );
             location = copts.location;
+            UrlParseMode creator_url_mode = get_url_parse_mode();
+            new_iterator = SaxIteratorWrapper sub () {
+                InputStream input = call_with_url_parse_mode_floor(creator_url_mode, InputStream sub () {
+                    return FileLocationHandler::getBinaryStreamFromLocation(copts.location);
+                });
+                return new SaxIteratorWrapper(new InputStreamSaxIterator(input, copts.element_name, copts.encoding));
+            };
+            # Check that the location can be opened at construction, as before.
+            new_iterator();
             return;
         }
         if (copts.stream) {
-            i = new SaxIteratorWrapper(new InputStreamSaxIterator(copts.stream, copts.element_name, copts.encoding));
+            stream_tid = gettid();
+            stream_iterator = new SaxIteratorWrapper(new InputStreamSaxIterator(copts.stream, copts.element_name,
+                copts.encoding));
             return;
         }
-        # create a dummy interator with no input
-        i = new SaxIteratorWrapper(new InputStreamSaxIterator(new StringInputStream(""), copts.element_name));
+        new_iterator = SaxIteratorWrapper sub () {
+            return new SaxIteratorWrapper(new InputStreamSaxIterator(new StringInputStream(""), copts.element_name));
+        };
+        new_iterator();
+    }
+
+    private synchronized SaxIteratorWrapper takeStreamIterator() {
+        if (!stream_iterator) {
+            throw "SAXDATAPROVIDER-ERROR", "an XML input stream can be searched only once";
+        }
+        # Refuse a foreign thread before handing out the owner's only iterator.
+        if (gettid() != stream_tid) {
+            throw "ITERATOR-THREAD-ERROR", "the stream must be searched in the thread that created the provider";
+        }
+        return remove stream_iterator;
+    }
+
+    private DefaultRecordIterator getSearchRecordIterator(auto where_cond, *hash<auto> search_options) {
+        SaxIteratorWrapper input = new_iterator ? new_iterator() : takeStreamIterator();
+        return new DefaultRecordIterator(input, where_cond, search_options, getRecordType());
     }
 
     #! Returns the object name
@@ -127,7 +157,7 @@ public class SaxDataProvider inherits DataProvider::AbstractDataProvider {
         @param search_options the search options after processing by validateSearchOptions()
     */
     private AbstractDataProviderRecordIterator searchRecordsImpl(*hash<auto> where_cond, *hash<auto> search_options) {
-        return new DefaultRecordIterator(i, where_cond, search_options, getRecordType());
+        return getSearchRecordIterator(where_cond, search_options);
     }
 
     #! Returns an iterator for zero or more records matching the search options
@@ -136,7 +166,7 @@ public class SaxDataProvider inherits DataProvider::AbstractDataProvider {
     */
     private AbstractDataProviderRecordIterator searchRecordsImpl(*hash<DataProviderExpression> where_cond,
             *hash<auto> search_options) {
-        return new DefaultRecordIterator(i, where_cond, search_options, getRecordType());
+        return getSearchRecordIterator(where_cond, search_options);
     }
 
     #! Returns the description of the record type, if any
