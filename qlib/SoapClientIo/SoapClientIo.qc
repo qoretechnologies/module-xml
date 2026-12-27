@@ -103,7 +103,14 @@ public class SoapClientIo {
         #! async I/O connection manager used for every request; replaced atomically by close()
         HttpClientIo::HttpClientConnectionManager mgr;
 
-        #! guards replacement of @ref mgr so a concurrent close() cannot be observed half-applied
+        #! the connection manager for the requests to another origin than that of the endpoint
+        /** Set if the client has TLS options that apply only to the origin of its endpoint: a client certificate or
+            key, a pinned certificate or a switched-off verification of the server.  It has the other options of
+            @ref mgr, verifies the server and is replaced together with @ref mgr by close()
+        */
+        *HttpClientIo::HttpClientConnectionManager other_origin_mgr;
+
+        #! guards replacement of the connection managers so a concurrent close() cannot be observed half-applied
         Mutex mgr_lock();
 
         #! connect timeout in milliseconds
@@ -178,12 +185,14 @@ public class SoapClientIo {
         - the TLS client options of @ref HttpClientIo::HttpClientTlsOptions "HttpClientTlsOptions"
           (\c ssl_verify_cert, \c ssl_ca_file, \c ssl_ca_path, \c ssl_trust_store, \c ssl_pinned_cert,
           \c ssl_cert_path, \c ssl_cert_data, \c ssl_key_path, \c ssl_key_data, \c ssl_key_password and the others
-          of the list) and \c ssl_ca_cert_data: they apply to every connection of the client, also after close(); with
+          of the list) and \c ssl_ca_cert_data: they apply to every connection of the client, also after close(), but
+          the certificate and key of the client, the pinned certificate and a switched-off verification of the server
+          only to the origin of the endpoint, see @ref soapclientio_urls; with
           \c ssl_verify_cert @ref Qore::True "True" the server's certificate is verified whatever the process-wide TLS
           verification mode is; without it, that mode applies, which verifies the server by default
         - \c proxy: the URL of the HTTP proxy that every connection of the client uses
         - \c sensitive_headers: a list of names of further headers that carry credentials: they are not sent to
-          another origin on a redirect, as the headers that
+          another origin, by a redirect or by the location of an HTTP operation, as the headers that
           @ref Qore::HTTPClient::isCredentialHeader() "HTTPClient::isCredentialHeader()" names
         - \c max_response_body_size: the maximum size in bytes of a response body, as received and after its
           content encoding is decoded; a larger body, such as a small compressed body that expands to a huge size,
@@ -359,7 +368,8 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
         }
         if (kept_back && logger) {
             logger.warn("not sent to %y, the address in the WSDL, because the WSDL has another origin: %s; use the "
-                "\"url\" option (\"target_url\" in a connection) to give the address", WSDL::WSDLLib::maskUrl(url),
+                "\"url\" option (\"target_url\" in a connection) to give the address",
+                WSDL::WSDLLib::getMessageLocation(url),
                 (foldl $1 + ", " + $2, kept_back));
         }
         if (exists username || exists password) {
@@ -367,7 +377,7 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
                 password ?? ""));
         }
 
-        mgr = createConnectionManager();
+        createConnectionManagers();
     }
 
     #! makes a server call with the given operation and arguments and returns the deserialized result
@@ -554,12 +564,17 @@ auto result = client.getSoapResponse("echo", "/resource");
     */
     close() {
         HttpClientIo::HttpClientConnectionManager old;
+        *HttpClientIo::HttpClientConnectionManager old_other;
         {
             AutoLock al(mgr_lock);
             old = mgr;
-            mgr = createConnectionManager();
+            old_other = other_origin_mgr;
+            createConnectionManagers();
         }
-        # Close the retired manager outside the lock so an in-flight request is never blocked by it.
+        # Close the retired managers outside the lock so an in-flight request is never blocked by them.
+        on_exit if (old_other) {
+            old_other.closeAll();
+        }
         old.closeAll();
     }
 
@@ -597,8 +612,7 @@ auto result = client.getSoapResponse("echo", "/resource");
         }
         bool same_origin = HttpUtil::HttpRedirectFollower::isSameOrigin(url, request_url);
         foreach string name in (keys hdr) {
-            if (overridden{name.lwr()} || (!same_origin
-                    && inlist(name.lwr(), ("authorization", "cookie", "host")))) {
+            if (overridden{name.lwr()} || (!same_origin && (name.lwr() == "host" || isLoginHeader(name)))) {
                 remove hdr{name};
             }
         }
@@ -648,7 +662,7 @@ auto result = client.getSoapResponse("echo", "/resource");
         on_exit if (decoupled) {
             reply_receiver.cancel(request_maps.message_id);
         }
-        hash<auto> resp = getManager().request(origin, method, path, hdr, body, io_timeout);
+        hash<auto> resp = getManager(request_url).request(origin, method, path, hdr, body, io_timeout);
         if (decoupled && resp.status_code == 202 && !resp.body) {
             # the back channel acknowledges the request; the response arrives at the reply receiver
             hash<WSDL::WsaReceivedMessage> received = reply_receiver.wait(request_maps.message_id, io_timeout);
@@ -811,8 +825,20 @@ auto result = client.getSoapResponse("echo", "/resource");
         return new HTTPClient(opts);
     }
 
-    # Removes the options for the origin of the WSDL from those of the connection managers, as HTTPClient does in a
-    # redirection to another origin, and returns their names
+    # Returns True if a header carries credentials, also one that the options of the client declare as sensitive
+    private bool isLoginHeader(string name) {
+        return HTTPClient::isCredentialHeader(name)
+            || inlist(name.lwr(), (map $1.lwr(), conn_mgr_opts.sensitive_headers) ?? ());
+    }
+
+    # Returns options of a connection manager without those for one origin, as HTTPClient does in a redirection to
+    # another origin: the server is verified
+    private static hash<auto> withoutOriginOptions(hash<auto> opts) {
+        return opts - ("client_cert", "client_pk", "ssl_pinned_cert", "accept_all_certs")
+            + {"ssl_verify_mode": (opts.ssl_verify_mode ?? 0) | SSL_VERIFY_PEER};
+    }
+
+    # Removes the options for the origin of the WSDL from those of the connection managers and returns their names
     private list<string> dropOriginOptions() {
         list<string> rv = ();
         if (conn_mgr_opts.client_cert) {
@@ -829,8 +855,7 @@ auto result = client.getSoapResponse("echo", "/resource");
             rv += "the switched-off verification of the server";
         }
         if (rv) {
-            conn_mgr_opts -= ("client_cert", "client_pk", "ssl_pinned_cert", "accept_all_certs");
-            conn_mgr_opts.ssl_verify_mode = (conn_mgr_opts.ssl_verify_mode ?? 0) | SSL_VERIFY_PEER;
+            conn_mgr_opts = SoapClientIo::withoutOriginOptions(conn_mgr_opts);
         }
         return rv;
     }
@@ -841,14 +866,25 @@ auto result = client.getSoapResponse("echo", "/resource");
         return logger ? sub (string msg) { logger.debug("%s", msg); } : NOTHING;
     }
 
-    #! returns the current connection manager; a concurrent close() swaps it under the lock
-    private HttpClientIo::HttpClientConnectionManager getManager() {
+    #! returns the current connection manager for a request; a concurrent close() swaps the managers under the lock
+    private HttpClientIo::HttpClientConnectionManager getManager(string request_url) {
+        bool same_origin = HttpUtil::HttpRedirectFollower::isSameOrigin(url, request_url);
         AutoLock al(mgr_lock);
-        return mgr;
+        return same_origin ? mgr : (other_origin_mgr ?? mgr);
     }
 
-    #! creates the async connection manager used for every request
-    private HttpClientIo::HttpClientConnectionManager createConnectionManager() {
+    #! creates the async connection managers of the client; called by the constructor or with the lock held
+    private createConnectionManagers() {
+        HttpClientIo::HttpClientConnectionManager new_mgr = createConnectionManager(conn_mgr_opts);
+        # both are made together, so that both belong to the code that the client belongs to
+        other_origin_mgr = new_mgr.hasOriginBoundTlsOptions()
+            ? createConnectionManager(SoapClientIo::withoutOriginOptions(conn_mgr_opts))
+            : NOTHING;
+        mgr = new_mgr;
+    }
+
+    #! creates an async connection manager with the given options for TLS, the proxy and the sensitive headers
+    private HttpClientIo::HttpClientConnectionManager createConnectionManager(hash<auto> tls_opts) {
         hash<HttpClientIo::HttpClientConnectionManagerOptions> mgr_opts =
             <HttpClientIo::HttpClientConnectionManagerOptions>{
                 "connect_timeout": connect_timeout,
@@ -856,7 +892,7 @@ auto result = client.getSoapResponse("echo", "/resource");
                 "protocol": http_protocol,
                 "max_response_body_size": max_response_body_size,
             };
-        mgr_opts += conn_mgr_opts;
+        mgr_opts += tls_opts;
         return new HttpClientIo::HttpClientConnectionManager(mgr_opts);
     }
     #! @endcond
