@@ -534,8 +534,24 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             assertEq("loaded", p.callFunction("load_async", prefix), prefix);
             assertEq("loaded", p.callFunction("load_async", prefix + "{max_file_len=100000}"), prefix + ", options");
             assertRegex("^PARSE-XML-EXCEPTION: ", p.callFunction("load_async", prefix + "{max_file_len=5}"), prefix);
+            assertRegex("^PARSE-ERROR: ", p.callFunction("load_async", prefix + "{max_file_len=(%25EVAL=1+2)}"),
+                prefix + ", an option without a literal value");
+            assertRegex("^PARSE-ERROR: ", p.callFunction("load_async", tmp.path + "/$HOME/" + name
+                + "{max_file_len=(%EVAL=1+2)}"), name + ", an option of a path without a literal value");
             assertRegex("^LOCATION-ERROR: file location .* unsupported read option.*bad", p.callFunction("load_async",
                 prefix + "{bad=1}"), prefix);
+            # a single word is named in no error, whether FileLocationHandler or this module reads the options
+            foreach string location in ((prefix, tmp.path + "/$HOME/" + name)) {
+                foreach string word in ("{badword}", "{\"badword\"}") {
+                    string err = p.callFunction("load_async", location + word);
+                    assertRegex("^LOCATION-ERROR: file location .* unsupported read option.*<masked>", err,
+                        location + word);
+                    assertEq(-1, err.find("badword"), location + word + ": the word is not given");
+                }
+                # the name of an option is one
+                assertRegex("^LOCATION-ERROR: ", p.callFunction("load_async", location + "{max_file_len}"),
+                    location + ", an option without a value");
+            }
         }
         # a value is used as it is, also with a "$" in it
         string dollar = "a$QORE_TEST_WSDL_B";

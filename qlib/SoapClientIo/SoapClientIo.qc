@@ -103,7 +103,14 @@ public class SoapClientIo {
         #! async I/O connection manager used for every request; replaced atomically by close()
         HttpClientIo::HttpClientConnectionManager mgr;
 
-        #! guards replacement of @ref mgr so a concurrent close() cannot be observed half-applied
+        #! the connection manager for the requests to another origin than that of the endpoint
+        /** Set if the client has TLS options that apply only to the origin of its endpoint: a client certificate or
+            key, a pinned certificate or a switched-off verification of the server.  It has the other options of
+            @ref mgr, verifies the server and is replaced together with @ref mgr by close()
+        */
+        *HttpClientIo::HttpClientConnectionManager other_origin_mgr;
+
+        #! guards replacement of the connection managers so a concurrent close() cannot be observed half-applied
         Mutex mgr_lock();
 
         #! connect timeout in milliseconds
@@ -118,11 +125,11 @@ public class SoapClientIo {
         #! the maximum response body size in bytes, as received and decoded; 0 for no limit
         int max_response_body_size = 0;
 
-        #! accept any server certificate; for test and development servers only
-        bool accept_all_certs = False;
-
-        #! the TLS certificate verification mode, or NOTHING for the connection manager's default
-        *int ssl_verify_mode;
+        #! the TLS options and the proxy of the connection managers of the client, from the options of the client
+        /** Read when the client is created (the client certificate and key are loaded then) and given to every
+            manager that the client creates, also the managers that close() creates again
+        */
+        hash<auto> conn_mgr_opts = {};
 
         #! default headers sent with every request
         hash<auto> headers = Headers;
@@ -136,7 +143,14 @@ public class SoapClientIo {
     /** @param h valid option keys:
         - \c wsdl: the URL of the web service or a @ref WSDL::WebService "WebService" object itself
         - \c wsdl_file: a path to use to load the %WSDL and create the @ref WSDL::WebService "WebService" object
-        - \c url: override the complete endpoint URL given in the %WSDL; see @ref soapclientio_urls
+        - \c url: override the complete endpoint URL given in the %WSDL; see @ref soapclientio_urls;
+          without it, the login (\c username and \c password) and the headers in \c headers that carry credentials
+          (see @ref Qore::HTTPClient::isCredentialHeader() "HTTPClient::isCredentialHeader()"; also those named in
+          \c sensitive_headers) are sent to the address in the %WSDL only if the %WSDL is local or has the same
+          origin; see @ref WSDL::WSDLLib::isLoginAddress() "WSDLLib::isLoginAddress()"; other headers are sent to any
+          address. A %WSDL given as text counts as local: give this option if the text comes from another server.
+          The same rule holds for the certificate and key of the client, the pinned certificate and options that switch
+          off the verification of the server: the server of an address of another origin is verified
         - \c service: in case multiple service entries are found in the WSDL, give the one to be used here
         - \c port: in case multiple port entries are found in the WSDL, give the one to be used here;
           a port name containing NUL is unknown and raises \c SOAP-CLIENT-IO-ERROR
@@ -168,6 +182,18 @@ public class SoapClientIo {
         - \c ssl_verify_mode: a TLS certificate verification mode, such as @ref Qore::SSL_VERIFY_PEER
           "SSL_VERIFY_PEER"; if not set, the default verification mode of the \c HttpClientIo connection
           manager applies
+        - the TLS client options of @ref HttpClientIo::HttpClientTlsOptions "HttpClientTlsOptions"
+          (\c ssl_verify_cert, \c ssl_ca_file, \c ssl_ca_path, \c ssl_trust_store, \c ssl_pinned_cert,
+          \c ssl_cert_path, \c ssl_cert_data, \c ssl_key_path, \c ssl_key_data, \c ssl_key_password and the others
+          of the list) and \c ssl_ca_cert_data: they apply to every connection of the client, also after close(), but
+          the certificate and key of the client, the pinned certificate and a switched-off verification of the server
+          only to the origin of the endpoint, see @ref soapclientio_urls; with
+          \c ssl_verify_cert @ref Qore::True "True" the server's certificate is verified whatever the process-wide TLS
+          verification mode is; without it, that mode applies, which verifies the server by default
+        - \c proxy: the URL of the HTTP proxy that every connection of the client uses
+        - \c sensitive_headers: a list of names of further headers that carry credentials: they are not sent to
+          another origin, by a redirect or by the location of an HTTP operation, as the headers that
+          @ref Qore::HTTPClient::isCredentialHeader() "HTTPClient::isCredentialHeader()" names
         - \c max_response_body_size: the maximum size in bytes of a response body, as received and after its
           content encoding is decoded; a larger body, such as a small compressed body that expands to a huge size,
           fails the call with \c HTTP-CLIENT-RESPONSE-BODY-TOO-LARGE as soon as the limit is exceeded (default: 0,
@@ -179,8 +205,8 @@ public class SoapClientIo {
         that cannot be selected
         @throw HTTP-ENDPOINT-URL-ERROR the selected endpoint is not a valid absolute HTTP(S) URL
 
-        @note A remote %WSDL is retrieved with an ordinary HTTP client owned by the @ref wsdlintro "WSDL" module;
-        only SOAP operation traffic uses the async connection manager.
+        @note A remote %WSDL and the documents that it imports are retrieved with an ordinary HTTP client with the
+        same TLS client options and proxy; only SOAP operation traffic uses the async connection manager.
 
         @par Example
         @code{.py}
@@ -224,6 +250,30 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
             throw "SOAP-CLIENT-IO-ERROR", "only one of 'wsdl' or 'wsdl_file' keys can be given; both were "
                 "passed";
         }
+        if (exists h.accept_all_certs) {
+            if (h.accept_all_certs.typeCode() != NT_BOOLEAN) {
+                throw "SOAP-CLIENT-IO-ERROR", sprintf("the accept_all_certs option must be a bool; got %y",
+                    h.accept_all_certs.type());
+            }
+        }
+        if (exists h.ssl_verify_mode) {
+            if (h.ssl_verify_mode.typeCode() != NT_INT) {
+                throw "SOAP-CLIENT-IO-ERROR", sprintf("the ssl_verify_mode option must be an int; got %y",
+                    h.ssl_verify_mode.type());
+            }
+        }
+        # the TLS client options of the caller, for the retrieval of the WSDL and for the connection managers; the
+        # client certificate and key are read now
+        conn_mgr_opts = ConnectionProvider::HttpConnection::getAsyncTlsManagerOptions(
+            HttpClientIo::http_client_tls_client_options(h, True, "SOAP-CLIENT-IO-ERROR"));
+        # an empty proxy URL means no proxy
+        if (exists h.proxy && (h.proxy.typeCode() != NT_STRING || h.proxy.val())) {
+            conn_mgr_opts.proxy_url = h.proxy;
+        }
+        if (exists h.sensitive_headers) {
+            conn_mgr_opts.sensitive_headers = HttpClientIo::HttpClientConnectionManager::checkSensitiveHeaderNames(
+                h.sensitive_headers);
+        }
         if (h.wsdl instanceof WSDL::WebService) {
             wsdl = h.wsdl;
         } else {
@@ -235,7 +285,8 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
             *string def_path;
             *string document_location;
             hash<string, string> aliases();
-            auto parsed = WSDL::WSDLLib::getWSDL(source, NOTHING, h.headers, \def_path, \document_location,
+            *HTTPClient http_client = getDocumentClient();
+            auto parsed = WSDL::WSDLLib::getWSDL(source, http_client, h.headers, \def_path, \document_location,
                 \aliases);
             if (!exists parsed) {
                 throw "SOAP-CLIENT-IO-ERROR", "missing wsdl in SoapClientIo::constructor()";
@@ -245,8 +296,10 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
                 aliases{requested_location} = document_location;
             }
             wsdl = parsed instanceof WSDL::WebService ? parsed : new WSDL::WebService(parsed, {
-                "http_headers": h.headers, "def_path": def_path,
-                "document_location": document_location ?? requested_location, "resource_locations": aliases,
+                "http_client": http_client, "http_headers": h.headers, "def_path": def_path,
+                "dbglog": SoapClientIo::getDebugLog(h.logger),
+                "document_location": document_location ?? requested_location,
+                "requested_location": requested_location, "resource_locations": aliases,
             } + h.wsdl_opt);
         }
 
@@ -277,20 +330,6 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
         connect_timeout = h.connect_timeout ?? DefaultConnectTimeout;
         io_timeout = h.timeout ?? DefaultTimeout;
         http_protocol = h.http_protocol ?? "auto";
-        if (exists h.accept_all_certs) {
-            if (h.accept_all_certs.typeCode() != NT_BOOLEAN) {
-                throw "SOAP-CLIENT-IO-ERROR", sprintf("the accept_all_certs option must be a bool; got %y",
-                    h.accept_all_certs.type());
-            }
-            accept_all_certs = h.accept_all_certs;
-        }
-        if (exists h.ssl_verify_mode) {
-            if (h.ssl_verify_mode.typeCode() != NT_INT) {
-                throw "SOAP-CLIENT-IO-ERROR", sprintf("the ssl_verify_mode option must be an int; got %y",
-                    h.ssl_verify_mode.type());
-            }
-            ssl_verify_mode = h.ssl_verify_mode;
-        }
         if (exists h.max_response_body_size) {
             if (h.max_response_body_size.typeCode() != NT_INT || h.max_response_body_size < 0) {
                 throw "SOAP-CLIENT-IO-ERROR", sprintf("the max_response_body_size option must be a non-negative int; "
@@ -299,19 +338,46 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
             max_response_body_size = h.max_response_body_size;
         }
         logger = h.logger;
+        # the address in a remote WSDL gets the login only if it has the origin of the WSDL
+        bool send_login = exists h.url || WSDL::WSDLLib::isLoginAddress(h.wsdl_file ?? h.wsdl, url);
+        # what is not sent to the address
+        list<string> kept_back = ();
         if (h.headers.typeCode() == NT_HASH) {
             headers += h.headers;
+            if (!send_login) {
+                list<string> declared = (map $1.lwr(), conn_mgr_opts.sensitive_headers) ?? ();
+                kept_back += (map $1, keys headers, HTTPClient::isCredentialHeader($1)
+                    || inlist($1.lwr(), declared));
+                headers -= kept_back;
+            }
         }
         # Credentials supplied as options or in the endpoint URL become a Basic authorization default;
         # silently dropping them would send unauthenticated requests to a protected service.
-        *string username = h.username ?? parse_url(url).username;
-        *string password = h.password ?? parse_url(url).password;
+        *string username = parse_url(url).username;
+        *string password = parse_url(url).password;
+        if (exists h.username || exists h.password) {
+            if (send_login) {
+                username = h.username ?? username;
+                password = h.password ?? password;
+            } else {
+                kept_back += "the login";
+            }
+        }
+        if (!send_login) {
+            kept_back += dropOriginOptions();
+        }
+        if (kept_back && logger) {
+            logger.warn("not sent to %y, the address in the WSDL, because the WSDL has another origin: %s; use the "
+                "\"url\" option (\"target_url\" in a connection) to give the address",
+                WSDL::WSDLLib::getMessageLocation(url),
+                (foldl $1 + ", " + $2, kept_back));
+        }
         if (exists username || exists password) {
             headers.Authorization = "Basic " + make_base64_string(sprintf("%s:%s", username ?? "",
                 password ?? ""));
         }
 
-        mgr = createConnectionManager();
+        createConnectionManagers();
     }
 
     #! makes a server call with the given operation and arguments and returns the deserialized result
@@ -498,12 +564,17 @@ auto result = client.getSoapResponse("echo", "/resource");
     */
     close() {
         HttpClientIo::HttpClientConnectionManager old;
+        *HttpClientIo::HttpClientConnectionManager old_other;
         {
             AutoLock al(mgr_lock);
             old = mgr;
-            mgr = createConnectionManager();
+            old_other = other_origin_mgr;
+            createConnectionManagers();
         }
-        # Close the retired manager outside the lock so an in-flight request is never blocked by it.
+        # Close the retired managers outside the lock so an in-flight request is never blocked by them.
+        on_exit if (old_other) {
+            old_other.closeAll();
+        }
         old.closeAll();
     }
 
@@ -540,11 +611,18 @@ auto result = client.getSoapResponse("echo", "/resource");
             overridden{name.lwr()} = True;
         }
         bool same_origin = HttpUtil::HttpRedirectFollower::isSameOrigin(url, request_url);
+        list<string> left_out = ();
         foreach string name in (keys hdr) {
-            if (overridden{name.lwr()} || (!same_origin
-                    && inlist(name.lwr(), ("authorization", "cookie", "host")))) {
+            if (overridden{name.lwr()}) {
                 remove hdr{name};
+            } else if (!same_origin && (name.lwr() == "host" || isLoginHeader(name))) {
+                remove hdr{name};
+                left_out += name;
             }
+        }
+        if (left_out && logger) {
+            logger.debug("not sent to %y, as it has another origin than the endpoint: %s",
+                WSDL::WSDLLib::getMessageLocation(request_url), (foldl $1 + ", " + $2, left_out));
         }
         return hdr + (call_headers ?? {});
     }
@@ -592,7 +670,7 @@ auto result = client.getSoapResponse("echo", "/resource");
         on_exit if (decoupled) {
             reply_receiver.cancel(request_maps.message_id);
         }
-        hash<auto> resp = getManager().request(origin, method, path, hdr, body, io_timeout);
+        hash<auto> resp = getManager(request_url).request(origin, method, path, hdr, body, io_timeout);
         if (decoupled && resp.status_code == 202 && !resp.body) {
             # the back channel acknowledges the request; the response arrives at the reply receiver
             hash<WSDL::WsaReceivedMessage> received = reply_receiver.wait(request_maps.message_id, io_timeout);
@@ -724,23 +802,106 @@ auto result = client.getSoapResponse("echo", "/resource");
         return supplied;
     }
 
-    #! returns the current connection manager; a concurrent close() swaps it under the lock
-    private HttpClientIo::HttpClientConnectionManager getManager() {
-        AutoLock al(mgr_lock);
-        return mgr;
+    #! returns the client that retrieves the WSDL and its imports, or NOTHING if it needs no options
+    /** The options are those for TLS, the proxy and \c sensitive_headers.
+
+        An \c HTTPClient takes the verification of the server as \c ssl_verify_cert only, and the client certificate
+        and key that were already read as data
+    */
+    private *HTTPClient getDocumentClient() {
+        if (!conn_mgr_opts) {
+            return;
+        }
+        hash<auto> opts = conn_mgr_opts{"ssl_ca_file", "ssl_ca_path", "ssl_trust_store", "ssl_pinned_cert"};
+        if (conn_mgr_opts.proxy_url) {
+            opts.proxy = conn_mgr_opts.proxy_url;
+        }
+        if (conn_mgr_opts.sensitive_headers) {
+            opts.sensitive_headers = conn_mgr_opts.sensitive_headers;
+        }
+        if (conn_mgr_opts.accept_all_certs) {
+            opts.ssl_verify_cert = False;
+        } else if (exists conn_mgr_opts.ssl_verify_mode) {
+            opts.ssl_verify_cert = (conn_mgr_opts.ssl_verify_mode & SSL_VERIFY_PEER) != 0;
+        }
+        if (conn_mgr_opts.client_cert) {
+            opts.ssl_cert_data = conn_mgr_opts.client_cert.getDER();
+        }
+        if (conn_mgr_opts.client_pk) {
+            opts.ssl_key_data = conn_mgr_opts.client_pk.getDER();
+        }
+        return new HTTPClient(opts);
     }
 
-    #! creates the async connection manager used for every request
-    private HttpClientIo::HttpClientConnectionManager createConnectionManager() {
-        return new HttpClientIo::HttpClientConnectionManager(
+    # Returns True if a header carries credentials, also one that the options of the client declare as sensitive
+    private bool isLoginHeader(string name) {
+        return HTTPClient::isCredentialHeader(name)
+            || inlist(name.lwr(), (map $1.lwr(), conn_mgr_opts.sensitive_headers) ?? ());
+    }
+
+    # Returns options of a connection manager without those for one origin, as HTTPClient does in a redirection to
+    # another origin: the server is verified
+    private static hash<auto> withoutOriginOptions(hash<auto> opts) {
+        return opts - ("client_cert", "client_pk", "ssl_pinned_cert", "accept_all_certs")
+            + {"ssl_verify_mode": (opts.ssl_verify_mode ?? 0) | SSL_VERIFY_PEER};
+    }
+
+    # Removes the options for the origin of the WSDL from those of the connection managers and returns their names
+    private list<string> dropOriginOptions() {
+        list<string> rv = ();
+        if (conn_mgr_opts.client_cert) {
+            rv += "the client certificate";
+        }
+        if (conn_mgr_opts.client_pk) {
+            rv += "the client key";
+        }
+        if (conn_mgr_opts.ssl_pinned_cert) {
+            rv += "the pinned certificate";
+        }
+        if (conn_mgr_opts.accept_all_certs || (exists conn_mgr_opts.ssl_verify_mode
+            && !(conn_mgr_opts.ssl_verify_mode & SSL_VERIFY_PEER))) {
+            rv += "the switched-off verification of the server";
+        }
+        if (rv) {
+            conn_mgr_opts = SoapClientIo::withoutOriginOptions(conn_mgr_opts);
+        }
+        return rv;
+    }
+
+    # Returns the code for the debug messages of the WSDL; a static method, so that the WSDL does not refer to the
+    # client
+    private static *code getDebugLog(*Logger::LoggerInterface logger) {
+        return logger ? sub (string msg) { logger.debug("%s", msg); } : NOTHING;
+    }
+
+    #! returns the current connection manager for a request; a concurrent close() swaps the managers under the lock
+    private HttpClientIo::HttpClientConnectionManager getManager(string request_url) {
+        bool same_origin = HttpUtil::HttpRedirectFollower::isSameOrigin(url, request_url);
+        AutoLock al(mgr_lock);
+        return same_origin ? mgr : (other_origin_mgr ?? mgr);
+    }
+
+    #! creates the async connection managers of the client; called by the constructor or with the lock held
+    private createConnectionManagers() {
+        HttpClientIo::HttpClientConnectionManager new_mgr = createConnectionManager(conn_mgr_opts);
+        # both are made together, so that both belong to the code that the client belongs to
+        other_origin_mgr = new_mgr.hasOriginBoundTlsOptions()
+            ? createConnectionManager(SoapClientIo::withoutOriginOptions(conn_mgr_opts))
+            : NOTHING;
+        mgr = new_mgr;
+    }
+
+    #! creates an async connection manager with the given options for TLS, the proxy and the sensitive headers
+    private HttpClientIo::HttpClientConnectionManager createConnectionManager(hash<auto> tls_opts) {
+        hash<HttpClientIo::HttpClientConnectionManagerOptions> mgr_opts =
             <HttpClientIo::HttpClientConnectionManagerOptions>{
                 "connect_timeout": connect_timeout,
                 "request_timeout": io_timeout,
                 "protocol": http_protocol,
                 "max_response_body_size": max_response_body_size,
-                "accept_all_certs": accept_all_certs,
-                "ssl_verify_mode": ssl_verify_mode,
-            });
+            };
+        mgr_opts += tls_opts;
+        return new HttpClientIo::HttpClientConnectionManager(mgr_opts);
     }
     #! @endcond
 }

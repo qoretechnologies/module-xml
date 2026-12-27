@@ -1,0 +1,492 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# The TLS options that a caller gives for a WSDL, and the documents and addresses of another origin in this WSDL: the
+# client certificate, the pinned certificate and the switched-off verification of the server are for the WSDL's origin
+
+%modern
+
+%requires xml
+%requires QUnit
+%requires HttpServer
+%requires Logger
+%requires Util
+%requires ../qlib/WSDL.qm
+%requires ../qlib/SoapClient.qm
+%requires ../qlib/SoapClientIo
+
+%exec-class WsdlOriginOptionsTest
+
+#! serves documents and records for each request if the client presented a certificate
+class CertificateHandler inherits HttpServer::AbstractHttpRequestHandler {
+    public {
+        #! path -> document
+        hash<string, string> documents();
+        Queue requests();
+    }
+
+    hash<HttpResponseInfo> handleRequest(HttpListenerInterface listener, Socket s, hash<auto> cx, hash<auto> hdr,
+            *data body) {
+        requests.push({cx.raw_path: exists cx."client-cert"});
+        if (hdr.method == "POST") {
+            return <HttpResponseInfo>{"code": 202, "body": ""};
+        }
+        *string text = documents{cx.raw_path};
+        return text
+            ? <HttpResponseInfo>{"code": 200, "body": text, "hdr": {"Content-Type": "text/xml"}}
+            : <HttpResponseInfo>{"code": 404, "body": "no such document"};
+    }
+
+    #! returns the requests since the last call: path -> client certificate presented
+    hash<string, bool> take() {
+        hash<string, bool> rv();
+        while (requests.size()) {
+            rv += requests.get();
+        }
+        return rv;
+    }
+}
+
+#! collects the texts of log events
+class CollectingAppender inherits LoggerAppenderWithLayout {
+    public {
+        list<string> texts = ();
+    }
+
+    constructor() : LoggerAppenderWithLayout("collect", new LoggerLayoutPattern("%m")) {
+        open();
+    }
+
+    processEventImpl(int type, auto params) {
+        if (type == LoggerAppender::EVENT_LOG) {
+            texts += string(params);
+        }
+    }
+}
+
+class WsdlOriginOptionsTest inherits QUnit::Test {
+    private {
+        const Certs = get_script_dir() + "/certs/tls/";
+        const Trust = {"ssl_ca_file": Certs + "ca.pem"};
+        const ClientCert = {"ssl_cert_path": Certs + "good.pem", "ssl_key_path": Certs + "good.key"};
+        const NoCheck = {"ssl_verify_cert": False};
+
+        # the names in the messages
+        const CertText = "the client certificate, the client key";
+        const PinText = "the pinned certificate";
+        const NoCheckText = "the switched-off verification of the server";
+
+        hash<auto> pin = {"ssl_pinned_cert": ReadOnlyFile::readTextFile(Certs + "self-signed.pem")};
+
+        CertificateHandler a();
+        CertificateHandler b();
+        CertificateHandler s();
+        list<HttpServer> servers = ();
+        #! two servers with a certificate of the CA
+        string a_url;
+        string b_url;
+        #! a server with a self-signed certificate
+        string s_url;
+
+        list<string> messages = ();
+        CollectingAppender appender();
+        Logger logger("test", LoggerLevel::getLevelAll());
+
+        #! entry point -> code that loads the WSDL
+        hash<string, code<nothing(string, hash<auto>)>> entries = {
+            "HTTPClient": \loadClient(),
+            "SoapClient": \loadSync(),
+            "SoapClientIo": \loadIo(),
+            "WsdlPollOperation": \loadPoll(),
+        };
+
+        #! client -> code that loads the WSDL and makes a call
+        hash<string, code<nothing(auto, hash<auto>)>> callers = {
+            "SoapClient": \callSync(),
+            "SoapClientIo": \callIo(),
+        };
+    }
+
+    constructor() : QUnit::Test("options for the origin of a WSDL", "1.0", \ARGV) {
+        foreach string name in (keys entries) {
+            addTestCase(name + ": client certificate and documents", \clientCertificate(), name);
+            addTestCase(name + ": switched-off verification and documents", \otherServer(), (name, NoCheck));
+            addTestCase(name + ": pinned certificate and documents", \otherServer(), (name, pin));
+        }
+        foreach string name in (keys callers) {
+            addTestCase(name + ": client certificate and address", \addressCertificate(), name);
+            addTestCase(name + ": switched-off verification and address", \addressServer(), (name, NoCheck,
+                NoCheckText));
+            addTestCase(name + ": pinned certificate and address", \addressServer(), (name, pin, PinText));
+            addTestCase(name + ": explicit address", \explicitAddress(), name);
+        }
+        addTestCase("settings made with methods of the client", \clientMethods());
+        addTestCase("client with nothing to leave out", \sameClient());
+        addTestCase("debug messages", \debugMessages());
+        addTestCase("getOriginOptions()", \originOptions());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        logger.addAppender(appender);
+        a_url = start(a, "good");
+        b_url = start(b, "good");
+        s_url = start(s, "self-signed");
+    }
+
+    globalTearDown() {
+        map $1.stop(), servers;
+    }
+
+    #! starts a server that asks for a client certificate, but does not need one
+    private string start(CertificateHandler handler, string cert) {
+        HttpServer server();
+        servers += server;
+        server.setDefaultHandler("documents", handler);
+        int port = server.addListener(<HttpListenerOptionInfo>{
+            "node": "127.0.0.1",
+            "service": 0,
+            "cert": new SSLCertificate(ReadOnlyFile::readTextFile(Certs + cert + ".pem")),
+            "key": new SSLPrivateKey(ReadOnlyFile::readTextFile(Certs + cert + ".key")),
+            "get_remote_certs": True,
+        }).port;
+        return sprintf("https://127.0.0.1:%d", port);
+    }
+
+    #! returns a WSDL that imports a schema from the given location and has a service with the given address
+    private string root(string types, string address) {
+        return sprintf("<definitions xmlns=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:t=\"urn:example:service\"
+    xmlns:s=\"http://schemas.xmlsoap.org/wsdl/soap/\" xmlns:o=\"urn:example:types\"
+    targetNamespace=\"urn:example:service\">
+  <types>
+    <schema xmlns=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:example:root\">
+      <import namespace=\"urn:example:types\" schemaLocation=\"%s\"/>
+    </schema>
+  </types>
+  <message name=\"Order\"><part name=\"body\" element=\"o:order\"/></message>
+  <portType name=\"OrderPort\"><operation name=\"order\"><input message=\"t:Order\"/></operation></portType>
+  <binding name=\"OrderBinding\" type=\"t:OrderPort\">
+    <s:binding style=\"document\" transport=\"http://schemas.xmlsoap.org/soap/http\"/>
+    <operation name=\"order\">
+      <s:operation soapAction=\"order\"/>
+      <input><s:body use=\"literal\"/></input>
+    </operation>
+  </binding>
+  <service name=\"OrderService\">
+    <port name=\"OrderPort\" binding=\"t:OrderBinding\"><s:address location=\"%s/service\"/></port>
+  </service>
+</definitions>", types, address);
+    }
+
+    private string types() {
+        return "<schema xmlns=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:example:types\">
+  <element name=\"order\" type=\"string\"/>
+</schema>";
+    }
+
+    private loadClient(string wsdl, hash<auto> opts) {
+        HTTPClient client(opts + {"timeout": 600s});
+        check(wsdl =~ /^http/
+            ? WSDLLib::getWebServiceFromUrl(wsdl, client)
+            : new WebService(wsdl, {"http_client": client}));
+    }
+
+    private loadSync(string wsdl, hash<auto> opts) {
+        SoapClient client(opts + {"wsdl": wsdl, "timeout": 600s});
+        check(client.getWebService());
+    }
+
+    private loadIo(string wsdl, hash<auto> opts) {
+        SoapClientIo client(opts + {"wsdl": wsdl});
+        on_exit client.close();
+        check(client.getWebService());
+    }
+
+    private loadPoll(string wsdl, hash<auto> opts) {
+        WsdlPollOperation op(wsdl, opts - "headers", opts.headers, logger);
+        while (*hash<SocketPollInfo> info = op.continuePoll()) {
+            Socket::poll((info,), 600s);
+        }
+        check(op.getOutput());
+    }
+
+    private callSync(auto wsdl, hash<auto> opts) {
+        SoapClient client(opts + {"wsdl": wsdl, "timeout": 600s, "log": sub (string msg) {
+            messages += regex_subst(msg, "^SoapClient: ", "");
+        }});
+        client.callOperation("order", {"body": "invoice-71"});
+    }
+
+    private callIo(auto wsdl, hash<auto> opts) {
+        SoapClientIo client(opts + {"wsdl": wsdl, "logger": logger});
+        on_exit client.close();
+        client.callOperation("order", {"body": "invoice-71"});
+    }
+
+    #! the documents were loaded
+    private check(WebService ws) {
+        assertEq("OrderService", ws.listServices()[0].name);
+    }
+
+    #! runs the code and returns what each server got
+    private hash<string, hash<string, bool>> got(code<nothing(auto, hash<auto>)> action, auto wsdl, hash<auto> opts) {
+        map $1.take(), (a, b, s);
+        messages = ();
+        appender.texts = ();
+        action(wsdl, opts);
+        hash<string, hash<string, bool>> all = {"a": a.take(), "b": b.take(), "s": s.take()};
+        return (map {$1.key: $1.value}, all.pairIterator(), $1.value) ?? {};
+    }
+
+    #! asserts that the verification of the server fails before a request is sent to it
+    private refused(code<nothing(auto, hash<auto>)> action, auto wsdl, hash<auto> opts, CertificateHandler handler,
+            string label) {
+        handler.take();
+        *hash<ExceptionInfo> error;
+        try {
+            action(wsdl, opts);
+        } catch (hash<ExceptionInfo> ex) {
+            error = ex;
+        }
+        assertRegex("certificate verify failed|SSL-VERIFY", (error.err ?? "no error") + ": " + error.desc,
+            label);
+        assertEq({}, handler.take(), label + ": nothing sent");
+    }
+
+    #! returns the messages about what was left out
+    private list<string> logged() {
+        return (map $1, messages + appender.texts, $1 =~ /^not sent to/) ?? ();
+    }
+
+    #! runs the code with both process-wide verification modes
+    private eachMode(code<nothing(string)> test) {
+        TlsVerifyMode saved = get_global_tls_verify_mode();
+        on_exit set_global_tls_verify_mode(saved);
+        foreach TlsVerifyMode mode in (TlsVerifyMode::Strict, TlsVerifyMode::Tolerant) {
+            set_global_tls_verify_mode(mode);
+            test(mode == TlsVerifyMode::Strict ? "strict: " : "tolerant: ");
+        }
+    }
+
+    private clientCertificate(string name) {
+        code<nothing(string, hash<auto>)> load = entries{name};
+        hash<auto> opts = Trust + ClientCert;
+        b.documents = {"/types.xsd": types()};
+        a.documents = {"/root.wsdl": root(b_url + "/types.xsd", a_url), "/types.xsd": types(),
+            "/same.wsdl": root("types.xsd", a_url)};
+        assertEq({"a": {"/root.wsdl": True}, "b": {"/types.xsd": False}}, got(load, a_url + "/root.wsdl", opts),
+            "other origin");
+        assertEq({"a": {"/same.wsdl": True, "/types.xsd": True}}, got(load, a_url + "/same.wsdl", opts),
+            "same origin");
+        if (name != "WsdlPollOperation") {
+            assertEq({"b": {"/types.xsd": True}}, got(load, root(b_url + "/types.xsd", a_url), opts), "local WSDL");
+        }
+        # the server of the other origin is verified, although the process does not need it
+        a.documents."/root.wsdl" = root(s_url + "/types.xsd", a_url);
+        eachMode(sub (string mode) {
+            refused(load, a_url + "/root.wsdl", opts, s, mode + "server with an unknown certificate");
+        });
+    }
+
+    #! opts: an option that accepts the certificate of the server "s"
+    private otherServer(string name, hash<auto> opts) {
+        code<nothing(string, hash<auto>)> load = entries{name};
+        a.documents = {"/types.xsd": types(), "/root.wsdl": root(s_url + "/types.xsd", a_url)};
+        s.documents = {"/types.xsd": types(), "/same.wsdl": root("types.xsd", a_url),
+            "/root.wsdl": root(a_url + "/types.xsd", a_url)};
+        eachMode(sub (string mode) {
+            assertEq({"s": {"/same.wsdl": False, "/types.xsd": False}}, got(load, s_url + "/same.wsdl", opts),
+                mode + "same origin");
+            refused(load, s_url + "/root.wsdl", opts, a, mode + "other origin with a CA that is not known");
+            # the CA certificates are for each origin
+            assertEq({"a": {"/types.xsd": False}, "s": {"/root.wsdl": False}},
+                got(load, s_url + "/root.wsdl", opts + Trust), mode + "other origin with a known CA");
+        });
+    }
+
+    private addressCertificate(string name) {
+        code<nothing(auto, hash<auto>)> action = callers{name};
+        hash<auto> opts = Trust + ClientCert;
+        # the message shows the address without its query
+        a.documents = {"/types.xsd": types(), "/root.wsdl": root("types.xsd", b_url),
+            "/query.wsdl": replace(root("types.xsd", b_url), b_url + "/service",
+                b_url + "/service?key=example"),
+            "/same.wsdl": root("types.xsd", a_url), "/unknown.wsdl": root("types.xsd", s_url)};
+        hash<string, bool> documents = {"/types.xsd": True};
+        assertEq({"a": {"/root.wsdl": True} + documents, "b": {"/service": False}},
+            got(action, a_url + "/root.wsdl", opts), "other origin");
+        assertEq((getMessage(b_url, CertText),), logged());
+        got(action, a_url + "/query.wsdl", opts);
+        assertEq((getMessage(b_url, CertText),), logged(), "address with a query");
+        assertEq({"a": {"/same.wsdl": True} + documents + {"/service": True}},
+            got(action, a_url + "/same.wsdl", opts), "same origin");
+        assertEq((), logged());
+        eachMode(sub (string mode) {
+            refused(action, a_url + "/unknown.wsdl", opts, s, mode + "server with an unknown certificate");
+        });
+
+        # the WSDL as an object
+        WebService ws = WSDLLib::getWebServiceFromUrl(a_url + "/root.wsdl", new HTTPClient(Trust));
+        assertEq({"b": {"/service": False}}, got(action, ws, opts), "object, other origin");
+        ws = WSDLLib::getWebServiceFromUrl(a_url + "/same.wsdl", new HTTPClient(Trust));
+        assertEq({"a": {"/service": True}}, got(action, ws, opts), "object, same origin");
+
+        # the certificate and the key as data
+        opts = Trust + {"ssl_cert_data": ReadOnlyFile::readTextFile(Certs + "good.pem"),
+            "ssl_key_data": ReadOnlyFile::readTextFile(Certs + "good.key")};
+        assertEq({"b": {"/service": False}, "a": {"/root.wsdl": True} + documents},
+            got(action, a_url + "/root.wsdl", opts){"b", "a"}, "data, other origin");
+        assertEq({"a": {"/same.wsdl": True} + documents + {"/service": True}},
+            got(action, a_url + "/same.wsdl", opts), "data, same origin");
+    }
+
+    private string getMessage(string address, string names) {
+        return sprintf("not sent to %y, the address in the WSDL, because the WSDL has another origin: %s; use the "
+            "\"url\" option (\"target_url\" in a connection) to give the address", address + "/service", names);
+    }
+
+    private addressServer(string name, hash<auto> opts, string names) {
+        code<nothing(auto, hash<auto>)> action = callers{name};
+        s.documents = {"/types.xsd": types(), "/root.wsdl": root("types.xsd", a_url),
+            "/same.wsdl": root("types.xsd", s_url)};
+        hash<string, bool> documents = {"/types.xsd": False};
+        eachMode(sub (string mode) {
+            assertEq({"s": {"/same.wsdl": False} + documents + {"/service": False}},
+                got(action, s_url + "/same.wsdl", opts), mode + "same origin");
+            assertEq((), logged(), mode + "same origin");
+            refused(action, s_url + "/root.wsdl", opts, a, mode + "other origin with a CA that is not known");
+            assertEq({"a": {"/service": False}, "s": {"/root.wsdl": False} + documents},
+                got(action, s_url + "/root.wsdl", opts + Trust), mode + "other origin with a known CA");
+            assertEq((getMessage(a_url, names),), logged(), mode + "message");
+        });
+    }
+
+    #! an address that the caller gives gets all options
+    private explicitAddress(string name) {
+        code<nothing(auto, hash<auto>)> action = callers{name};
+        a.documents = {"/types.xsd": types(), "/root.wsdl": root("types.xsd", a_url)};
+        hash<string, bool> documents = {"/root.wsdl": True, "/types.xsd": True};
+        assertEq({"a": documents, "b": {"/service": True}},
+            got(action, a_url + "/root.wsdl", Trust + ClientCert + {"url": b_url + "/service"}), "certificate");
+        assertEq({"a": documents, "s": {"/service": True}},
+            got(action, a_url + "/root.wsdl", NoCheck + ClientCert + {"url": s_url + "/service"}), "verification");
+        assertEq((), logged());
+    }
+
+    #! a verification that is switched off with a method of the client
+    private clientMethods() {
+        s.documents = {"/root.wsdl": root(a_url + "/types.xsd", a_url)};
+        a.documents = {"/types.xsd": types()};
+        hash<string, code<nothing(HTTPClient)>> settings = {
+            # this one is not in the configuration of the client, with which its requests for documents are made: these
+            # depend on the process-wide mode
+            "acceptAllCertificates()": sub (HTTPClient client) { client.acceptAllCertificates(); },
+            "setSslVerifyMode()": sub (HTTPClient client) { client.setSslVerifyMode(SSL_VERIFY_NONE); },
+        };
+        foreach hash<auto> i in (settings.pairIterator()) {
+            code<nothing(auto, hash<auto>)> load = sub (string wsdl, hash<auto> opts) {
+                HTTPClient client(opts + {"timeout": 600s});
+                i.value(client);
+                check(WSDLLib::getWebServiceFromUrl(wsdl, client));
+            };
+            eachMode(sub (string mode) {
+                if (i.key =~ /^accept/ && mode =~ /^strict/) {
+                    refused(load, s_url + "/root.wsdl", {}, s, mode + i.key);
+                    return;
+                }
+                s.take();
+                refused(load, s_url + "/root.wsdl", {}, a, mode + i.key);
+                assertEq({"/root.wsdl": False}, s.take(), mode + i.key + ": the WSDL was sent");
+                if (i.key =~ /^accept/) {
+                    return;
+                }
+                assertEq({"a": {"/types.xsd": False}, "s": {"/root.wsdl": False}},
+                    got(load, s_url + "/root.wsdl", Trust), mode + i.key + " and a known CA");
+            });
+        }
+    }
+
+    #! the given client makes the request itself if it has no option for its origin
+    private sameClient() {
+        a.documents = {"/root.wsdl": root(b_url + "/types.xsd", a_url)};
+        b.documents = {"/types.xsd": types()};
+        HTTPClient client(Trust + {"timeout": 600s});
+        check(WSDLLib::getWebServiceFromUrl(a_url + "/root.wsdl", client));
+        assertEq(b_url + "/types.xsd", client.getURL(), "nothing left out");
+        client = new HTTPClient(Trust + ClientCert + {"timeout": 600s});
+        check(WSDLLib::getWebServiceFromUrl(a_url + "/root.wsdl", client));
+        assertEq(a_url + "/root.wsdl", client.getURL(), "certificate left out");
+        assertTrue(exists client.getHttpConfig().ssl_cert_data, "the client keeps its certificate");
+    }
+
+    #! the messages have the location and names, and no value
+    private debugMessages() {
+        a.documents = {"/root.wsdl": root(b_url + "/types.xsd?token=example-query", a_url)};
+        b.documents = {"/types.xsd?token=example-query": types()};
+        hash<auto> headers = {"X-API-Key": "example-key", "X-App": "orders"};
+        hash<auto> opts = Trust + ClientCert + {"username": "example-user", "password": "example-word"};
+        list<string> texts = ();
+        code<nothing(string)> dbglog = sub (string msg) { texts += msg; };
+        string wsdl = a_url + "/root.wsdl";
+        hash<string, code<nothing()>> actions = {
+            "WebService": sub () {
+                new WebService(a.documents."/root.wsdl", {"http_client": new HTTPClient(opts), "http_headers": headers,
+                    "document_location": wsdl, "dbglog": dbglog});
+            },
+            "SoapClient": sub () {
+                new SoapClient(opts + {"wsdl": wsdl, "headers": headers, "dbglog": dbglog});
+            },
+            "SoapClientIo": sub () {
+                new SoapClientIo(opts + {"wsdl": wsdl, "headers": headers, "logger": logger});
+            },
+            "WsdlPollOperation": sub () {
+                loadPoll(wsdl, opts + {"headers": headers});
+            },
+        };
+        foreach hash<auto> i in (actions.pairIterator()) {
+            texts = ();
+            appender.texts = ();
+            i.value();
+            list<string> all = texts + appender.texts;
+            list<string> found = (map $1, all, $1 =~ /not sent to .*types\.xsd/) ?? ();
+            assertEq(1, found.size(), i.key);
+            assertRegex("X-API-Key", found[0], i.key);
+            assertRegex(CertText, found[0], i.key);
+            assertRegex("not sent to \"" + b_url + "/types.xsd", found[0], i.key);
+            assertFalse(found[0].contains("X-App"), i.key + ": a header that is sent");
+            foreach string value in ("example-key", "example-word", "example-query", "good.key", "BEGIN") {
+                assertEq((), (map $1, found, $1.contains(value)) ?? (), i.key + ": " + value);
+            }
+        }
+
+        # nothing is left out: no message
+        texts = ();
+        new WebService(a.documents."/root.wsdl", {"http_client": new HTTPClient(Trust), "document_location": wsdl,
+            "dbglog": dbglog});
+        assertEq((), texts);
+
+        # the option is not saved with the object
+        WebService ws(root("types.xsd", a_url), {"xsd_cache": {a_url + "/types.xsd": types()}, "async_only": True,
+            "document_location": wsdl, "dbglog": dbglog});
+        WebService copy = Serializable::deserialize(ws.serialize());
+        assertEq("OrderService", copy.listServices()[0].name);
+    }
+
+    private originOptions() {
+        assertEq({}, WSDLLib::getOriginOptions());
+        assertEq({}, WSDLLib::getOriginOptions({"ssl_verify_cert": True, "timeout": 30s, "ssl_pinned_cert": NOTHING}
+            + Trust));
+        hash<auto> all = ClientCert + {"ssl_cert_data": "x", "ssl_key_data": "x", "ssl_key_password": "x"} + pin
+            + NoCheck;
+        hash<auto> found = WSDLLib::getOriginOptions(all + Trust);
+        assertEq(sort(keys all), sort(keys found));
+        assertEq((CertText.split(", ") + PinText + NoCheckText), WSDLLib::getOriginOptionNames(found));
+        assertEq((), WSDLLib::getOriginOptionNames({}));
+        assertEq("https://partner.example/orders",
+            WSDLLib::getMessageLocation("https://partner.example/orders?key=1#part"));
+        assertRegex("^https://user:[^x]+@partner.example/orders$",
+            WSDLLib::getMessageLocation("https://user:xxx@partner.example/orders"));
+    }
+}

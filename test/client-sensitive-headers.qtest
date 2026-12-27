@@ -1,0 +1,157 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# valgrind: skip - it checks the headers of redirected requests in the Qore code of the clients, which the C++ code does not decide
+
+# Copyright 2026 Qore Technologies, s.r.o.
+
+# The asynchronous clients of the module apply the "sensitive_headers" option: a declared header is not sent to another
+# origin when a server redirects the request
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires HttpServer
+%requires ConnectionProvider
+%requires SoapClientIo
+%requires XmlRpcClientIo
+%requires WebDavClientIo
+
+%exec-class ClientSensitiveHeadersTest
+
+#! records the headers of each request and answers with a redirect to the target, if there is one
+class RedirectingHandler inherits HttpServer::AbstractHttpRequestHandler {
+    public {
+        Queue requests();
+        string target = "";
+    }
+
+    hash<HttpResponseInfo> handleRequest(HttpListenerInterface listener, Socket s, hash<auto> cx, hash<auto> hdr,
+            *data body) {
+        requests.push({"declared": hdr."x-example", "key": hdr."x-api-key", "app": hdr."x-app"});
+        return target
+            ? <HttpResponseInfo>{"code": 307, "body": "", "hdr": {"Location": target}}
+            : <HttpResponseInfo>{"code": 200, "body": "ok"};
+    }
+}
+
+class ClientSensitiveHeadersTest inherits QUnit::Test {
+    private {
+        RedirectingHandler a();
+        RedirectingHandler b();
+        list<HttpServer> servers = ();
+        string a_host;
+        string b_host;
+
+        const Headers = {"X-Example": "example-value", "X-API-Key": "example-key", "X-App": "orders"};
+    }
+
+    constructor() : QUnit::Test("ClientSensitiveHeaders", "1.0", \ARGV) {
+        addTestCase("SOAP", \soap());
+        addTestCase("retrieval of a WSDL", \wsdl());
+        addTestCase("XML-RPC", \xmlRpc());
+        addTestCase("XML-RPC client from a hash", \xmlRpcHash());
+        addTestCase("WebDAV", \webDav());
+        addTestCase("invalid names", \invalid());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        a_host = start(a);
+        b_host = start(b);
+        a.target = "http://" + b_host + "/other";
+    }
+
+    globalTearDown() {
+        map $1.stop(), servers;
+    }
+
+    private string start(RedirectingHandler handler) {
+        HttpServer server();
+        servers += server;
+        server.setDefaultHandler("redirect", handler);
+        server.addListener(<HttpListenerOptionInfo>{"node": "127.0.0.1", "service": 0});
+        server.waitForAsyncIo();
+        return sprintf("127.0.0.1:%d", server.getListenerInfo(0).port);
+    }
+
+    #! runs a request with and without the declaration and compares the headers that each origin got
+    private check(code<nothing(hash<auto>)> request) {
+        # with a forced JIT mode, the code of the client and of the server is compiled in the first request, which is no
+        # part of what the test checks: this request has a limit of its own
+        try {
+            request({"timeout": 600000, "connect_timeout": 600000});
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq(1, b.requests.size(), "first request: " + ex.err + ": " + ex.desc);
+        }
+        foreach bool declared in (True, False) {
+            a.requests.clear();
+            b.requests.clear();
+            try {
+                request({"headers": Headers} + (declared ? {"sensitive_headers": ("x-EXAMPLE",)} : {}));
+            } catch (hash<ExceptionInfo> ex) {
+                # the answer of the other origin is no answer of the protocol; the requests are what counts
+                assertEq(1, b.requests.size(), ex.err + ": " + ex.desc);
+            }
+            string label = declared ? "declared" : "not declared";
+            assertEq({"declared": "example-value", "key": "example-key", "app": "orders"}, a.requests.get(10s),
+                label + ": first origin");
+            assertEq({"declared": declared ? NOTHING : "example-value", "key": NOTHING, "app": "orders"},
+                b.requests.get(10s), label + ": other origin");
+        }
+    }
+
+    private soap() {
+        string wsdl = ReadOnlyFile::readTextFile(get_script_dir() + "/wsdl-interop/soap-envelope-peer/contract.wsdl");
+        check(nothing sub (hash<auto> opts) {
+            SoapIoConnection conn("c", "c", "soapio://" + a_host + "/service", {},
+                {"wsdl": wsdl, "port": "Port12", "target_url": "http://" + a_host + "/service"} + opts);
+            SoapClientIo client = conn.get(False);
+            on_exit client.close();
+            client.callOperation("echo", {"body": "invoice-71"});
+        });
+    }
+
+    #! the other origin answers without a WSDL, so no client is made
+    private wsdl() {
+        check(nothing sub (hash<auto> opts) {
+            SoapClientIo client(opts + {"wsdl": "http://" + a_host + "/service?wsdl"});
+            client.close();
+        });
+    }
+
+    private xmlRpc() {
+        check(nothing sub (hash<auto> opts) {
+            XmlRpcIoConnection conn("c", "c", "xmlrpcio://" + a_host + "/RPC2", {}, opts);
+            XmlRpcClientIo client = conn.get(False);
+            on_exit client.close();
+            client.call("orders.list");
+        });
+    }
+
+    private xmlRpcHash() {
+        check(nothing sub (hash<auto> opts) {
+            XmlRpcClientIo client(opts + {"url": "http://" + a_host + "/RPC2"});
+            on_exit client.close();
+            client.call("orders.list");
+        });
+    }
+
+    private webDav() {
+        check(nothing sub (hash<auto> opts) {
+            WebDavIoConnection conn("c", "c", "webdavio://" + a_host + "/files", {}, opts);
+            WebDavClientIo client = conn.get(False);
+            on_exit client.close();
+            client.get("invoice.txt");
+        });
+    }
+
+    #! a name that no header can have is refused when the client is created
+    private invalid() {
+        hash<auto> opts = {"url": "http://" + a_host + "/", "sensitive_headers": ("",)};
+        assertThrows("SENSITIVE-HEADER-ERROR", sub () { new XmlRpcClientIo(opts); });
+        assertThrows("SENSITIVE-HEADER-ERROR", sub () { new WebDavClientIo(opts); });
+        assertThrows("SENSITIVE-HEADER-ERROR", sub () { new SoapClientIo(opts + {"wsdl": "<x/>"}); });
+    }
+}

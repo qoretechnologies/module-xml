@@ -133,11 +133,12 @@ public class SaxWriteDataProvider inherits DataProvider::AbstractDataProvider {
         judged as by @ref Qore::SandboxManager::isCallerRestricted() "SandboxManager::isCallerRestricted()", so a
         provider that the host creates with its location and lends keeps it.
 
-        @throw LOCATION-ERROR the options of the location cannot be parsed
+        @throw LOCATION-ERROR, PARSE-ERROR the options of the location cannot be parsed or are not literal values
         @throw PERMISSION-DENIED the creating code is restricted from a functional domain of the location's handler
     */
     private static checkCreatorLocation(string location) {
-        string scheme = (location =~ x/^(\w+):\/\//)[0] ?? "file";
+        # the scheme as FileLocationHandler reads it
+        string scheme = (location =~ x/^([A-Za-z0-9_][A-Za-z0-9_+.-]*):\/\//)[0] ?? "file";
         AbstractFileLocationHandler handler;
         try {
             handler = FileLocationHandler::getHandler(scheme);
@@ -149,18 +150,7 @@ public class SaxWriteDataProvider inherits DataProvider::AbstractDataProvider {
             rethrow;
         }
         # the options at the end of the location, as FileLocationHandler takes them
-        *hash<auto> opts;
-        *string opt_str = (location =~ x/((?:{).*(?:}))$/)[0];
-        if (opt_str) {
-            auto v = parse_to_qore_value(opt_str);
-            if (v.typeCode() == NT_HASH) {
-                opts = v;
-            } else if (v.strp()) {
-                opts = {v: True};
-            } else {
-                throw "LOCATION-ERROR", "the options of the location cannot be parsed";
-            }
-        }
+        *hash<auto> opts = get_location_options(location);
         int dom = handler.getCallerDomains(scheme, opts);
         if (dom && SandboxManager::isCallerRestricted(dom)) {
             throw "PERMISSION-DENIED", sprintf("the `path` option cannot be used: the calling code is restricted from "

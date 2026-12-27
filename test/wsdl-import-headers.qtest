@@ -1,0 +1,355 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# The headers and the login of the caller and the documents that a WSDL references
+
+%modern
+
+%requires xml
+%requires QUnit
+%requires HttpServer
+%requires Logger
+%requires Util
+%requires ../qlib/WSDL.qm
+%requires ../qlib/SoapClient.qm
+%requires ../qlib/SoapClientIo
+
+%exec-class WsdlImportHeadersTest
+
+#! serves documents and records the headers of each request
+class DocumentHandler inherits HttpServer::AbstractHttpRequestHandler {
+    public {
+        #! path -> document
+        hash<string, string> documents();
+        #! path -> location of a redirection
+        hash<string, string> redirects();
+        Queue requests();
+    }
+
+    hash<HttpResponseInfo> handleRequest(HttpListenerInterface listener, Socket s, hash<auto> cx, hash<auto> hdr,
+            *data body) {
+        string path = cx.raw_path;
+        requests.push({"path": path} + (map {$1: hdr{$1}}, ("authorization", "cookie", "x-api-key", "x-vendor-token",
+            "x-example", "x-app"), hdr{$1}));
+        if (*string location = redirects{path}) {
+            return <HttpResponseInfo>{"code": 302, "body": "", "hdr": {"Location": location}};
+        }
+        *string text = documents{path};
+        return text
+            ? <HttpResponseInfo>{"code": 200, "body": text, "hdr": {"Content-Type": "text/xml"}}
+            : <HttpResponseInfo>{"code": 404, "body": "no such document"};
+    }
+
+    #! returns the headers of each request since the last call: path -> headers
+    hash<string, hash<auto>> take() {
+        hash<string, hash<auto>> rv();
+        while (requests.size()) {
+            hash<auto> h = requests.get();
+            string path = remove h.path;
+            if (rv{path}) {
+                throw "TEST-ERROR", sprintf("two requests for %y", path);
+            }
+            rv{path} = h;
+        }
+        return rv;
+    }
+}
+
+class WsdlImportHeadersTest inherits QUnit::Test {
+    private {
+        # invented credentials; the first two names are of the definition of HTTPClient::isCredentialHeader(), the
+        # second one is found by its pattern
+        const Keys = {"X-API-Key": "example-key", "X-Vendor-Token": "example-vendor"};
+        const Own = {"X-Example": "example-value"};
+        const App = {"X-App": "orders"};
+        const Login = {"username": "example-user", "password": "example-word"};
+        const Cert = get_script_dir() + "/certs/localhost-cert.pem";
+        const Key = get_script_dir() + "/certs/localhost-key.pem";
+        const Basic = "Basic " + make_base64_string("example-user:example-word");
+
+        # what a server records
+        const GotKeys = {"x-api-key": "example-key", "x-vendor-token": "example-vendor"};
+        const GotOwn = {"x-example": "example-value"};
+        const GotApp = {"x-app": "orders"};
+
+        DocumentHandler a();
+        DocumentHandler b();
+        list<HttpServer> servers = ();
+        string a_url;
+        string b_url;
+        string b_tls_url;
+
+        #! entry point -> code that loads the WSDL with the given location and headers
+        hash<string, code<nothing(string, hash<auto>)>> entries = {
+            "location": \loadLocation(),
+            "HTTPClient": \loadClient(),
+            "WebService": \loadObject(),
+            "SoapClient": \loadSync(),
+            "SoapClientIo": \loadIo(),
+            "WsdlPollOperation": \loadPoll(),
+            "SoapConnection": \loadConnection(),
+        };
+    }
+
+    constructor() : QUnit::Test("headers for imported documents", "1.0", \ARGV) {
+        foreach string name in (keys entries) {
+            addTestCase(name + ": documents of another origin", \otherOrigin(), name);
+            addTestCase(name + ": documents of the same origin", \sameOrigin(), name);
+            addTestCase(name + ": redirected documents", \redirected(), name);
+            addTestCase(name + ": redirected WSDL", \redirectedWsdl(), name);
+            addTestCase(name + ": documents of a local WSDL", \localWsdl(), name);
+        }
+        addTestCase("text with the URL of its directory", \directory());
+        addTestCase("client with headers of its own", \ownHeaders());
+        addTestCase("other options of the client", \otherOptions());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        a_url = start(a);
+        b_url = start(b);
+        b_tls_url = start(b, True);
+    }
+
+    globalTearDown() {
+        map $1.stop(), servers;
+    }
+
+    private string start(DocumentHandler handler, bool tls = False) {
+        HttpServer server();
+        servers += server;
+        server.setDefaultHandler("documents", handler);
+        server.addListener(<HttpListenerOptionInfo>{
+            "node": "127.0.0.1",
+            "service": 0,
+            "cert": tls ? new SSLCertificate(ReadOnlyFile::readTextFile(Cert)) : NOTHING,
+            "key": tls ? new SSLPrivateKey(ReadOnlyFile::readTextFile(Key)) : NOTHING,
+        });
+        server.waitForAsyncIo();
+        return sprintf("http%s://127.0.0.1:%d", tls ? "s" : "", server.getListenerInfo(0).port);
+    }
+
+    #! returns a WSDL that imports the messages from a WSDL and a type from a schema with the given locations
+    private string root(string messages, string types) {
+        return sprintf("<definitions xmlns=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:m=\"urn:example:messages\"
+    xmlns:s=\"http://schemas.xmlsoap.org/wsdl/soap/\" targetNamespace=\"urn:example:service\"
+    xmlns:t=\"urn:example:service\">
+  <import namespace=\"urn:example:messages\" location=\"%s\"/>
+  <types>
+    <schema xmlns=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:example:root\">
+      <import namespace=\"urn:example:types\" schemaLocation=\"%s\"/>
+    </schema>
+  </types>
+  <binding name=\"OrderBinding\" type=\"m:OrderPort\">
+    <s:binding style=\"document\" transport=\"http://schemas.xmlsoap.org/soap/http\"/>
+    <operation name=\"order\">
+      <s:operation soapAction=\"order\"/>
+      <input><s:body use=\"literal\"/></input>
+    </operation>
+  </binding>
+  <service name=\"OrderService\">
+    <port name=\"OrderPort\" binding=\"t:OrderBinding\"><s:address location=\"%s/service\"/></port>
+  </service>
+</definitions>", messages, types, a_url);
+    }
+
+    #! the WSDL with the messages; it uses the schema, too
+    private string messages(string types) {
+        return sprintf("<definitions xmlns=\"http://schemas.xmlsoap.org/wsdl/\" targetNamespace=\"urn:example:messages\"
+    xmlns:m=\"urn:example:messages\" xmlns:o=\"urn:example:types\">
+  <types>
+    <schema xmlns=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:example:local\">
+      <import namespace=\"urn:example:types\" schemaLocation=\"%s\"/>
+    </schema>
+  </types>
+  <message name=\"Order\"><part name=\"body\" element=\"o:order\"/></message>
+  <portType name=\"OrderPort\"><operation name=\"order\"><input message=\"m:Order\"/></operation></portType>
+</definitions>", types);
+    }
+
+    private string types() {
+        return "<schema xmlns=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:example:types\">
+  <element name=\"order\" type=\"string\"/>
+</schema>";
+    }
+
+    private loadLocation(string wsdl, hash<auto> opts) {
+        if (wsdl =~ /^http/) {
+            check(WSDLLib::getWebServiceFromUrl(wsdl, NOTHING, opts.headers));
+        } else {
+            check(new WebService(wsdl, {"http_headers": opts.headers}));
+        }
+    }
+
+    #! the client has the headers and the login as its own
+    private loadClient(string wsdl, hash<auto> opts) {
+        HTTPClient client(opts{"headers", "sensitive_headers", "username", "password"} + {"timeout": 600s});
+        if (wsdl =~ /^http/) {
+            check(WSDLLib::getWebServiceFromUrl(wsdl, client));
+        } else {
+            check(new WebService(wsdl, {"http_client": client}));
+        }
+    }
+
+    #! an object that is created from the results of getWSDL()
+    private loadObject(string wsdl, hash<auto> opts) {
+        HTTPClient client(opts{"sensitive_headers",} + {"timeout": 600s});
+        *string def_path;
+        *string location;
+        hash<string, string> aliases();
+        string text = WSDLLib::getWSDL(wsdl, client, opts.headers, \def_path, \location, \aliases);
+        check(new WebService(text, {"http_client": client, "http_headers": opts.headers, "def_path": def_path,
+            "document_location": location, "resource_locations": aliases}));
+    }
+
+    private loadSync(string wsdl, hash<auto> opts) {
+        SoapClient client(opts + {"wsdl": wsdl, "timeout": 600s});
+        check(client.getWebService());
+    }
+
+    private loadIo(string wsdl, hash<auto> opts) {
+        SoapClientIo client(opts + {"wsdl": wsdl});
+        on_exit client.close();
+        check(client.getWebService());
+    }
+
+    private loadPoll(string wsdl, hash<auto> opts) {
+        run(new WsdlPollOperation(wsdl, opts{"headers", "sensitive_headers", "username", "password"}, opts.headers));
+    }
+
+    private loadConnection(string wsdl, hash<auto> opts) {
+        # the login of a connection comes from its URL
+        SoapConnection conn({
+            "name": "example",
+            "desc": "example",
+            "url": regex_subst(a_url, "^http://", "soap://example-user:example-word@"),
+            "opts": opts - ("username", "password") + {"wsdl": wsdl},
+        });
+        run(conn.startPollConnect());
+    }
+
+    private run(AbstractPollOperation op) {
+        while (*hash<SocketPollInfo> info = op.continuePoll()) {
+            Socket::poll((info,), 600s);
+        }
+        check(op.getOutput());
+    }
+
+    #! the documents were loaded
+    private check(WebService ws) {
+        assertEq("OrderService", ws.listServices()[0].name);
+    }
+
+    #! loads a WSDL and returns what both servers got
+    private hash<auto> load(string name, string wsdl, hash<auto> opts) {
+        a.take();
+        b.take();
+        entries{name}(wsdl, opts);
+        return {"a": a.take(), "b": b.take()};
+    }
+
+    #! returns the headers that the caller gave, as a server records them
+    private hash<auto> given(string name) {
+        # only the poll operation takes the login for the WSDL itself
+        return (name == "WsdlPollOperation" ? {"authorization": Basic} : {}) + GotKeys + GotOwn + GotApp;
+    }
+
+    #! returns the headers for another origin
+    private hash<auto> other(string name) {
+        # without a client, no names can be declared
+        return (name == "location" ? GotOwn : {}) + GotApp;
+    }
+
+    #! loads a WSDL with all headers and checks what each server got: path -> headers
+    private check(string name, string wsdl, hash<string, hash<auto>> from_a, hash<string, hash<auto>> from_b) {
+        hash<auto> got = load(name, wsdl, {"headers": Keys + Own + App, "sensitive_headers": ("X-Example",)} + Login);
+        assertEq(from_a, got.a, "origin of the WSDL");
+        assertEq(from_b, got.b, "other origin");
+    }
+
+    private otherOrigin(string name) {
+        a.documents = {"/root.wsdl": root(b_url + "/messages.wsdl", b_url + "/types.xsd")};
+        b.documents = {"/messages.wsdl": messages("types.xsd"), "/types.xsd": types()};
+        check(name, a_url + "/root.wsdl", {"/root.wsdl": given(name)},
+            {"/messages.wsdl": other(name), "/types.xsd": other(name)});
+    }
+
+    private sameOrigin(string name) {
+        a.documents = {"/root.wsdl": root("messages.wsdl", "types.xsd"), "/messages.wsdl": messages("types.xsd"),
+            "/types.xsd": types()};
+        check(name, a_url + "/root.wsdl", {"/root.wsdl": given(name), "/messages.wsdl": given(name),
+            "/types.xsd": given(name)}, {});
+    }
+
+    private redirected(string name) {
+        a.documents = {"/root.wsdl": root("messages.wsdl", "types.xsd")};
+        a.redirects = {"/messages.wsdl": b_url + "/messages.wsdl", "/types.xsd": b_url + "/types.xsd"};
+        on_exit a.redirects = {};
+        b.documents = {"/messages.wsdl": messages("types.xsd"), "/types.xsd": types()};
+        check(name, a_url + "/root.wsdl", {"/root.wsdl": given(name), "/messages.wsdl": given(name),
+            "/types.xsd": given(name)}, {"/messages.wsdl": other(name), "/types.xsd": other(name)});
+    }
+
+    #! the credentials belong to the origin of the given URL, not to the one that a redirection names
+    private redirectedWsdl(string name) {
+        a.redirects = {"/root.wsdl": b_url + "/root.wsdl"};
+        on_exit a.redirects = {};
+        b.documents = {"/root.wsdl": root("messages.wsdl", "types.xsd"), "/messages.wsdl": messages("types.xsd"),
+            "/types.xsd": types()};
+        check(name, a_url + "/root.wsdl", {"/root.wsdl": given(name)}, {"/root.wsdl": other(name),
+            "/messages.wsdl": other(name), "/types.xsd": other(name)});
+    }
+
+    private localWsdl(string name) {
+        b.documents = {"/messages.wsdl": messages("types.xsd"), "/types.xsd": types()};
+        check(name, root(b_url + "/messages.wsdl", b_url + "/types.xsd"), {},
+            {"/messages.wsdl": given(name), "/types.xsd": given(name)});
+    }
+
+    #! a text with the URL of its directory is no local WSDL
+    private directory() {
+        a.documents = {"/messages.wsdl": messages(b_url + "/types.xsd")};
+        b.documents = {"/types.xsd": types()};
+        a.take();
+        b.take();
+        check(new WebService(root("messages.wsdl", b_url + "/types.xsd"), {"def_path": a_url,
+            "http_headers": Keys + App}));
+        assertEq({"/messages.wsdl": GotKeys + GotApp}, a.take());
+        assertEq({"/types.xsd": GotApp}, b.take());
+    }
+
+    #! a client that has an Authorization and a Cookie header of its own
+    private ownHeaders() {
+        a.documents = {"/root.wsdl": root(b_url + "/messages.wsdl", "types.xsd"), "/types.xsd": types()};
+        b.documents = {"/messages.wsdl": messages(a_url + "/types.xsd")};
+        a.take();
+        b.take();
+        hash<auto> headers = {"Authorization": "Bearer example-token", "Cookie": "example-cookie"} + App;
+        hash<auto> got = {"authorization": "Bearer example-token", "cookie": "example-cookie"} + GotApp;
+        HTTPClient client({"headers": headers, "timeout": 600s});
+        check(WSDLLib::getWebServiceFromUrl(a_url + "/root.wsdl", client, {"X-Vendor-Token": "example-vendor"}));
+        hash<auto> vendor = {"x-vendor-token": "example-vendor"};
+        assertEq({"/root.wsdl": got + vendor, "/types.xsd": got + vendor}, a.take());
+        assertEq({"/messages.wsdl": GotApp}, b.take());
+        assertEq(headers, client.getHttpConfig().headers, "the client keeps its headers");
+    }
+
+    #! the request without the credentials has the other options of the client
+    private otherOptions() {
+        a.documents = {"/root.wsdl": root(b_tls_url + "/messages.wsdl", b_tls_url + "/types.xsd")};
+        b.documents = {"/messages.wsdl": messages("types.xsd"), "/types.xsd": types()};
+        a.take();
+        b.take();
+        HTTPClient client({"headers": Keys + App, "timeout": 600s, "ssl_ca_file": Cert});
+        check(WSDLLib::getWebServiceFromUrl(a_url + "/root.wsdl", client));
+        assertEq({"/messages.wsdl": GotApp, "/types.xsd": GotApp}, b.take(), "ssl_ca_file");
+        # the server is verified also if the caller switched this off for its own one: see wsdl-origin-options.qtest
+        foreach hash<auto> opts in ({}, {"ssl_verify_cert": False}) {
+            assertThrows("SOCKET-SSL-ERROR", \WSDLLib::getWebServiceFromUrl(), (a_url + "/root.wsdl",
+                new HTTPClient({"headers": Keys + App, "timeout": 600s} + opts)));
+            assertEq({}, b.take(), "server with an unknown certificate");
+        }
+    }
+}

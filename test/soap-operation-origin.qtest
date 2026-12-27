@@ -1,0 +1,399 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# Requests of the SOAP clients to another origin than that of their endpoint: the location of an HTTP operation and the
+# resource of a SOAP response can name another server; the client certificate, the pinned certificate, the switched-off
+# verification and the default headers with a login are for the origin of the endpoint
+
+%modern
+
+%requires xml
+%requires QUnit
+%requires HttpServer
+%requires Logger
+%requires Util
+%requires ../qlib/WSDL.qm
+%requires ../qlib/SoapClient.qm
+%requires ../qlib/SoapClientIo
+
+%exec-class SoapOperationOriginTest
+
+#! records what each request brought
+class RecordingHandler inherits HttpServer::AbstractHttpRequestHandler {
+    public {
+        Queue requests();
+        #! the answer for a SOAP response
+        string envelope;
+    }
+
+    private {
+        #! the headers that the tests look for
+        const Names = ("authorization", "cookie", "x-api-key", "x-own-login", "x-trace");
+    }
+
+    hash<HttpResponseInfo> handleRequest(HttpListenerInterface listener, Socket s, hash<auto> cx, hash<auto> hdr,
+            *data body) {
+        requests.push({
+            "path": cx.raw_path,
+            "certificate": exists cx."client-cert",
+            "headers": (map $1, Names, exists hdr{$1}) ?? (),
+        });
+        return cx.raw_path =~ /^\/envelope/
+            ? <HttpResponseInfo>{"code": 200, "body": envelope, "hdr": {"Content-Type": "application/soap+xml"}}
+            : <HttpResponseInfo>{"code": 200, "body": "<result>ok</result>", "hdr": {"Content-Type": "text/xml"}};
+    }
+
+    #! returns the requests since the last call, sorted by path
+    list<auto> take() {
+        list<auto> rv = ();
+        while (requests.size()) {
+            rv += requests.get();
+        }
+        return sort(rv, int sub (hash<auto> l, hash<auto> r) { return l.path <=> r.path; });
+    }
+}
+
+#! keeps the text of each message
+class RecordingAppender inherits LoggerAppenderWithLayout {
+    public {
+        list<string> messages = ();
+    }
+
+    constructor() : LoggerAppenderWithLayout("recording", new LoggerLayoutPattern("%m")) {
+        open();
+    }
+
+    processEventImpl(int type, auto params) {
+        if (type == EVENT_LOG) {
+            messages += params;
+        }
+    }
+}
+
+class SoapOperationOriginTest inherits QUnit::Test {
+    private {
+        const Certs = get_script_dir() + "/certs/tls/";
+        const Trust = {"ssl_ca_file": Certs + "ca.pem"};
+        const ClientCert = {"ssl_cert_path": Certs + "good.pem", "ssl_key_path": Certs + "good.key"};
+        const NoCheck = {"ssl_verify_cert": False};
+        #! default headers of the client; the names of those with a login in different spellings
+        const Headers = {
+            "headers": {
+                "Authorization": "invented",
+                "COOKIE": "session=invented",
+                "X-API-Key": "invented",
+                "X-Own-Login": "invented",
+                "X-Trace": "71",
+            },
+            "sensitive_headers": ("x-own-LOGIN",),
+        };
+        const AllNames = ("authorization", "cookie", "x-api-key", "x-own-login", "x-trace");
+
+        hash<auto> pin = {"ssl_pinned_cert": ReadOnlyFile::readTextFile(Certs + "self-signed.pem")};
+
+        RecordingHandler a();
+        RecordingHandler b();
+        RecordingHandler s();
+        list<HttpServer> servers = ();
+        #! the addresses of two servers with a certificate of the CA
+        string a_host;
+        string b_host;
+        #! the address of a server with a self-signed certificate
+        string s_host;
+
+        #! client -> code that creates it
+        hash<string, code<object(hash<auto>)>> clients = {
+            "SoapClient": object sub (hash<auto> opts) { return new SoapClient(opts + {"timeout": 600s}); },
+            "SoapClientIo": object sub (hash<auto> opts) { return new SoapClientIo(opts); },
+        };
+    }
+
+    constructor() : QUnit::Test("SOAP requests to another origin", "1.0", \ARGV) {
+        foreach string name in (keys clients) {
+            foreach string way in ("operation", "response") {
+                addTestCase(sprintf("%s: %s: client certificate", name, way), \clientCertificate(), (name, way));
+                addTestCase(sprintf("%s: %s: switched-off verification", name, way), \otherServer(),
+                    (name, way, NoCheck));
+                addTestCase(sprintf("%s: %s: pinned certificate", name, way), \otherServer(), (name, way, pin));
+                addTestCase(sprintf("%s: %s: headers", name, way), \headers(), (name, way));
+                addTestCase(sprintf("%s: %s: names in the debug log", name, way), \debugLog(), (name, way));
+                addTestCase(sprintf("%s: %s: calls at the same time", name, way), \parallel(), (name, way));
+            }
+        }
+        addTestCase("SoapClientIo: after close()", \afterClose());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        string envelope = "<e:Envelope xmlns:e=\"http://www.w3.org/2003/05/soap-envelope\"><e:Body>"
+            "<value xmlns=\"urn:soap-envelope-test\">ok</value></e:Body></e:Envelope>";
+        foreach RecordingHandler handler in (a, b, s) {
+            handler.envelope = envelope;
+        }
+        a_host = start(a, "good");
+        b_host = start(b, "good");
+        s_host = start(s, "self-signed");
+    }
+
+    globalTearDown() {
+        map $1.stop(), servers;
+    }
+
+    #! starts a server that asks for a client certificate, but does not need one
+    private string start(RecordingHandler handler, string cert) {
+        HttpServer server();
+        servers += server;
+        server.setDefaultHandler("requests", handler);
+        int port = server.addListener(<HttpListenerOptionInfo>{
+            "node": "127.0.0.1",
+            "service": 0,
+            "cert": new SSLCertificate(ReadOnlyFile::readTextFile(Certs + cert + ".pem")),
+            "key": new SSLPrivateKey(ReadOnlyFile::readTextFile(Certs + cert + ".key")),
+            "get_remote_certs": True,
+        }).port;
+        return sprintf("127.0.0.1:%d", port);
+    }
+
+    #! creates a client for the endpoint on the given server
+    /** @param way "operation": the WSDL gives the location of an HTTP operation; "response": the caller gives the
+        address of a SOAP response
+        @param url give the endpoint with the "url" option; otherwise it comes from the WSDL, which is a local one
+    */
+    private object create(string name, string way, string host, string target, hash<auto> opts, bool url) {
+        # the options of the test have values of one type
+        hash<auto!> client_opts = opts;
+        string source;
+        if (way == "operation") {
+            source = ReadOnlyFile::readTextFile(get_script_dir()
+                + "/wsdl-interop/http-request-url-peer/contract.wsdl");
+            source = replace(source, "location=\"/send\"", sprintf("location=\"%s\"", target));
+        } else {
+            source = ReadOnlyFile::readTextFile(get_script_dir()
+                + "/wsdl-interop/soap-envelope-peer/contract.wsdl");
+            client_opts.port = "Port12";
+        }
+        string address = "https://" + host + "/base/";
+        source = regex_subst(source, "http://example.invalid/[a-z0-9]*/?", url ? "https://127.0.0.1:1/" : address,
+            RE_Global);
+        client_opts.wsdl = new WebService(source);
+        if (url) {
+            client_opts.url = address;
+        }
+        return clients{name}(client_opts);
+    }
+
+    #! makes one request with a client from create()
+    private request(object client, string way, string target, *hash<auto> headers) {
+        *hash<auto> opts = headers ? {"http_header": headers} : NOTHING;
+        if (way == "operation") {
+            client.callOperation("send", {"id": "71"}, opts);
+        } else {
+            client.getSoapResponse("echo", target, opts);
+        }
+    }
+
+    #! makes one request from an endpoint on one server to a target
+    private call(string name, string way, string host, string target, hash<auto> opts, bool url,
+            *hash<auto> headers) {
+        object client = create(name, way, host, target, opts, url);
+        on_exit if (client instanceof SoapClientIo) {
+            client.close();
+        }
+        request(client, way, target, headers);
+    }
+
+    #! returns the path of the target for a way to make the request
+    private static string getPath(string way) {
+        return way == "operation" ? "/send" : "/envelope";
+    }
+
+    #! what a server got: the client certificate or not, one value for each request
+    private static list<auto> certificates(RecordingHandler handler) {
+        return (map $1.certificate, handler.take()) ?? ();
+    }
+
+    #! asserts that the verification of the server fails before a request is sent to it
+    private refused(string name, string way, string host, string target, hash<auto> opts, bool url,
+            RecordingHandler handler, string label) {
+        *hash<ExceptionInfo> error;
+        try {
+            call(name, way, host, target, opts, url);
+        } catch (hash<ExceptionInfo> ex) {
+            error = ex;
+        }
+        assertRegex("certificate verify failed|SSL-VERIFY", (error.err ?? "no error") + ": " + error.desc, label);
+        assertEq((), handler.take(), label + ": nothing sent");
+    }
+
+    #! runs the code with both process-wide verification modes, and with the endpoint from the WSDL and as an option
+    private eachForm(code<nothing(bool, string)> test) {
+        TlsVerifyMode saved = get_global_tls_verify_mode();
+        on_exit set_global_tls_verify_mode(saved);
+        foreach TlsVerifyMode mode in (TlsVerifyMode::Strict, TlsVerifyMode::Tolerant) {
+            set_global_tls_verify_mode(mode);
+            foreach bool url in (False, True) {
+                test(url, sprintf("%s, %s: ", mode == TlsVerifyMode::Strict ? "strict" : "tolerant",
+                    url ? "url option" : "address in the WSDL"));
+            }
+        }
+    }
+
+    private clientCertificate(string name, string way) {
+        string path = getPath(way);
+        hash<auto> opts = Trust + ClientCert;
+        eachForm(sub (bool url, string form) {
+            call(name, way, a_host, path, opts, url);
+            assertEq((True,), certificates(a), form + "own origin");
+            call(name, way, a_host, "//" + a_host + path, opts, url);
+            assertEq((True,), certificates(a), form + "own origin as an address");
+            call(name, way, a_host, "//" + b_host + path, opts, url);
+            assertEq((False,), certificates(b), form + "other origin");
+            refused(name, way, a_host, "//" + s_host + path, opts, url, s,
+                form + "other origin with an unknown certificate");
+            assertEq((), a.take(), form + "nothing else");
+        });
+    }
+
+    #! opts: an option that accepts the certificate of the server "s"
+    private otherServer(string name, string way, hash<auto> opts) {
+        string path = getPath(way);
+        eachForm(sub (bool url, string form) {
+            call(name, way, s_host, path, opts + ClientCert, url);
+            assertEq((True,), certificates(s), form + "own origin");
+            refused(name, way, s_host, "//" + a_host + path, opts + ClientCert, url, a,
+                form + "other origin with a CA that is not known");
+            call(name, way, s_host, "//" + a_host + path, opts + ClientCert + Trust, url);
+            assertEq((False,), certificates(a), form + "other origin with a known CA");
+        });
+        # the option of a server does not hold for another one with the same certificate
+        if (opts.ssl_verify_cert.typeCode() == NT_BOOLEAN) {
+            refused(name, way, a_host, "//" + s_host + path, opts + Trust, False, s, "other origin, self-signed");
+        }
+    }
+
+    private headers(string name, string way) {
+        string path = getPath(way);
+        code<list<auto>(RecordingHandler)> names = list<auto> sub (RecordingHandler handler) {
+            return (map $1.headers, handler.take()) ?? ();
+        };
+        # with and without options for one origin: they are the reason for another connection manager
+        foreach hash<auto> tls in (Trust, Trust + ClientCert) {
+            hash<auto> opts = tls + Headers;
+            foreach bool url in (False, True) {
+                string form = sprintf("%s, %s: ", tls.ssl_cert_path ? "certificate" : "no certificate",
+                    url ? "url option" : "address in the WSDL");
+                call(name, way, a_host, path, opts, url);
+                assertEq((AllNames,), names(a), form + "own origin");
+                call(name, way, a_host, "//" + b_host + path, opts, url);
+                assertEq((("x-trace",),), names(b), form + "other origin");
+                # the headers of the call are for its target
+                call(name, way, a_host, "//" + b_host + path, opts, url,
+                    {"X-Own-Login": "for this call", "Authorization": "for this call"});
+                assertEq((("authorization", "x-own-login", "x-trace"),), names(b), form + "headers of the call");
+            }
+            # a login in the address of the endpoint
+            object client = create(name, way, "user:invented@" + a_host, "//" + b_host + path, tls, True);
+            on_exit if (client instanceof SoapClientIo) {
+                client.close();
+            }
+            request(client, way, "//" + b_host + path);
+            assertEq(((),), names(b), "login in the address, other origin");
+        }
+    }
+
+    #! the debug log has the names of the headers that are left out, but no value
+    private debugLog(string name, string way) {
+        string path = getPath(way);
+        string other = "//" + b_host + path;
+        # own origin, other origin, other origin with headers of the call, other origin without a login
+        list<auto> calls = (
+            (path, Headers, NOTHING, NOTHING),
+            (other, Headers, NOTHING, ("Authorization", "COOKIE", "X-API-Key", "X-Own-Login")),
+            (other, Headers, {"authorization": "for this call", "X-API-Key": "for this call"},
+                ("COOKIE", "X-Own-Login")),
+            (other, Headers + {"headers": {"X-Trace": "71"}}, NOTHING, NOTHING),
+        );
+        foreach list<auto> row in (calls) {
+            list<string> messages = ();
+            RecordingAppender appender();
+            Logger logger("test", LoggerLevel::getLevelAll());
+            logger.addAppender(appender);
+            hash<auto> log_opts = name == "SoapClient"
+                ? {"dbglog": sub (string msg) { messages += msg; }}
+                : {"logger": logger};
+            call(name, way, a_host, row[0], Trust + row[1] + log_opts, True, row[2]);
+            a.take();
+            b.take();
+            list<string> found = (select messages + appender.messages, $1 =~ /not sent to/) ?? ();
+            string label = sprintf("call %d", $# + 1);
+            if (!row[3]) {
+                assertEq((), found, label);
+                continue;
+            }
+            assertEq(1, found.size(), label);
+            assertRegex(b_host + path + "\"?, as it has another origin than the endpoint: ", found[0], label);
+            assertEq(row[3], sort((found[0] =~ x/endpoint: (.*)$/)[0].split(", ")), label + ": names");
+            assertNRegex("invented|for this call", found[0], label + ": no value");
+        }
+    }
+
+    #! calls to both origins at the same time do not change what the other one gets
+    private parallel(string name, string way) {
+        const int Threads = 4;
+        const int Calls = 5;
+        string path = getPath(way);
+        hash<auto> opts = Trust + ClientCert + Headers;
+        # a synchronous client serves one call at a time, so that each thread has its own one; an asynchronous client
+        # is shared: for a SOAP response, each call gives its target
+        bool shared = name == "SoapClientIo" && way == "response";
+        *object common = shared ? create(name, way, a_host, path, opts, True) : NOTHING;
+        on_exit if (common instanceof SoapClientIo) {
+            common.close();
+        }
+        Queue errors();
+        Counter done(Threads * 2);
+        foreach string host in (a_host, b_host) {
+            string target = "//" + host + path;
+            for (int i = 0; i < Threads; ++i) {
+                background sub () {
+                    on_exit done.dec();
+                    try {
+                        object client = common ?? create(name, way, a_host, target, opts, True);
+                        on_exit if (!shared && client instanceof SoapClientIo) {
+                            client.close();
+                        }
+                        for (int n = 0; n < Calls; ++n) {
+                            request(client, way, target);
+                        }
+                    } catch (hash<ExceptionInfo> ex) {
+                        errors.push(ex.err + ": " + ex.desc);
+                    }
+                }();
+            }
+        }
+        done.waitForZero();
+        assertEq(NOTHING, errors.empty() ? NOTHING : errors.get(), "no error");
+        list<auto> own = a.take();
+        list<auto> other = b.take();
+        assertEq(Threads * Calls, own.size());
+        assertEq(Threads * Calls, other.size());
+        assertEq((), (select own, !$1.certificate || $1.headers != AllNames), "own origin");
+        assertEq((), (select other, $1.certificate || $1.headers != ("x-trace",)), "other origin");
+    }
+
+    #! close() makes both connection managers again
+    private afterClose() {
+        hash<auto> opts = Trust + ClientCert;
+        SoapClientIo client = create("SoapClientIo", "response", a_host, "/envelope", opts, True);
+        on_exit client.close();
+        for (int i = 0; i < 2; ++i) {
+            client.getSoapResponse("echo", "/envelope");
+            assertEq((True,), certificates(a), "own origin");
+            client.getSoapResponse("echo", "//" + b_host + "/envelope");
+            assertEq((False,), certificates(b), "other origin");
+            client.close();
+        }
+    }
+}
