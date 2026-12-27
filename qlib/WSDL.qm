@@ -33,6 +33,8 @@
 
 %requires(reexport) DataProvider
 %requires FileLocationHandler >= 3.12
+# mask_diagnostic_url()
+%requires Util >= 3.13
 
 %modern
 
@@ -541,6 +543,9 @@ if (policy.required) {
       them, or the document as a local one (see @ref wsdl_document_credentials)
 
     @section wsdl_0_5_13 WSDL v0.5.13
+    - <b>Security fix</b>: @ref WSDL::WSDLLib::maskUrl() "WSDLLib::maskUrl()" and the messages with a location also mask
+      a user name without a password, the values of the query, and logins in a string that is not a valid URL, also if
+      such a string is taken as the name of a file
     - <b>Security fix</b>: the \c "http_client" and \c "http_headers" options are no longer saved with a serialized
       @ref WSDL::WebService "WebService" or @ref WSDL::XsdSchema "XsdSchema", nor are they in the public \c opts member;
       they can hold a login, a private key and headers with credentials
@@ -2663,9 +2668,9 @@ class WsdlFileLocation {
         } catch (hash<ExceptionInfo> ex) {
             # reported as a blocking read reports it
             if (ex.err == "FILE-OPEN-ERROR" && ex.arg.intp()) {
-                throw "FILE-OPEN2-ERROR", sprintf("cannot open '%s': %s", path, strerror(ex.arg)), ex.arg;
+                throw "FILE-OPEN2-ERROR", sprintf("cannot open '%s': %s", maskPath(path), strerror(ex.arg)), ex.arg;
             }
-            rethrow;
+            throw ex.err, replace(ex.desc, path, maskPath(path)), ex.arg;
         }
         return new FileResourcePollOperation(op, hash<FileResourceResult> sub (auto output) {
             return <FileResourceResult>{
@@ -2673,6 +2678,12 @@ class WsdlFileLocation {
                 "info": info,
             };
         });
+    }
+
+    # Returns the name of a file for an error.  A URL that is not valid, such as one that starts with a space, is taken
+    # as the name of a file, also below the directory of a document: it can hold a login and is not given
+    static string maskPath(string path) {
+        return regex_subst(path, "(^|/)\\s*[A-Za-z][A-Za-z0-9+.-]+:/.*$", "$1<masked>", RE_DotAll);
     }
 
     # Refuses a caller that is restricted from the file system
@@ -2761,22 +2772,48 @@ class WsdlResourceHelper {
 
 #! contains helper methods for retrieving WSDLs from a URL
 public class WSDLLib {
-    #! Returns a URL with any password masked, for messages; never throws
+    #! Returns a URL with everything masked that can be a credential, for messages; never throws
     /** @param url the URL, which might not be valid
 
-        @return the URL without its password (see @ref Qore::get_safe_url() "get_safe_url()"); for a string that is not
-        a valid URL, the text between the first \c ':' and the last \c '@' of its authority is replaced with
-        \c "<masked>"
+        @return the URL as @ref Util::mask_diagnostic_url() "mask_diagnostic_url()" gives it: without its password, a
+        user name without a password, and the values of its query, fragment, and path parameters.  If this function
+        refuses the URL, the result is \c "<masked>", except for a location with another scheme than \c file, \c http,
+        \c https, \c ftp, or \c ftps (see isOpaqueDocumentLocation()): there everything up to the last \c '@' counts as
+        the login, of which only the user name is given.
 
         @since %WSDL 0.5.8
     */
     static string maskUrl(string url) {
+        string rv = mask_diagnostic_url(url);
+        return rv == "<masked>" ? WSDLLib::maskOpaqueLocation(url) : rv;
+    }
+
+    # Masks a location that is not a valid URL: it is given only if it has a scheme that its handler defines
+    private static string maskOpaqueLocation(string location) {
         try {
-            return get_safe_url(url);
+            *list<*string> parts = (location =~ x/^([A-Za-z][A-Za-z0-9+.-]*):(\/\/)?([^\x00-\x20\x7f]+)$/);
+            if (!parts || RfcLocationSchemes{parts[0].lwr()} || parts[0].lwr() == "ftps") {
+                return "<masked>";
+            }
+            string prefix = parts[0] + ":" + (parts[1] ?? "");
+            string rest = parts[2];
+            int at = rest.rfind("@");
+            if (at >= 0) {
+                # with a query before the "@", the text after it can be a part of a value
+                if (rest.substr(0, at) =~ /[?#;]/) {
+                    return prefix + "<masked>";
+                }
+                *string user = (rest.substr(0, at) =~ x/^([^:\/?#@]+):/)[0];
+                prefix += (user ? user + ":" : "") + "<masked>@";
+                rest = rest.substr(at + 1);
+            }
+            # the values of path parameters, and the query and the fragment as a whole
+            rest = regex_subst(rest, "([?#]).*$", "$1<masked>");
+            return prefix + regex_subst(rest, "(;[^=;/?#]*=)[^;/?#]*", "$1<masked>", RE_Global);
         } catch (hash<ExceptionInfo> ex) {
-            # not a URL that can be parsed
+            # a string that is not valid in its encoding
+            return "<masked>";
         }
-        return regex_subst(url, "^([^:/?#]+://[^:/?#@]*):[^/?#]*@", "$1:<masked>@");
     }
 
     #! maps an application-defined name to an XML name (SOAP 1.2 Part 2 Appendix B)
@@ -2883,9 +2920,15 @@ string method = WSDLLib::fromXmlName("Hello_x0020_world"); # "Hello world"
     */
     static data getFile(string fn, bool as_string = True) {
         WsdlFileLocation::checkCaller();
-        *binary rv = ReadOnlyFile::readBinaryFile(fn);
+        *binary rv;
+        try {
+            rv = ReadOnlyFile::readBinaryFile(fn);
+        } catch (hash<ExceptionInfo> ex) {
+            throw ex.err, replace(ex.desc, fn, WsdlFileLocation::maskPath(fn)), ex.arg;
+        }
         if (!exists rv) {
-            throw "WSDL-LIB-ERROR", sprintf("file %y is empty or could not be read as a normal file", fn);
+            throw "WSDL-LIB-ERROR", sprintf("file %y is empty or could not be read as a normal file",
+                WsdlFileLocation::maskPath(fn));
         }
 
         return as_string ? WsdlResourceHelper::text(<FileResourceResult>{"data": rv,
