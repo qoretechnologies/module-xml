@@ -534,6 +534,10 @@ class WsdlEnvironmentSubstitutionTest inherits QUnit::Test {
             assertEq("loaded", p.callFunction("load_async", prefix), prefix);
             assertEq("loaded", p.callFunction("load_async", prefix + "{max_file_len=100000}"), prefix + ", options");
             assertRegex("^PARSE-XML-EXCEPTION: ", p.callFunction("load_async", prefix + "{max_file_len=5}"), prefix);
+            assertRegex("^PARSE-ERROR: ", p.callFunction("load_async", prefix + "{max_file_len=(%25EVAL=1+2)}"),
+                prefix + ", an option without a literal value");
+            assertRegex("^PARSE-ERROR: ", p.callFunction("load_async", tmp.path + "/$HOME/" + name
+                + "{max_file_len=(%EVAL=1+2)}"), name + ", an option of a path without a literal value");
             assertRegex("^LOCATION-ERROR: file location .* unsupported read option.*bad", p.callFunction("load_async",
                 prefix + "{bad=1}"), prefix);
         }
