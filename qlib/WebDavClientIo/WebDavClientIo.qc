@@ -157,7 +157,10 @@ public class WebDavClientIo {
 
     #! Destroys the client and cleans up resources
     destructor() {
-        close();
+        # no value if the constructor raised an exception
+        if (mgr) {
+            mgr.closeAll();
+        }
     }
 
     #! Enables or disables debug output
@@ -173,10 +176,19 @@ public class WebDavClientIo {
     #! Closes the client and releases resources
     /** The client can be reused after calling close(); a new connection will be established
         on the next request.
+
+        If this is refused, the client stays as it is.
+
+        @throw PERMISSION-DENIED the calling code may not open connections, or it is restricted by a sandbox and does
+        not own the connection manager of the client (see
+        @ref HttpClientIo::HttpClientConnectionManager::closeAll() "HttpClientConnectionManager::closeAll()")
     */
     close() {
-        mgr.closeAll();
+        # both rights are needed before anything is changed: to close the manager of the client, and to make a new one
+        HttpClientIo::HttpClientConnectionManager old = mgr;
+        code<nothing()> closer = old.getCloser();
         mgr = createConnectionManager();
+        closer();
     }
 
     #! Gets the supported DAV capabilities

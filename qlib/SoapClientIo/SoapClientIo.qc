@@ -560,22 +560,32 @@ auto result = client.getSoapResponse("echo", "/resource");
 
     #! closes all pooled connections and releases transport resources
     /** The client can be reused after calling this method; a new connection is established on the next
-        request.
+        request.  If this is refused, the client stays as it is.
+
+        @throw PERMISSION-DENIED the calling code may not open connections, or it is restricted by a sandbox and does
+        not own the connection managers of the client (see
+        @ref HttpClientIo::HttpClientConnectionManager::closeAll() "HttpClientConnectionManager::closeAll()")
     */
     close() {
+        # the closers do not keep the managers alive
         HttpClientIo::HttpClientConnectionManager old;
         *HttpClientIo::HttpClientConnectionManager old_other;
+        code<nothing()> closer;
+        *code<nothing()> other_closer;
         {
             AutoLock al(mgr_lock);
+            # both rights are needed before anything is changed: to close the managers of the client, and to make new ones
             old = mgr;
             old_other = other_origin_mgr;
+            closer = old.getCloser();
+            other_closer = old_other ? old_other.getCloser() : NOTHING;
             createConnectionManagers();
         }
         # Close the retired managers outside the lock so an in-flight request is never blocked by them.
-        on_exit if (old_other) {
-            old_other.closeAll();
+        on_exit if (other_closer) {
+            other_closer();
         }
-        old.closeAll();
+        closer();
     }
 
     #! returns the limits for the SOAP responses that this client decodes
@@ -884,11 +894,12 @@ auto result = client.getSoapResponse("echo", "/resource");
     #! creates the async connection managers of the client; called by the constructor or with the lock held
     private createConnectionManagers() {
         HttpClientIo::HttpClientConnectionManager new_mgr = createConnectionManager(conn_mgr_opts);
-        # both are made together, so that both belong to the code that the client belongs to
-        other_origin_mgr = new_mgr.hasOriginBoundTlsOptions()
+        # both are made together, so that both belong to the code that the client belongs to, and before one is set
+        *HttpClientIo::HttpClientConnectionManager new_other = new_mgr.hasOriginBoundTlsOptions()
             ? createConnectionManager(SoapClientIo::withoutOriginOptions(conn_mgr_opts))
             : NOTHING;
         mgr = new_mgr;
+        other_origin_mgr = new_other;
     }
 
     #! creates an async connection manager with the given options for TLS, the proxy and the sensitive headers
