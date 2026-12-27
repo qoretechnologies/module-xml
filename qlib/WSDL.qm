@@ -514,6 +514,14 @@ if (policy.required) {
       only if these have the origin of the WSDL's URL, see
       @ref WSDL::WSDLLib::isLoginAddress() "WSDLLib::isLoginAddress()"; with a WSDL that is given as a file or as text,
       they are sent to all origins as before
+    - <b>compatibility</b>: a document of another origin is requested without the certificate and key of the HTTP
+      client and without its pinned certificate, and the server is verified also if the client does not verify its own
+    - an object of a class derived from @ref Qore::HTTPClient "HTTPClient" is replaced by a plain
+      @ref Qore::HTTPClient "HTTPClient" with the same options for these documents, if something is left out
+    - added @ref WSDL::WSDLLib::getOriginOptions() "WSDLLib::getOriginOptions()" and
+      @ref WSDL::WSDLLib::getOriginOptionNames() "WSDLLib::getOriginOptionNames()"
+    - added the \c "dbglog" option of @ref WSDL::WebService "WebService" and @ref WSDL::XsdSchema "XsdSchema", which
+      gets the names of what is left out
 
     @section wsdl_0_5_11 WSDL v0.5.11
     - a MIME part that several \c swaRef values of a message reference is decoded once (see @ref wsdl_swaref)
@@ -1913,20 +1921,87 @@ class WsdlLoginHelper {
         return headers - (map $1, keys headers, HTTPClient::isCredentialHeader($1) || names{$1.lwr()});
     }
 
-    # Returns the client for a document of another origin: the given one, or, if this has credentials in its own
-    # headers, which cannot be left out of a single request, a new one with the same configuration without them
-    static HTTPClient getClient(HTTPClient client, string url) {
-        hash<auto> config = client.getHttpConfig();
-        *hash<auto> headers = withoutCredentials(config.headers, config.sensitive_headers);
-        if (headers.size() == config.headers.size()) {
+    # the options of an HTTP client that identify the client or the server of the origin that they were given for; the
+    # CA certificates are no such option: they verify the server of any origin
+    const OriginOptions = {
+        "ssl_cert_data": "the client certificate",
+        "ssl_cert_path": "the client certificate",
+        "ssl_key_data": "the client key",
+        "ssl_key_path": "the client key",
+        "ssl_key_password": "the client key",
+        "ssl_pinned_cert": "the pinned certificate",
+    };
+
+    # Returns the options of an HTTP client that are for the origin that they were given for, as the client itself
+    # treats them (qore#9124): the certificate and the key of the client, the pinned certificate and a switched-off
+    # verification of the server
+    static hash<auto> getOriginOptions(*hash<auto> options) {
+        # a hash of options of one type would take no value of another type
+        hash<auto!> rv();
+        map rv{$1} = options{$1}, keys OriginOptions, exists options{$1};
+        if (options.ssl_verify_cert.typeCode() == NT_BOOLEAN && !options.ssl_verify_cert) {
+            rv.ssl_verify_cert = False;
+        }
+        return rv;
+    }
+
+    # Returns the names of options from getOriginOptions() for a message
+    static list<string> describe(hash<auto> origin_options) {
+        hash<string, bool> names = (map {(OriginOptions{$1} ?? "the switched-off verification of the server"): True},
+            keys origin_options) ?? {};
+        return keys names ?? ();
+    }
+
+    # Returns the options for a client that requests a document of another origin: without the login, the headers with
+    # credentials and the options from getOriginOptions(); with one of the latter, the server is verified, whatever the
+    # process-wide verification mode is, as in a redirection of the client to another origin
+    # left_out: gets the names of what the result does not have
+    static hash<auto> forOtherOrigin(*hash<auto> options, reference<list<string>> left_out) {
+        hash<auto!> rv = options ?? {};
+        if (exists rv.username || exists rv.password) {
+            left_out += "the login";
+            rv -= ("username", "password");
+        }
+        if (rv.headers.typeCode() == NT_HASH) {
+            *hash<auto> headers = withoutCredentials(rv.headers, rv.sensitive_headers);
+            left_out += keys (rv.headers - keys headers);
+            rv.headers = headers;
+        }
+        hash<auto> origin_options = getOriginOptions(rv);
+        if (origin_options) {
+            left_out += describe(origin_options);
+            rv = rv - keys origin_options + {"ssl_verify_cert": True};
+        }
+        return rv;
+    }
+
+    # Returns the message on what a request for a document of another origin does not have: only names, never a value,
+    # so the location has no query
+    static string getMessage(string location, list<string> left_out) {
+        return sprintf("not sent to %y, as this document has another origin than the WSDL: %s",
+            regex_subst(WSDLLib::maskUrl(location), "[?#].*$", ""), (foldl $1 + ", " + $2, left_out));
+    }
+
+    # Returns the client for a document of another origin: the given one, or, if this has headers with credentials or
+    # options for its origin, which cannot be left out of a single request, a new one with the same configuration
+    # without them; the login of the given one is cleared by the URL that it gets for the request
+    static HTTPClient getClient(HTTPClient client, string url, reference<list<string>> left_out) {
+        hash<auto!> config = client.getHttpConfig();
+        # not in the configuration
+        if (client.getAcceptAllCertificates()
+            || (client.isSslVerifyModeSet() && !(client.getSslVerifyMode() & SSL_VERIFY_PEER))) {
+            config.ssl_verify_cert = False;
+        }
+        list<string> names = ();
+        config = forOtherOrigin(config, \names);
+        left_out += names;
+        if (!(map $1, names, $1 != "the login")) {
             return client;
         }
-        config = config - ("username", "password", "ssl_ca_file", "ssl_ca_path", "ssl_trust_store")
-            + {"url": url, "headers": headers};
+        config = config - ("ssl_ca_file", "ssl_ca_path", "ssl_trust_store") + {"url": url};
         # as in FileLocationHandler: the CA certificates come from the client itself, as the calling code can have
         # borrowed it without a right to read the files
-        if (!config.ssl_pinned_cert
-            && (config.ssl_verify_cert ?? (get_global_tls_verify_mode() == TlsVerifyMode::Strict))) {
+        if ((config.ssl_verify_cert ?? (get_global_tls_verify_mode() == TlsVerifyMode::Strict))) {
             try {
                 if (*SSLTrustStore store = HTTPClient::getCaTrustStore(client)) {
                     config.ssl_trust_store = store;
@@ -2156,9 +2231,11 @@ class WsdlFileLocation {
     # document references
     # given: the locations that the caller gave for the first document; a document of another origin is requested
     # without the credentials of the caller
+    # dbglog: gets a message with the names of what is left out for this reason
     static string fetchReferenced(string location, list<string> given, *HTTPClient http_client,
             *hash<auto> http_headers, *reference new_def_path, *reference new_document_location,
-            *reference<hash<string, string>> new_resource_locations, *string root) {
+            *reference<hash<string, string>> new_resource_locations, *string root,
+            *code dbglog) {
         if (!isFile(location)) {
             checkReference(location, root);
             if (isConnection(location)) {
@@ -2172,10 +2249,15 @@ class WsdlFileLocation {
                 return WsdlResourceHelper::text(resource);
             }
             if (location =~ /^https?:/i && !WsdlLoginHelper::isAllowed(given, location)) {
-                http_headers = WsdlLoginHelper::withoutCredentials(http_headers,
+                *hash<auto> headers = WsdlLoginHelper::withoutCredentials(http_headers,
                     http_client ? http_client.getHttpConfig().sensitive_headers : NOTHING);
+                list<string> left_out = keys (http_headers - keys headers) ?? ();
+                http_headers = headers;
                 if (http_client) {
-                    http_client = WsdlLoginHelper::getClient(http_client, location);
+                    http_client = WsdlLoginHelper::getClient(http_client, location, \left_out);
+                }
+                if (dbglog && left_out) {
+                    dbglog(WsdlLoginHelper::getMessage(location, left_out));
                 }
             }
             return WSDLLib::getFileFromURL(location, "file", http_client, http_headers, True, NOTHING, \new_def_path,
@@ -2958,6 +3040,44 @@ bool ok = WSDLLib::isLoginAddress("https://partner.example/orders?wsdl", "https:
         }
         return WsdlLoginHelper::isAllowed(wsdl.typeCode() == NT_STRING
             ? WSDLLib::getUriDocumentLocation(wsdl) : NOTHING, address);
+    }
+
+    #! returns the options of an HTTP client that may be used only with the origin that they were given for
+    /** @param options the options of an @ref Qore::HTTPClient "HTTPClient"
+
+        @return the options that identify the client or the server of one origin: the certificate and the key of the
+        client, the pinned certificate, and \c ssl_verify_cert if it is @ref Qore::False "False"; an empty hash if
+        there is none
+
+        @par Example
+        @code{.py}
+hash<auto> options = WSDLLib::getOriginOptions({"ssl_verify_cert": False, "timeout": 30s});
+# returns {"ssl_verify_cert": False}
+        @endcode
+
+        @see @ref httpclient_request_url for the same rule of the HTTP client
+
+        @since %WSDL 0.5.12
+    */
+    static hash<auto> getOriginOptions(*hash<auto> options) {
+        return WsdlLoginHelper::getOriginOptions(options);
+    }
+
+    #! returns the names of options for a message, without their values
+    /** @param options options as returned by getOriginOptions()
+
+        @return a text for each kind of option
+
+        @par Example
+        @code{.py}
+list<string> names = WSDLLib::getOriginOptionNames({"ssl_verify_cert": False});
+# returns ("the switched-off verification of the server",)
+        @endcode
+
+        @since %WSDL 0.5.12
+    */
+    static list<string> getOriginOptionNames(hash<auto> options) {
+        return WsdlLoginHelper::describe(options);
     }
 
     #! retrieves XML resource contents using a configured HTTP client
@@ -45562,11 +45682,12 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
             *hash<auto> http_headers = self.http_headers;
             # a document of another origin is requested without the credentials of the caller
             if (!WsdlLoginHelper::isAllowed(WSDLLib::getUriDocumentLocation(wsdl_url), location)) {
-                http_headers = WsdlLoginHelper::withoutCredentials(http_headers, http_opts.sensitive_headers);
-                http_opts -= ("username", "password");
-                if (http_opts.headers) {
-                    http_opts.headers = WsdlLoginHelper::withoutCredentials(http_opts.headers,
-                        http_opts.sensitive_headers);
+                *hash<auto> headers = WsdlLoginHelper::withoutCredentials(http_headers, http_opts.sensitive_headers);
+                list<string> left_out = keys (http_headers - keys headers) ?? ();
+                http_headers = headers;
+                http_opts = WsdlLoginHelper::forOtherOrigin(http_opts, \left_out);
+                if (left_out) {
+                    log("DEBUG", "%s", WsdlLoginHelper::getMessage(location, left_out));
                 }
             }
             HTTPClient hc((http_opts ?? {}) + {"url": location});
@@ -45721,6 +45842,10 @@ public class XsdSchema inherits WSDL::XsdBase {
 
         #! optional closure/call reference to try to resolve import declarations
         transient *code try_import;
+
+        #! optional closure or call reference for debug messages
+        /** @since %WSDL 0.5.12 */
+        transient *code dbglog;
 
         #! default path for retrieving XSD references
         /** Preserved separately from options because addSchemaFile() can set it after construction.
@@ -45883,6 +46008,8 @@ public class XsdSchema inherits WSDL::XsdBase {
           string argument (the resource name) and returns a string (the resource data)
         - \c "http_client": HTTPClient object for retrieving XSD imports
         - \c "http_headers": hash of HTTP headers for XSD imports
+        - \c "dbglog": a closure or call reference taking a string for debug messages: the names of the headers and
+          options that are left out of the request for a document of another origin
         - \c "resource_locations": hash mapping requested resource URIs directly to final retrieval URIs;
           returned by WSDLLib retrieval helpers and retained with saved graphs
         - \c "xsd_cache": hash mapping schema locations to cached schema data
@@ -46372,6 +46499,10 @@ public class XsdSchema inherits WSDL::XsdBase {
             remove self.opts.try_import;
             has_try_import = True;
         }
+        dbglog = opts.dbglog;
+        if (dbglog) {
+            remove self.opts.dbglog;
+        }
         def_path = given_options.def_path;
         # a restored object keeps the directory that it was created with; a directory that comes with a document
         # location is resolved already
@@ -46823,7 +46954,7 @@ public class XsdSchema inherits WSDL::XsdBase {
             }
             hash<string, string> aliases();
             xsd = WsdlFileLocation::fetchReferenced(loc, getGivenLocations(), http_client, http_headers,
-                \new_def_path, \source_location, \aliases, getRootLocation());
+                \new_def_path, \source_location, \aliases, getRootLocation(), dbglog);
             source_location = source_location ?? WsdlFileLocation::documentLocation(loc);
             resource_locations += aliases;
             if (source_location && source_location != dependency_key) {
@@ -47241,7 +47372,11 @@ public class WebService inherits WSDL::XsdSchema {
           bytes. Saved dependencies and asynchronous cache entries take precedence over the callback
         - \c "http_client": a HTTPClient object for retrieving data from import commands
         - \c "http_headers": a hash of optional HTTP header info to use when retrieving data from import commands;
-          headers with credentials are sent only to the origin of the WSDL, see @ref WSDLLib::isLoginAddress()
+          headers with credentials are sent only to the origin of the WSDL, see @ref WSDLLib::isLoginAddress(); a
+          header whose name does not show that it carries credentials is sent to all origins, unless the
+          \c sensitive_headers option of the \c "http_client" object names it
+        - \c "dbglog": a closure or call reference taking a string for debug messages: the names of the headers and
+          options that are left out of the request for a document of another origin
         - \c "xsd_cache": resolved WSDL or schema locations mapped to cached XML source for async parsing
         - \c "async_only": if @ref True then external imports must be satisfied by \c "xsd_cache" and no blocking
           I/O is performed
@@ -47968,7 +48103,7 @@ ws.setMessageLimits(<SoapMessageLimits>{"max_xml_depth": 32, "max_mime_parts": 1
             hash<string, string> aliases();
             source = WsdlFileLocation::fetchReferenced(location, getGivenLocations(),
                 opts.http_client instanceof HTTPClient ? opts.http_client : NOTHING, opts.http_headers,
-                NOTHING, \effective, \aliases, getRootLocation());
+                NOTHING, \effective, \aliases, getRootLocation(), dbglog);
             resource_locations += aliases;
             if (effective && effective != requested) {
                 resource_locations{requested} = effective;

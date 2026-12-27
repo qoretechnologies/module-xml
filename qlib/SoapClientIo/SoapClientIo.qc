@@ -141,7 +141,9 @@ public class SoapClientIo {
           (see @ref Qore::HTTPClient::isCredentialHeader() "HTTPClient::isCredentialHeader()"; also those named in
           \c sensitive_headers) are sent to the address in the %WSDL only if the %WSDL is local or has the same
           origin; see @ref WSDL::WSDLLib::isLoginAddress() "WSDLLib::isLoginAddress()"; other headers are sent to any
-          address. A %WSDL given as text counts as local: give this option if the text comes from another server
+          address. A %WSDL given as text counts as local: give this option if the text comes from another server.
+          The same rule holds for the certificate and key of the client, the pinned certificate and options that switch
+          off the verification of the server: the server of an address of another origin is verified
         - \c service: in case multiple service entries are found in the WSDL, give the one to be used here
         - \c port: in case multiple port entries are found in the WSDL, give the one to be used here;
           a port name containing NUL is unknown and raises \c SOAP-CLIENT-IO-ERROR
@@ -286,6 +288,7 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
             }
             wsdl = parsed instanceof WSDL::WebService ? parsed : new WSDL::WebService(parsed, {
                 "http_client": http_client, "http_headers": h.headers, "def_path": def_path,
+                "dbglog": SoapClientIo::getDebugLog(h.logger),
                 "document_location": document_location ?? requested_location,
                 "requested_location": requested_location, "resource_locations": aliases,
             } + h.wsdl_opt);
@@ -350,6 +353,9 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
             } else {
                 kept_back += "the login";
             }
+        }
+        if (!send_login) {
+            kept_back += dropOriginOptions();
         }
         if (kept_back && logger) {
             logger.warn("not sent to %y, the address in the WSDL, because the WSDL has another origin: %s; use the "
@@ -803,6 +809,36 @@ auto result = client.getSoapResponse("echo", "/resource");
             opts.ssl_key_data = conn_mgr_opts.client_pk.getDER();
         }
         return new HTTPClient(opts);
+    }
+
+    # Removes the options for the origin of the WSDL from those of the connection managers, as HTTPClient does in a
+    # redirection to another origin, and returns their names
+    private list<string> dropOriginOptions() {
+        list<string> rv = ();
+        if (conn_mgr_opts.client_cert) {
+            rv += "the client certificate";
+        }
+        if (conn_mgr_opts.client_pk) {
+            rv += "the client key";
+        }
+        if (conn_mgr_opts.ssl_pinned_cert) {
+            rv += "the pinned certificate";
+        }
+        if (conn_mgr_opts.accept_all_certs || (exists conn_mgr_opts.ssl_verify_mode
+            && !(conn_mgr_opts.ssl_verify_mode & SSL_VERIFY_PEER))) {
+            rv += "the switched-off verification of the server";
+        }
+        if (rv) {
+            conn_mgr_opts -= ("client_cert", "client_pk", "ssl_pinned_cert", "accept_all_certs");
+            conn_mgr_opts.ssl_verify_mode = (conn_mgr_opts.ssl_verify_mode ?? 0) | SSL_VERIFY_PEER;
+        }
+        return rv;
+    }
+
+    # Returns the code for the debug messages of the WSDL; a static method, so that the WSDL does not refer to the
+    # client
+    private static *code getDebugLog(*Logger::LoggerInterface logger) {
+        return logger ? sub (string msg) { logger.debug("%s", msg); } : NOTHING;
     }
 
     #! returns the current connection manager; a concurrent close() swaps it under the lock
