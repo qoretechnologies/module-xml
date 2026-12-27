@@ -611,10 +611,18 @@ auto result = client.getSoapResponse("echo", "/resource");
             overridden{name.lwr()} = True;
         }
         bool same_origin = HttpUtil::HttpRedirectFollower::isSameOrigin(url, request_url);
+        list<string> left_out = ();
         foreach string name in (keys hdr) {
-            if (overridden{name.lwr()} || (!same_origin && (name.lwr() == "host" || isLoginHeader(name)))) {
+            if (overridden{name.lwr()}) {
                 remove hdr{name};
+            } else if (!same_origin && (name.lwr() == "host" || isLoginHeader(name))) {
+                remove hdr{name};
+                left_out += name;
             }
+        }
+        if (left_out && logger) {
+            logger.debug("not sent to %y, as it has another origin than the endpoint: %s",
+                WSDL::WSDLLib::getMessageLocation(request_url), (foldl $1 + ", " + $2, left_out));
         }
         return hdr + (call_headers ?? {});
     }
