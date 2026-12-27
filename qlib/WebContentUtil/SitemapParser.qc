@@ -135,6 +135,8 @@ public class SitemapParser {
             (see @ref WebFetcher::isSameSite())
           - \c before_request (\c *code<nothing(string)>): called with the URL before each request; an exception
             ends the reading of further sitemaps
+          - \c before_entry (\c *code<nothing()>): called before each entry of a sitemap index is looked at, also if no
+            request is sent for it; an exception ends the reading of further sitemaps
           - \c error_callback (\c *code<nothing(string, hash<ExceptionInfo>)>): called with the URL of each sitemap that
             cannot be read.  Entries of a sitemap index for which no request is sent, for example because of their
             origin or depth, are reported together, with the URL of the index and their number, once for each kind of
@@ -169,6 +171,7 @@ public class SitemapParser {
             "max_urls": max_urls,
             "max_url_length": opts.max_url_length,
             "long_url_filter": opts.long_url_filter,
+            "before_entry": opts.before_entry,
         }, (sitemap_url,) + (opts.allowed_origins ?? ()), error_callback);
         reader.fetcher = new WebFetcher({
             "allow_private": opts.allow_private ?? True,
@@ -236,6 +239,8 @@ class SitemapReader {
         int num_entries = 0;
         # if it was reported that there are more
         bool limit_reported = False;
+        # the errors of the origins whose host was refused: the address of such a host is not looked up again
+        hash<string, hash<ExceptionInfo>> refused_origins = {};
     }
 
     constructor(hash<auto> opts, list<string> origins, *code<nothing(string, hash<ExceptionInfo>)> error_callback) {
@@ -261,6 +266,10 @@ class SitemapReader {
         } catch (hash<ExceptionInfo> ex) {
             if (depth && !stop && num_requests == requests) {
                 remove visited{url};
+                # these errors are those of the host, not of the rest of the URL
+                if (ex.err =~ /^SSRF-BLOCKED/ || ex.err == "WEB-FETCH-DNS-ERROR") {
+                    refused_origins{WebFetcher::getOrigin(url)} = ex;
+                }
                 return ex;
             }
             errors += ex;
@@ -277,6 +286,17 @@ class SitemapReader {
         } catch (hash<ExceptionInfo> ex) {
             return ex;
         }
+    }
+
+    #! returns the error for an entry of an index that is known to be refused without a request, if any
+    private *string getKnownRefusal(string url, int depth) {
+        if (depth > opts.max_depth) {
+            return "SITEMAP-DEPTH-ERROR";
+        }
+        if (!accept(url)) {
+            return "SITEMAP-ORIGIN-ERROR";
+        }
+        return refused_origins{WebFetcher::getOrigin(url)}.err;
     }
 
     private bool accept(string url) {
@@ -311,11 +331,16 @@ class SitemapReader {
         bool index = SitemapParser::isIndexDoc(doc);
         delete doc;
         int long_urls = 0;
-        # the first error and the number of the entries that were refused, by error code
+        # the first error and the number of the entries that were refused, by error code; the entries after the first
+        # one with the same error are only counted
         hash<string, hash<auto>> refused = {};
         foreach string entry in (found) {
             if (stop || urls.size() >= opts.max_urls) {
                 break;
+            }
+            if (index && opts.before_entry) {
+                on_error stop = True;
+                opts.before_entry();
             }
             if (index && ++num_entries > opts.max_urls) {
                 if (!limit_reported) {
@@ -333,6 +358,13 @@ class SitemapReader {
             }
             # Index file: recurse into sub-sitemaps; regular file: collect URLs
             if (index) {
+                if (!visited{entry}) {
+                    *string err = getKnownRefusal(entry, depth + 1);
+                    if (err && refused{err}) {
+                        ++refused{err}.count;
+                        continue;
+                    }
+                }
                 if (*hash<ExceptionInfo> ex = read(entry, depth + 1)) {
                     if (!refused{ex.err}) {
                         refused{ex.err} = {"ex": ex, "count": 0};

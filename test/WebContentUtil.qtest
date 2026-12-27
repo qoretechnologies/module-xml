@@ -1085,9 +1085,8 @@ public class WebContentUtilTest inherits QUnit::Test {
         assertNothing(sitemap_errors{url + "/s4.xml"});
 
         # they are not read after the crawl was canceled
-        int checks = 0;
         WebCrawler::crawl(url, opts + {"use_sitemap": True, "max_attempts": 100,
-            "cancel_check": bool sub () { return ++checks > 2; }});
+            "cancel_check": bool sub () { return handler.saw("/s1.xml"); }});
         assertEq(("/sitemap.xml", "/s1.xml"), handler.take());
     }
 
@@ -1673,6 +1672,48 @@ public class WebContentUtilTest inherits QUnit::Test {
         assertEq(("/sitemap.xml SSRF-BLOCKED-HOSTNAME 2", "/sitemap.xml SITEMAP-ORIGIN-ERROR 1"),
             (map regex_extract($1, "^(\\S+ \\S+ \\d+)")[0], descs));
         assertEq(("/sitemap.xml", "/s3.xml"), handler.take());
+
+        # further entries of a refused host are counted, also those of another index file
+        descs = ();
+        handler.answers = {
+            "/sitemap.xml": {"code": 200, "body": sitemap("sitemapindex", ("http://a.example.org/1.xml",
+                "http://a.example.org/2.xml", url + "/i1.xml", "http://a.example.org/3.xml"))},
+            "/i1.xml": {"code": 200, "body": sitemap("sitemapindex", ("http://a.example.org/4.xml", url + "/s3.xml",
+                "http://a.example.org/5.xml"))},
+            "/s3.xml": {"code": 200, "body": sitemap("urlset", (url + "/p",))},
+        };
+        assertEq((url + "/p",), SitemapParser::fetchAndParse(url + "/sitemap.xml", client_opts));
+        assertEq(("/i1.xml SSRF-BLOCKED-HOSTNAME 2", "/sitemap.xml SSRF-BLOCKED-HOSTNAME 3"),
+            (map regex_extract($1, "^(\\S+ \\S+ \\d+)")[0], descs));
+        assertEq(("/sitemap.xml", "/i1.xml", "/s3.xml"), handler.take());
+
+        # an exception before an entry ends the reading, also if no request is sent for the entry
+        int entries = 0;
+        assertEq((), SitemapParser::fetchAndParse(url + "/sitemap.xml", client_opts + {"before_entry": sub () {
+            if (++entries == 2) {
+                throw "STOP", "no more entries";
+            }
+        }}));
+        assertEq((2, ("/sitemap.xml",)), (entries, handler.take()));
+        # from an entry of another index file, too: the index that names it is not read any further
+        entries = 0;
+        assertEq((), SitemapParser::fetchAndParse(url + "/sitemap.xml", client_opts + {"before_entry": sub () {
+            if (++entries == 4) {
+                throw "STOP", "no more entries";
+            }
+        }}));
+        assertEq((4, ("/sitemap.xml", "/i1.xml")), (entries, handler.take()));
+
+        # the crawler asks cancel_check there
+        descs = ();
+        handler.answers = {"/sitemap.xml": {"code": 200, "body": sitemap("sitemapindex", foreign("a", 5))}};
+        bool cancel = False;
+        PagesCrawler canceled(url + "/", many_opts + {"cancel_check": bool sub () {
+            cancel = cancel || handler.saw("/sitemap.xml");
+            return cancel;
+        }}, {(url + "/"): longBody("Home", ())}, {});
+        assertEq(((), (), True), (canceled.run(), descs, cancel));
+        assertEq(("/sitemap.xml",), handler.take());
 
         # the entries of all index files count
         handler.answers = {
@@ -2408,19 +2449,44 @@ public class WebContentUtilTest inherits QUnit::Test {
     # the errors name the URL without its password
     testSsrfFilterMasksPasswords() {
         string secret = "ssrf-secret-" + get_random_string(12);
-        foreach string url in ("http://user:" + secret + "@127.0.0.1/admin", "http://user:" + secret + "@/admin",
-                "http://user:" + secret + "@[bad/admin") {
-            try {
-                SsrfFilter::checkUrl(url);
-                fail(url);
-            } catch (hash<ExceptionInfo> ex) {
-                assertEq("SSRF-BLOCKED", ex.err, url);
-                assertEq(-1, ex.desc.find(secret), ex.desc);
-                assertRegex("user:<masked>@", ex.desc, url);
-            }
+        # the user name is given only for a valid URL
+        hash<string, string> urls = {
+            "http://user:" + secret + "@127.0.0.1/admin": "user:<masked>@127.0.0.1/admin",
+            "http://user:" + secret + "@/admin": "",
+            "http://user:" + secret + "@[bad/admin": "",
+            "http://" + secret + "@127.0.0.1/admin": "<masked>@127.0.0.1/admin",
+            "http://127.0.0.1/admin?key=" + secret: "http://127.0.0.1/admin\\?key=<masked>",
+        };
+        foreach hash<auto> i in (urls.pairIterator()) {
+            hash<ExceptionInfo> ex = getException(sub () { SsrfFilter::checkUrl(i.key); });
+            assertEq("SSRF-BLOCKED", ex.err, i.key);
+            assertEq(-1, ex.desc.find(secret), ex.desc);
+            assertRegex("<masked>", ex.desc);
+            assertRegex(i.value, ex.desc);
         }
         assertEq("http://user:<masked>@host/x", SsrfFilter::maskUrl("http://user:" + secret + "@host/x"));
         assertEq("http://host/x", SsrfFilter::maskUrl("http://host/x"));
+        # a raw delimiter in a password, a token as the user name, parameters, a space at the start
+        map assertEq(-1, SsrfFilter::maskUrl($1).find(secret), $1), ("http://user:a/" + secret + "@host/x",
+            "http://user:a?" + secret + "@host/x", "http://user:a#" + secret + "@host/x",
+            "http://" + secret + "@host/x",
+            "http://host/x?a=1&token=" + secret, "http://host/x#" + secret, "http://host/x;id=" + secret,
+            " http://user:" + secret + "@host/x");
+
+        # the errors for a seed that cannot be crawled: its scheme, no scheme, not a URL
+        hash<string, string> seeds = {
+            "sftp://user:" + secret + "@host/x": "uses scheme \"sftp\"",
+            "sftp://" + secret + "@host/x?key=" + secret: "uses scheme \"sftp\"",
+            "user:" + secret + "@host/x": "has no scheme",
+            "host/x?key=" + secret: "has no scheme",
+            "http://user:" + secret + "@[bad/x": "cannot be parsed",
+        };
+        foreach hash<auto> i in (seeds.pairIterator()) {
+            hash<ExceptionInfo> ex = getException(sub () { WebCrawler::checkCrawlableScheme(i.key); });
+            assertEq("WEBCRAWLER-UNSUPPORTED-SCHEME", ex.err, i.key);
+            assertRegex(i.value, ex.desc);
+            assertEq(-1, ex.desc.find(secret), ex.desc);
+        }
     }
 
     testSsrfFilterIpv4Public() {
