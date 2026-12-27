@@ -60,21 +60,31 @@ sub make_first_soap_requests(softlist<string> clients = "SoapClient") {
         if (i.key =~ /^h/) {
             bool soap12 = i.key == "h12";
             HTTPClient client(opts + {"error_passthru": True});
-            # an invalid message, an answer, an error, a declared fault, an invalid value, and a header fault
-            foreach string msg in (
-                "<invalid/>",
-                get_first_soap_request(soap12, "1"),
-                get_first_soap_request(soap12, "0"),
-                get_first_soap_request(soap12, "3"),
-                get_first_soap_request(soap12, "bad"),
-                get_first_soap_request(soap12, "1", '<t:Token e:mustUnderstand="1">7</t:Token>'),
+            # an invalid message, an answer, an error, a declared fault, an invalid value, and a header fault; another
+            # answer means that the code in question was not run
+            int client_fault = soap12 ? 400 : 500;
+            foreach hash<auto> req in (
+                {"msg": "<invalid/>", "status": 500},
+                {"msg": get_first_soap_request(soap12, "1"), "status": 200},
+                {"msg": get_first_soap_request(soap12, "0"), "status": 500},
+                {"msg": get_first_soap_request(soap12, "3"), "status": client_fault},
+                {"msg": get_first_soap_request(soap12, "bad"), "status": client_fault},
+                {
+                    "msg": get_first_soap_request(soap12, "1", '<t:Token e:mustUnderstand="1">7</t:Token>'),
+                    "status": client_fault,
+                },
             ) {
                 hash<auto> info;
-                *string reply = client.post("", msg, {
+                *string reply = client.post("", req.msg, {
                     "Content-Type": soap12 ? "application/soap+xml" : "text/xml",
                     "SOAPAction": "urn:exchange",
                 }, \info);
-                if (info."response-headers".status_code >= 400) {
+                int status = info."response-headers".status_code;
+                if (status != req.status) {
+                    throw "FIRST-REQUEST-ERROR", sprintf("%s: status %d instead of %d for request %d: %s", i.key,
+                        status, req.status, $# + 1, reply);
+                }
+                if (status >= 400) {
                     WSDLLib::getSOAPFaultInfo(reply, soap12);
                 }
             }
