@@ -149,7 +149,19 @@ public class WebDavIoConnection inherits ConnectionProvider::HttpBasedConnection
     }
 
     #! Starts a non-blocking polling ping operation against the remote WebDAV server
+    /** @param logger an optional logger for the operation
+
+        @return a socket poll operation object that will allow the connection goal to be reached with polling
+
+        @throw APP-SANDBOX-ACCESS-DENIED the caller is sandboxed, and the connection's module registers an app with
+        I/O that the sandbox does not control; see
+        @ref ConnectionProvider::AbstractConnection::checkSandboxAccess() "checkSandboxAccess()"
+    */
     Qore::AbstractPollOperation startPollConnect(*Logger::LoggerInterface logger) {
+        # the common path is one call: only a sandboxed caller is checked
+        if (SandboxManager::isRestricted()) {
+            checkSandboxAccess(True);
+        }
         if (!(opts.ping_method && opts.ping_path)) {
             return HttpBasedConnection::startPollConnect(logger);
         }

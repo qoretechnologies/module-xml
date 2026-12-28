@@ -42,7 +42,7 @@
 %disable-warning unreferenced-variable
 
 module WSDL {
-    version = "0.5.13";
+    version = "0.5.14";
     desc = "WSDL module providing functionality for SOAP";
     author = "David Nichols <david@qore.org>";
     url = "http://qore.org";
@@ -267,6 +267,37 @@ SoapClient client({"wsdl": ws, "url": url, "message_limits": <SoapMessageLimits>
     \c max_message_size sets HttpServer's decoded body limit for its requests (HttpServer's own default is
     128 MiB), and the \c max_response_body_size option of SoapClient and SoapClientIo limits a response body as
     received and after its content encoding is decoded.
+
+    @section wsdl_document_credentials Credentials for Referenced Documents
+
+    A WSDL or a schema can reference other documents, also on other servers. The headers with credentials that the
+    caller gives for them (the names that @ref Qore::HTTPClient::isCredentialHeader()
+    "HTTPClient::isCredentialHeader()" accepts and those in the \c sensitive_headers option of the HTTP client), and
+    the certificate and key of the HTTP client, are sent only to servers that the caller names:
+    - if the first document is on a server: to this server
+    - if the first document is on no server (a text, a file or a \c resource location) and the HTTP client has a URL: to
+      the server of this URL
+    - if the first document is on no server and there is no client with a URL: to each server that the caller's own
+      documents name, which are the first one and the local ones that it references
+
+    A document that comes from a server, or a redirection, can name further documents on the same server, but it cannot
+    make another server get the credentials: this one gets a request without them. Each document is requested only once,
+    so if a document from a server names it before one of the caller's own documents does, it is requested without the
+    credentials. The same server is the one with the same scheme, host and port; a location with \c https on its default
+    port counts as the same server as one with \c http on its default port, but not the other way round.
+
+    The same rule holds for the asynchronous retrieval with @ref WSDL::WsdlPollOperation "WsdlPollOperation". For a
+    schema that is added to an existing object, see the \c "http_headers" option of @ref WSDL::WebService "WebService";
+    if the first document is on no server, the credentials are sent only if the client has a URL.
+
+    @par Example
+    @code{.py}
+# the WSDL is a file; the token is sent only to partner.example, whatever other servers its schemas name
+WebService ws(ReadOnlyFile::readTextFile(path), {
+    "http_client": new HTTPClient({"url": "https://partner.example"}),
+    "http_headers": {"X-API-Key": key},
+});
+    @endcode
 
     @section wsdl_addressing WS-Addressing Metadata
 
@@ -501,6 +532,13 @@ if (policy.required) {
 */
 
 /** @page wsdlreleasenotes WSDL Release Notes
+
+    @section wsdl_0_5_14 WSDL v0.5.14
+    - <b>Security fix</b>, <b>compatibility</b>: for a WSDL or a schema that is on no server (a text, a file or a
+      \c resource location), headers with credentials and the client certificate are sent only to the server of the
+      client's URL, or, if it has none, to the servers that the caller's own documents name, but no longer to another
+      server that a document from a server names or redirects to; give a client with the URL of the server that needs
+      them, or the document as a local one (see @ref wsdl_document_credentials)
 
     @section wsdl_0_5_13 WSDL v0.5.13
     - <b>Security fix</b>: the \c "http_client" and \c "http_headers" options are no longer saved with a serialized
@@ -1894,9 +1932,14 @@ class WsdlUriComponents {
 # the rule for the login and the headers with credentials that a caller gives for a WSDL: they are only for the origin
 # that the caller named
 class WsdlLoginHelper {
+    # Returns True for a document that is on no server: a text, a file or a resource
+    static bool isLocal(*string location) {
+        return !location.val() || WsdlFileLocation::isFile(location) || location =~ /^resource:/i;
+    }
+
     # Returns True if an address may receive the login that was given for a WSDL with the given location
     static bool isAllowed(*string location, string address) {
-        if (!location.val() || location =~ /^(file|resource):/i) {
+        if (isLocal(location)) {
             return True;
         }
         # the location of another scheme can be opaque, so it is not parsed
@@ -1923,7 +1966,7 @@ class WsdlLoginHelper {
             : (from_scheme == "http" && from_port == 80 && to_scheme == "https" && to_port == 443);
     }
 
-    # Returns True if a document that a WSDL references may be requested with the credentials of the caller
+    # Returns True if a location has the origin of all given ones
     static bool isAllowed(list<string> given, string location) {
         foreach string root in (given) {
             if (!isAllowed(root, location)) {
@@ -1939,7 +1982,7 @@ class WsdlLoginHelper {
     # created_url: the URL of the client when the creation of the object ended: the requests for its documents set it
     static bool isClientServer(list<string> given, *string client_url, *string created_url, *HTTPClient client,
             string location) {
-        # without a URL, isAllowed() has compared the location with that of the first document
+        # without a URL, isAllowed() has compared the location with that of the first document, if this is on a server
         if (client_url ? !isAllowed(client_url, location) : !given) {
             return False;
         }
@@ -2056,9 +2099,11 @@ class WsdlLoginHelper {
     # given to the constructor of the client as an object is bound to the client: the handler that makes the request
     # does not get it, and the client does not tell if it has one
     static string getCertificateNote(HTTPClient client, string url, hash<ExceptionInfo> ex) {
-        # the server ends the TLS handshake, or answers that it does not accept the request
-        if (url !~ /^https:/i || ex.arg.typeCode() != NT_HASH || !(inlist(ex.arg.status_code, (400, 401, 403))
-                || (ex.arg.arg.typeCode() == NT_HASH && ex.arg.arg.hasKey("ssl_alert")))) {
+        # the server ends the TLS handshake, or answers that it does not accept the request; for HTTP/3, the alert is
+        # only in the description
+        if (url !~ /^https:/i || !(ex.desc =~ /CRYPTO_ERROR: TLS alert/ || (ex.arg.typeCode() == NT_HASH
+                && (inlist(ex.arg.status_code, (400, 401, 403))
+                    || (ex.arg.arg.typeCode() == NT_HASH && ex.arg.arg.hasKey("ssl_alert")))))) {
             return "";
         }
         hash<auto> config = client.getHttpConfig();
@@ -2306,18 +2351,16 @@ class WsdlFileLocation {
 
     # WSDLLib::getFileFromURL() for a location that is used as written: the text of a document that another
     # document references
-    # given: the locations that the caller gave for the first document; a document of another origin is requested
-    # without the credentials of the caller
+    # credentials: False if the document is requested without the credentials of the caller, see
+    # XsdBase::isCredentialLocation()
     # added: the document belongs to a schema that was added to an existing object: the client, which its owner can be
-    # using, keeps its URL, and the credentials are sent only to the server that the client was made for
-    # client_url: the URL that the client had when the creation of the object began
-    # created_url: the URL that it had when the creation ended
+    # using, keeps its URL
     # event_queue: the queue for the I/O events of a client that is made for the request
     # dbglog: gets a message with the names of what is left out for this reason
-    static string fetchReferenced(string location, list<string> given, *HTTPClient http_client,
+    static string fetchReferenced(string location, bool credentials, *HTTPClient http_client,
             *hash<auto> http_headers, *reference new_def_path, *reference new_document_location,
             *reference<hash<string, string>> new_resource_locations, *string root,
-            *code dbglog, bool added = False, *string client_url, *string created_url, *Queue event_queue) {
+            *code dbglog, bool added = False, *Queue event_queue) {
         if (!isFile(location)) {
             checkReference(location, root);
             if (isConnection(location)) {
@@ -2330,9 +2373,7 @@ class WsdlFileLocation {
                 new_resource_locations = WsdlResourceHelper::locations(resource.info, location, True);
                 return WsdlResourceHelper::text(resource);
             }
-            if (location =~ /^https?:/i && !(WsdlLoginHelper::isAllowed(given, location)
-                    && (!added || WsdlLoginHelper::isClientServer(given, client_url, created_url, http_client,
-                        location)))) {
+            if (location =~ /^https?:/i && !credentials) {
                 *hash<auto> headers = WsdlLoginHelper::withoutCredentials(http_headers,
                     http_client ? http_client.getHttpConfig().sensitive_headers : NOTHING);
                 list<string> left_out = keys (http_headers - keys headers) ?? ();
@@ -45659,6 +45700,8 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
         string wsdl_text;
         string current_location;
         hash<string, string> xsd_cache();
+        # the URL in the HTTP options as a client gives it: with a scheme
+        *string client_url;
         *Logger::LoggerInterface logger;
     }
 
@@ -45668,6 +45711,9 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
         self.http_opts = http_opts;
         self.http_headers = http_headers;
         self.logger = logger;
+        if (http_opts.url) {
+            client_url = (new HTTPClient(http_opts{"url",})).getURL();
+        }
 
         if (WsdlFileLocation::isDocument(wsdl_url)) {
             log("INFO", "WSDL async build start: inline data");
@@ -45708,6 +45754,9 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
             }
 
             if (state == SPS_BUILD) {
+                # True if the missing document may be requested with the credentials of the caller; not a member, as the
+                # object that is created can outlive this one
+                bool credentials = False;
                 try {
                     output = new WebService(wsdl_text, {
                         "def_path": def_path,
@@ -45717,6 +45766,10 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
                         "http_headers": http_headers,
                         "xsd_cache": xsd_cache,
                         "async_only": True,
+                        "async_reference": {
+                            "client_url": client_url,
+                            "report": sub (bool allowed) { credentials = allowed; },
+                        },
                     });
                     goal_reached = True;
                     state = SPS_COMPLETE;
@@ -45733,7 +45786,7 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
                     log("DEBUG", "WSDL async import required: %y", WSDLLib::maskUrl(loc));
                     current_location = loc;
                     state = SPS_GET_IMPORT;
-                    startFetch(loc);
+                    startFetch(loc, False, credentials);
                     continue;
                 }
             }
@@ -45782,13 +45835,13 @@ public class WsdlPollOperation inherits Qore::AbstractPollOperation {
         log("DEBUG", "WSDL async fetch complete: %y", WSDLLib::maskUrl(key));
     }
 
-    private startFetch(string location, bool caller_location = False) {
+    # credentials: False for a document that is requested without the credentials of the caller
+    private startFetch(string location, bool caller_location = False, bool credentials = True) {
         current_location = location;
         if (location =~ /^https?:/) {
             *hash<auto> http_opts = self.http_opts;
             *hash<auto> http_headers = self.http_headers;
-            # a document of another origin is requested without the credentials of the caller
-            if (!WsdlLoginHelper::isAllowed(WSDLLib::getUriDocumentLocation(wsdl_url), location)) {
+            if (!credentials) {
                 *hash<auto> headers = WsdlLoginHelper::withoutCredentials(http_headers, http_opts.sensitive_headers);
                 list<string> left_out = keys (http_headers - keys headers) ?? ();
                 http_headers = headers;
@@ -45992,6 +46045,12 @@ public class XsdSchema inherits WSDL::XsdBase {
         transient *string document_client_created_url;
         # the queue for the I/O events of the copies of the client
         transient *Queue document_event_queue;
+        # if the first document is on no server: the documents whose references get the credentials of the caller, see
+        # isCredentialLocation(): the caller's own ones, and those that these name on a server
+        transient *hash<string, bool> credential_documents;
+        # gets True or False for a document that is missing with the "async_only" option: if it may be requested with
+        # the credentials of the caller; from WsdlPollOperation only
+        transient *code async_report;
 
         #! the \ref given_options of the saved object while an object is restored
         transient *hash<auto> restored_options;
@@ -46616,7 +46675,7 @@ public class XsdSchema inherits WSDL::XsdBase {
     # Returns the options of a saved object: one that was saved by an older version can have the HTTP client and the
     # headers of its creator, which are not used
     private static *hash<auto> savedOptions(*hash<auto> opts) {
-        return opts - ("http_client", "http_headers", "event_queue");
+        return opts - ("http_client", "http_headers", "event_queue", "async_reference");
     }
 
     #! parse \a opts into XSD-specific state
@@ -46640,7 +46699,11 @@ public class XsdSchema inherits WSDL::XsdBase {
         if (opts.event_queue instanceof Queue) {
             document_event_queue = opts.event_queue;
         }
-        opts -= ("http_client", "http_headers", "event_queue");
+        if (opts.async_only && opts.async_reference) {
+            document_client_url = opts.async_reference.client_url;
+            async_report = opts.async_reference.report;
+        }
+        opts -= ("http_client", "http_headers", "event_queue", "async_reference");
         self.opts = opts;
         given_options = (restored_options ?? opts){("document_location", "def_path", "requested_location")} ?? {};
         resource_locations = (opts.resource_locations ?? {}) + resource_locations;
@@ -46671,6 +46734,48 @@ public class XsdSchema inherits WSDL::XsdBase {
                 document_location = WsdlFileLocation::callerDocumentLocation(document_location);
             }
         }
+        # the caller's first document, or the directory of its references
+        map credential_documents{WsdlFileLocation::normalize($1)} = True, (getDocumentLocation(), getDefaultBase()),
+            $1 && WsdlLoginHelper::isLocal($1);
+    }
+
+    # Returns True if a document on a server may be requested with the credentials of the caller
+    # The caller's word counts, and not that of a server: if the first document is on a server, this server gets them;
+    # if it is not, the server of the client's URL, or, without a URL, each server that the caller's own documents name,
+    # but not another one that a document from a server names
+    # referrer: the location of the document with the reference; NOTHING for the text of the first document
+    private bool isCredentialLocation(string location, *string referrer) {
+        list<string> given = getGivenLocations();
+        if (!WsdlLoginHelper::isAllowed(given, location)) {
+            return False;
+        }
+        if (caller_schema_input) {
+            return WsdlLoginHelper::isClientServer(given, document_client_url, document_client_created_url,
+                document_client, location);
+        }
+        if (given) {
+            return True;
+        }
+        return document_client_url
+            ? WsdlLoginHelper::isAllowed(document_client_url, location)
+            : isNamedByCaller(location, referrer);
+    }
+
+    # Returns True if the chain of references from the caller to a location has no change from one server to another
+    private bool isNamedByCaller(string location, *string referrer) {
+        return !referrer
+            || (credential_documents{WsdlFileLocation::normalize(referrer)}
+                && WsdlLoginHelper::isAllowed(referrer, location));
+    }
+
+    # Keeps that the references of a document get the credentials of the caller; a redirection counts like a reference
+    # requested: the location in the document with the reference
+    # location: the final one
+    private noteDocument(string requested, string location, *string referrer) {
+        if (!caller_schema_input && isNamedByCaller(requested, referrer)
+                && WsdlLoginHelper::isAllowed(requested, location)) {
+            credential_documents{WsdlFileLocation::normalize(location)} = True;
+        }
     }
 
     # Returns the location that relative references of the current document are resolved against: for the location that
@@ -46690,7 +46795,7 @@ public class XsdSchema inherits WSDL::XsdBase {
     # created with count
     private list<string> getGivenLocations() {
         *string given = given_options.requested_location ?? given_options.document_location ?? given_options.def_path;
-        if (!given || WsdlFileLocation::isFile(given)) {
+        if (WsdlLoginHelper::isLocal(given)) {
             return ();
         }
         list<string> rv = (given,);
@@ -47088,6 +47193,9 @@ public class XsdSchema inherits WSDL::XsdBase {
                 xsd = xsd_cache{legacy_key};
             } else {
                 WsdlFileLocation::checkOrigin(cache_key, location ?? getDefaultBase());
+                if (async_report) {
+                    async_report(isCredentialLocation(cache_key, location));
+                }
                 throw "WSDL-ASYNC-IMPORT", sprintf("missing async import %y", WSDLLib::maskUrl(cache_key)), cache_key;
             }
             new_def_path = WSDLLib::getLocationBase(loc);
@@ -47103,9 +47211,9 @@ public class XsdSchema inherits WSDL::XsdBase {
                     "calling code is restricted from the FILESYSTEM functional domain";
             }
             hash<string, string> aliases();
-            xsd = WsdlFileLocation::fetchReferenced(loc, getGivenLocations(), http_client, http_headers,
-                \new_def_path, \source_location, \aliases, getRootLocation(), dbglog, caller_schema_input ?? False,
-                document_client_url, document_client_created_url, document_event_queue);
+            xsd = WsdlFileLocation::fetchReferenced(loc, isCredentialLocation(loc, location), http_client,
+                http_headers, \new_def_path, \source_location, \aliases, getRootLocation(), dbglog,
+                caller_schema_input ?? False, document_event_queue);
             source_location = source_location ?? WsdlFileLocation::documentLocation(loc);
             resource_locations += aliases;
             if (source_location && source_location != dependency_key) {
@@ -47117,6 +47225,7 @@ public class XsdSchema inherits WSDL::XsdBase {
                 new_def_path = WSDLLib::getLocationBase(loc);
             }
         }
+        noteDocument(requested_key, loc, location);
 
         if (exists schema_dependencies{dependency_key} && schema_dependencies{dependency_key} != xsd) {
             throw WSDL_ERROR, sprintf("conflicting source bytes for schema resource %Y",
@@ -47528,7 +47637,7 @@ public class WebService inherits WSDL::XsdSchema {
           given to the constructor of the client as objects are not used for documents, also of its own server; use the
           \c ssl_cert_data and \c ssl_key_data options of the client for this
         - \c "http_headers": a hash of optional HTTP header info to use when retrieving data from import commands;
-          headers with credentials are sent only to the origin of the WSDL, see @ref WSDLLib::isLoginAddress(); a
+          headers with credentials are sent only to some servers, see @ref wsdl_document_credentials; a
           header whose name does not show that it carries credentials is sent to all origins, unless the
           \c sensitive_headers option of the \c "http_client" object names it; neither this option nor
           \c "http_client" is saved with the object, and for a schema that is added later, credentials are sent only to
@@ -48255,6 +48364,9 @@ ws.setMessageLimits(<SoapMessageLimits>{"max_xml_depth": 32, "max_mime_parts": 1
             source = opts.xsd_cache{requested};
         } else if (opts.async_only) {
             WsdlFileLocation::checkOrigin(key, origin);
+            if (async_report) {
+                async_report(isCredentialLocation(key, origin));
+            }
             throw "WSDL-ASYNC-IMPORT", sprintf("missing async WSDL import %Y", WSDLLib::maskUrl(key)), key;
         } else if (try_import && WsdlFileLocation::isFile(location) && !WSDLLib::hasScheme(reference)) {
             source = call_function(try_import, reference);
@@ -48262,7 +48374,7 @@ ws.setMessageLimits(<SoapMessageLimits>{"max_xml_depth": 32, "max_mime_parts": 1
             WsdlFileLocation::checkOrigin(location, origin);
             *string effective;
             hash<string, string> aliases();
-            source = WsdlFileLocation::fetchReferenced(location, getGivenLocations(),
+            source = WsdlFileLocation::fetchReferenced(location, isCredentialLocation(location, origin),
                 document_client, document_headers, NOTHING, \effective, \aliases, getRootLocation(), dbglog);
             resource_locations += aliases;
             if (effective && effective != requested) {
@@ -48270,6 +48382,7 @@ ws.setMessageLimits(<SoapMessageLimits>{"max_xml_depth": 32, "max_mime_parts": 1
                 key = effective;
             }
         }
+        noteDocument(requested, key, origin);
         validateSchemaGrammar(source);
         if ((key == root && source != wsdl)
                 || (exists wsdl_dependencies{key} && wsdl_dependencies{key} != source)) {
