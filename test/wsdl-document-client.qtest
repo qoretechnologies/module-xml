@@ -1,0 +1,469 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# valgrind: skip - it checks where the Qore code of WSDL sends the credentials of a client, which the C++ code does not decide
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# The HTTP client and the headers that are given for the documents that a schema references: they are not saved with the
+# object, and a schema that is added later neither moves the client nor gets its credentials for another server
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires xml
+%requires QUnit
+%requires HttpServer
+%requires Util
+%requires WSDL
+%requires SoapClient
+%requires SoapClientIo
+
+%exec-class WsdlDocumentClientTest
+
+#! serves schemas and records the requests
+class SchemaHandler inherits HttpServer::AbstractHttpRequestHandler {
+    public {
+        Queue requests();
+        #! the document at /contract.wsdl
+        string contract;
+    }
+
+    hash<HttpResponseInfo> handleRequest(hash<auto> cx, hash<auto> hdr, *data body) {
+        requests.push({"path": cx.raw_path} + hdr{"method", "x-vendor-token", "x-app", "authorization"} + {"host": hdr.host});
+        if (cx.raw_path == "/contract.wsdl") {
+            return makeResponse(200, contract, {"Content-Type": "text/xml"});
+        }
+        if (*string status = (cx.raw_path =~ x/status([0-9]+)/)[0]) {
+            return makeResponse(status.toInt(), "refused", {"Content-Type": "text/plain"});
+        }
+        if (hdr.method == "GET") {
+            return makeResponse(200, WsdlDocumentClientTest::imported((cx.raw_path =~ x/([^\/]+)\.xsd$/)[0]),
+                {"Content-Type": "text/xml"});
+        }
+        return makeResponse(500, "no service", {"Content-Type": "text/plain"});
+    }
+
+    list<hash<auto>> take() {
+        list<hash<auto>> rv = ();
+        while (requests.size()) {
+            rv += requests.get();
+        }
+        return rv;
+    }
+}
+
+class WsdlDocumentClientTest inherits QUnit::Test {
+    private {
+        # invented values
+        const Headers = {"X-Vendor-Token": "invented-token", "X-App": "orders"};
+        const Login = {"username": "invented-user", "password": "invented-word"};
+        const CertFile = get_script_dir() + "/certs/localhost-cert.pem";
+        const KeyFile = get_script_dir() + "/certs/localhost-key.pem";
+
+        HttpServer server;
+        SchemaHandler handler();
+        # two servers: the client is made for the first one
+        string first;
+        string second;
+        int count = 0;
+    }
+
+    constructor() : Test("WsdlDocumentClientTest", "1.0", \ARGV) {
+        addTestCase("a saved object has no client, no login and no key", \savedTest());
+        addTestCase("the public options have no client and no headers", \optionsTest());
+        addTestCase("an object that was saved with a client is restored without it", \olderDataTest());
+        addTestCase("a restored object takes a callback for its imports", \callbackTest());
+        addTestCase("a schema that is added later uses the client for its server only", \addedTest());
+        addTestCase("a client that its owner has moved sends no credentials to its first server", \movedTest());
+        addTestCase("the documents of the creation do not move the client", \createdTest());
+        addTestCase("a client without a URL belongs to the server of the document", \noUrlTest());
+        addTestCase("a client certificate stays with the server of the client", \certificateTest());
+        addTestCase("the address of an added schema does not move a SOAP client", \soapClientTest());
+        addTestCase("the error for a document says that a certificate object is not used",
+            \certificateObjectTest());
+        addTestCase("the clients for single documents have the event queue", \eventQueueTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        server = new HttpServer(<HttpServerOptionInfo>{});
+        server.setHandler("test", "/", NOTHING, handler);
+        server.setDefaultHandler("test", handler);
+        (first, second) = map "127.0.0.1:" + server.addListener(<HttpListenerOptionInfo>{
+            "service": 0,
+            "node": "127.0.0.1",
+        }).port, xrange(2);
+    }
+
+    globalTearDown() {
+        delete server;
+    }
+
+    #! a schema with one type, whose namespace has the given name
+    static string imported(string name) {
+        return sprintf("<schema xmlns=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:%s\">"
+            "<element name=\"%s\" type=\"string\"/></schema>", name, name);
+    }
+
+    #! a schema that imports the one with the given name from a server
+    private static string importing(string host, string name) {
+        return sprintf("<schema xmlns=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:of-%s\">"
+            "<import namespace=\"urn:%s\" schemaLocation=\"http://%s/%s.xsd\"/></schema>", name, name, host, name);
+    }
+
+    private string newName() {
+        return "doc" + (++count);
+    }
+
+    private static string wsdl(string address) {
+        return "<definitions name=\"Test\" targetNamespace=\"urn:test\" xmlns:tns=\"urn:test\" "
+            "xmlns=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:soap=\"http://schemas.xmlsoap.org/wsdl/soap/\" "
+            "xmlns:x=\"http://www.w3.org/2001/XMLSchema\"><types>"
+            "<x:schema targetNamespace=\"urn:test\"><x:element name=\"value\" type=\"x:string\"/></x:schema></types>"
+            "<message name=\"in\"><part name=\"body\" element=\"tns:value\"/></message>"
+            "<portType name=\"p\"><operation name=\"send\"><input message=\"tns:in\"/></operation></portType>"
+            "<binding name=\"b\" type=\"tns:p\"><soap:binding style=\"document\" "
+            "transport=\"http://schemas.xmlsoap.org/soap/http\"/><operation name=\"send\"><soap:operation "
+            "soapAction=\"send\"/><input><soap:body use=\"literal\"/></input></operation></binding>"
+            "<service name=\"s\"><port name=\"port\" binding=\"tns:b\"><soap:address location=\"" + address
+            + "\"/></port></service></definitions>";
+    }
+
+    #! adds a schema that imports one from the server, and returns the request for it
+    private hash<auto> add(XsdSchema schema, string host) {
+        string name = newName();
+        handler.take();
+        schema.addSchemaString(importing(host, name));
+        assertEq((name,), schema.getElementNames("urn:" + name), "the schema was loaded");
+        list<hash<auto>> requests = handler.take();
+        assertEq(1, requests.size());
+        assertEq(host, requests[0].host);
+        assertEq("/" + name + ".xsd", requests[0].path);
+        return requests[0];
+    }
+
+    private HTTPClient getClient() {
+        return new HTTPClient({"url": sprintf("http://%s/service", first), "ssl_cert_path": CertFile,
+            "ssl_key_path": KeyFile, "headers": {"X-Api-Key": "invented-key"}} + Login);
+    }
+
+    #! an object of each class with the client
+    private hash<string, XsdSchema> getObjects(HTTPClient client) {
+        hash<auto> opts = {"http_client": client, "http_headers": Headers};
+        return {
+            "XsdSchema": new XsdSchema(imported("own"), opts),
+            "WebService": new WebService(wsdl("http://" + first + "/service"), opts),
+        };
+    }
+
+    private savedTest() {
+        HTTPClient client = getClient();
+        binary key = new SSLPrivateKey(ReadOnlyFile::readTextFile(KeyFile)).getDER();
+        foreach hash<auto> i in (getObjects(client).pairIterator()) {
+            binary saved = i.value.serialize();
+            foreach data secret in (Headers."X-Vendor-Token", "invented-key", Login.username, Login.password, key,
+                    "HTTPClient") {
+                assertEq(-1, saved.find(binary(secret)), i.key);
+            }
+            # the search finds what is saved
+            assertGe(0, saved.find(binary("urn:")), i.key);
+            XsdSchema restored = Serializable::deserialize(saved);
+            hash<auto> request = add(restored, first);
+            assertNothing(request."x-vendor-token", i.key);
+            assertNothing(request."x-app", i.key);
+        }
+    }
+
+    private optionsTest() {
+        foreach hash<auto> i in (getObjects(getClient()).pairIterator()) {
+            assertFalse(i.value.opts.hasKey("http_client") || i.value.opts.hasKey("http_headers"), i.key);
+        }
+    }
+
+    private olderDataTest() {
+        foreach hash<auto> i in (getObjects(getClient()).pairIterator()) {
+            # the form of the older versions: the client and the headers are among the options
+            hash<SerializationInfo> data = i.value.serializeToData();
+            int n = max(map $1.toInt(), keys data._index) + 1;
+            string opts = data._index{data._data._index}._class_data."WSDL::XsdSchema".opts._index;
+            # an object comes before the ones that refer to it
+            data._index = {
+                n.toString(): <ObjectSerializationInfo>{
+                    "_class": "Qore::HTTPClient",
+                    "_class_data": {"Qore::HTTPClient": {"url": "http://" + first + "/service"} + Login},
+                },
+                (n + 1).toString(): <HashSerializationInfo>{"_hash": "^auto", "_members": Headers},
+            } + data._index;
+            data._index{opts} = <HashSerializationInfo>{"_hash": "^auto", "_members": (data._index{opts}._members ?? {}) + {
+                "http_client": <IndexedObjectSerializationInfo>{"_index": n.toString()},
+                "http_headers": <IndexedObjectSerializationInfo>{"_index": (n + 1).toString()},
+            }};
+            XsdSchema restored = Serializable::deserialize(data);
+            assertFalse(restored.opts.hasKey("http_client") || restored.opts.hasKey("http_headers"), i.key);
+            foreach string host in (first, second) {
+                hash<auto> request = add(restored, host);
+                assertNothing(request."x-vendor-token", i.key);
+                assertNothing(request."x-app", i.key);
+            }
+            # and it is not saved again
+            assertEq(-1, restored.serialize().find(binary(Headers."X-Vendor-Token")), i.key);
+        }
+    }
+
+    private callbackTest() {
+        foreach hash<auto> i in (getObjects(getClient()).pairIterator()) {
+            XsdSchema restored = Serializable::deserialize(i.value.serialize());
+            list<string> asked = ();
+            restored.try_import = string sub (string name) {
+                asked += name;
+                return imported("local");
+            };
+            handler.take();
+            restored.addSchemaString("<schema xmlns=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:cb\">"
+                "<import namespace=\"urn:local\" schemaLocation=\"local.xsd\"/></schema>");
+            assertEq(("local.xsd",), asked, i.key);
+            assertEq(("local",), restored.getElementNames("urn:local"), i.key);
+            assertEq((), handler.take(), i.key);
+        }
+    }
+
+    private addedTest() {
+        HTTPClient client = getClient();
+        string url = client.getURL();
+        foreach hash<auto> i in (getObjects(client).pairIterator()) {
+            hash<auto> request = add(i.value, first);
+            assertEq(Headers."X-Vendor-Token", request."x-vendor-token", i.key + ": its server");
+            assertEq("orders", request."x-app", i.key);
+            assertEq(url, client.getURL(), i.key + ": the client has its URL");
+            request = add(i.value, second);
+            assertNothing(request."x-vendor-token", i.key + ": another server");
+            assertEq("orders", request."x-app", i.key + ": a header without credentials");
+            assertEq(url, client.getURL(), i.key + ": the client has its URL");
+            assertEq(Login.username, client.getUsername(), i.key);
+            assertEq(Login.password, client.getPassword(), i.key);
+        }
+    }
+
+    private movedTest() {
+        foreach string kind in ("XsdSchema", "WebService") {
+            HTTPClient client = getClient();
+            XsdSchema schema = getObjects(client){kind};
+            client.setURL("http://" + second + "/other");
+            foreach string host in (first, second) {
+                assertNothing(add(schema, host)."x-vendor-token", kind);
+                assertEq("http://" + second + "/other", client.getURL(), kind);
+            }
+        }
+    }
+
+    #! the first documents come from two servers, and the last one is not that of the client
+    /** The client has nothing that is only for its server, so it makes all requests itself, and they set its URL
+    */
+    private createdTest() {
+        code plain = HTTPClient sub () { return new HTTPClient({"url": "http://" + first + "/service"}); };
+        hash<auto> opts = {"http_client": plain(), "http_headers": Headers};
+        XsdSchema schema(importing(second, newName()), opts);
+        assertEq(second, handler.take()[0].host);
+        assertEq(Headers."X-Vendor-Token", add(schema, first)."x-vendor-token");
+        schema = new XsdSchema(importing(second, newName()), opts + {"http_client": plain()});
+        assertNothing(add(schema, second)."x-vendor-token");
+        assertEq(Headers."X-Vendor-Token", add(schema, first)."x-vendor-token");
+
+        # the contract is on the first server, and references a schema on the second one
+        string reference = sprintf("<x:schema><x:import namespace=\"urn:other\" schemaLocation=\"http://%s/other.xsd\"/>"
+            "</x:schema>", second);
+        handler.contract = replace(wsdl("http://" + first + "/service"), "<types>", "<types>" + reference);
+        foreach string kind in ("WebService", "SoapClient") {
+            WebService service = kind == "WebService"
+                ? new WebService(handler.contract, opts + {"http_client": plain(),
+                    "document_location": "http://" + first + "/contract.wsdl"})
+                : (new SoapClient({"wsdl": "http://" + first + "/contract.wsdl", "headers": Headers})).getWebService();
+            assertEq(second, handler.take().last().host, kind);
+            foreach int n in (xrange(2)) {
+                assertEq(Headers."X-Vendor-Token", add(service, first)."x-vendor-token", kind);
+                assertNothing(add(service, second)."x-vendor-token", kind);
+            }
+        }
+        # its owner moves it after the creation: to another server, also the one that the last document came from, and
+        # back to its first server
+        foreach string host in ("127.0.0.1:1", second, first) {
+            opts.http_client = plain();
+            schema = new XsdSchema(importing(second, newName()), opts);
+            handler.take();
+            opts.http_client.setURL("http://" + host + "/other");
+            # a header that the owner sets for the server that it moves the client to
+            opts.http_client.addDefaultHeaders({"Authorization": "invented-for-" + host});
+            hash<auto> request = add(schema, first);
+            assertEq(host == first ? "invented-for-" + host : NOTHING, request.authorization, host + ": header");
+            assertEq(host == first ? Headers."X-Vendor-Token" : NOTHING, request."x-vendor-token", host);
+            assertNothing(add(schema, second)."x-vendor-token", host);
+        }
+    }
+
+    private noUrlTest() {
+        HTTPClient client();
+        hash<auto> opts = {"http_client": client, "http_headers": Headers};
+        XsdSchema schema(imported("own"), opts + {"document_location": "http://" + first + "/own.xsd"});
+        assertEq(Headers."X-Vendor-Token", add(schema, first)."x-vendor-token");
+        assertNothing(add(schema, second)."x-vendor-token");
+        assertNothing(client.getURL());
+        # its owner gives it to another server after the creation
+        client.setURL("http://" + second + "/other");
+        assertNothing(add(schema, first)."x-vendor-token");
+        assertNothing(add(schema, second)."x-vendor-token");
+        # the documents of the creation leave it on the second server, and its owner then moves it there and back
+        foreach *string host in (NOTHING, second, first) {
+            opts.http_client = new HTTPClient();
+            schema = new XsdSchema(importing(second, newName()), opts + {"document_location": "http://" + first
+                + "/own.xsd"});
+            assertEq(second, handler.take().last().host);
+            if (host) {
+                opts.http_client.setURL("http://" + host + "/other");
+                opts.http_client.addDefaultHeaders({"Authorization": "invented-for-" + host});
+            }
+            hash<auto> request = add(schema, first);
+            assertEq(host == second ? NOTHING : Headers."X-Vendor-Token", request."x-vendor-token", host ?? "not moved");
+            assertEq(host == first ? "invented-for-" + host : NOTHING, request.authorization, host ?? "not moved");
+            assertNothing(add(schema, second)."x-vendor-token", host ?? "not moved");
+        }
+        # it is not known for which server the headers are
+        opts.http_client = new HTTPClient();
+        schema = new XsdSchema(imported("own"), opts);
+        assertNothing(add(schema, first)."x-vendor-token");
+        schema = new XsdSchema(imported("own"), opts - "http_client");
+        assertNothing(add(schema, first)."x-vendor-token");
+    }
+
+    private certificateTest() {
+        list<string> messages = ();
+        XsdSchema schema(imported("own"), {
+            "http_client": getClient(),
+            "dbglog": sub (string msg) { messages += msg; },
+        });
+        add(schema, first);
+        assertEq((), messages);
+        add(schema, second);
+        assertEq(1, messages.size());
+        assertRegex("the client certificate", messages[0]);
+        assertEq(-1, messages[0].find("invented"));
+    }
+
+    private certificateObjectTest() {
+        SSLCertificate cert(ReadOnlyFile::readTextFile(CertFile));
+        SSLPrivateKey key(ReadOnlyFile::readTextFile(KeyFile));
+        # a server that takes only clients with a certificate
+        string host = "127.0.0.1:" + server.addListener(<HttpListenerOptionInfo>{
+            "service": 0,
+            "node": "127.0.0.1",
+            "cert": cert,
+            "key": key,
+            "ssl_verify_flags": SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,
+            "ssl_accept_all_certs": True,
+        }).port;
+        hash<auto> opts = {"url": "https://" + host, "ssl_verify_cert": False, "connect_timeout": 20000,
+            "timeout": 20000};
+        code add_to = sub (HTTPClient client, string name) {
+            XsdSchema schema(imported("own"), {"http_client": client});
+            schema.addSchemaString(replace(importing(host, name), "http://" + host, "https://" + host));
+            assertEq((name,), schema.getElementNames("urn:" + name));
+        };
+        # in the options: the copy of the client has them
+        add_to(new HTTPClient(opts + {"ssl_cert_data": cert.getDER(), "ssl_key_data": key.getDER()}), newName());
+        # set as objects: also
+        HTTPClient set_later(opts);
+        set_later.setCertificate(cert);
+        set_later.setPrivateKey(key);
+        add_to(set_later, newName());
+        # given to the constructor as objects: a request of the client itself is accepted, and that for a document is not
+        HTTPClient client(opts, cert, key, ());
+        assertRegex("urn:direct", client.get("/direct.xsd"));
+        # where the answer can come from this: when an object is created and when a schema is added
+        string plain_host = "127.0.0.1:" + server.addListener(<HttpListenerOptionInfo>{"service": 0, "node": "127.0.0.1",
+            "cert": cert, "key": key}).port;
+        const string Note = "given to the constructor of the client as objects are not used for documents";
+        hash<auto> data_opts = {"ssl_cert_data": cert.getDER(), "ssl_key_data": key.getDER()};
+        foreach hash<auto> i in (
+            {"url": "https://" + host, "name": "own", "note": True},
+            {"url": "https://" + plain_host, "name": "status400", "note": True},
+            {"url": "https://" + plain_host, "name": "status401", "note": True},
+            {"url": "https://" + plain_host, "name": "status403", "note": True},
+            {"url": "https://" + plain_host, "name": "status404", "note": False},
+            {"url": "https://" + plain_host, "name": "status403", "opts": data_opts, "note": False},
+            {"url": "http://" + first, "name": "status403", "note": False},
+            {"url": "https://127.0.0.1:1", "name": "refused", "note": False},
+        ) {
+            string source = replace(importing("host", i.name), "http://host", i.url);
+            foreach bool added in (False, True) {
+                HTTPClient document_client = i.opts
+                    ? new HTTPClient(opts + {"url": i.url} + i.opts)
+                    : new HTTPClient(opts + {"url": i.url}, cert, key, ());
+                *string desc;
+                try {
+                    XsdSchema schema(added ? imported("first") : source, {"http_client": document_client});
+                    schema.addSchemaString(source);
+                } catch (hash<ExceptionInfo> ex) {
+                    desc = ex.desc;
+                }
+                string label = sprintf("%s/%s, added: %y", i.url, i.name, added);
+                assertRegex("^error loading WSDL from", desc ?? "no error", label);
+                assertEq(i.note, (desc ?? "").find(Note) >= 0, label + ": " + desc);
+            }
+        }
+    }
+
+    private eventQueueTest() {
+        Queue events();
+        hash<auto> opts = {"http_headers": Headers, "event_queue": events};
+        foreach hash<auto> i in ({
+            "XsdSchema": new XsdSchema(imported("own"), opts + {"http_client": getClient()}),
+            "WebService": new WebService(wsdl("http://" + first + "/service"), opts + {"http_client": getClient()}),
+            "SoapClient": (new SoapClient({"wsdl": wsdl("http://" + first + "/service"), "event_queue": events}
+                + Login)).getWebService(),
+        }.pairIterator()) {
+            assertFalse(i.value.opts.hasKey("event_queue"), i.key);
+            foreach string host in (first, second) {
+                events.clear();
+                add(i.value, host);
+                assertGt(0, events.size(), i.key + ": " + (host == first ? "its server" : "another server"));
+            }
+            # it is not saved
+            XsdSchema restored = Serializable::deserialize(i.value.serialize());
+            events.clear();
+            add(restored, first);
+            assertEq(0, events.size(), i.key + ": restored");
+        }
+    }
+
+    private soapClientTest() {
+        hash<auto> opts = {"wsdl": wsdl("http://" + first + "/service"), "headers": Headers} + Login;
+        foreach *string url in (NOTHING, "http://" + first + "/service") {
+            WebService service;
+            SoapClient client(opts + (url ? {"url": url} : NOTHING));
+            service = client.getWebService();
+            string before = client.getURL();
+            add(service, second);
+            add(service, first);
+            assertEq(before, client.getURL());
+            handler.take();
+            # the next call goes to the server of the client, with its login
+            assertThrows("HTTP-CLIENT-RECEIVE-ERROR", \client.callOperation(), ("send", {"body": "x"}));
+            list<hash<auto>> requests = handler.take();
+            assertEq(1, requests.size());
+            assertEq(first, requests[0].host);
+            assertEq("/service", requests[0].path);
+            assertRegex("^Basic |invented", requests[0].authorization);
+        }
+        # the WSDL comes from one server and the service is on another one: each keeps what is for it
+        handler.contract = wsdl("http://" + second + "/service");
+        SoapClient split(opts + {"wsdl": "http://" + first + "/contract.wsdl", "url": "http://" + second + "/service"});
+        assertEq(Headers."X-Vendor-Token", add(split.getWebService(), first)."x-vendor-token");
+        assertNothing(add(split.getWebService(), second)."x-vendor-token");
+        assertEq(second, parse_url(split.getURL()).host + ":" + parse_url(split.getURL()).port);
+
+        SoapClientIo client(opts - keys Login);
+        on_exit client.close();
+        add(client.getWebService(), second);
+        assertThrows("SOAP-CLIENT-IO-HTTP-ERROR", \client.callOperation(), ("send", {"body": "x"}));
+        assertEq(first, handler.take()[0].host);
+    }
+}

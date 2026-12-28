@@ -216,7 +216,18 @@ XmlRpcClientIo client({"url": "http://localhost:8080/RPC2", "timeout": 30000});
 
     #! Destroys the client and cleans up resources
     destructor() {
-        close();
+        # no value if the constructor raised an exception
+        if (mgr) {
+            try {
+                mgr.closeAll();
+            } catch (hash<ExceptionInfo> ex) {
+                # code in a sandbox that does not own the manager may not close its connections, also if it releases the
+                # last reference to the client: the manager closes them when it is deleted
+                if (ex.err != "PERMISSION-DENIED") {
+                    rethrow;
+                }
+            }
+        }
     }
 
     #! Calls a remote method taking all arguments after the method name for the method arguments
@@ -345,11 +356,19 @@ hash<auto> result = client.callArgsWithInfo(\info, "method.name", arg_list);
     #! Closes the client and releases resources
     /** The client can be reused after calling close(); a new connection will be established
         on the next request.
+
+        If this is refused, the client stays as it is.
+
+        @throw PERMISSION-DENIED the calling code may not open connections, or it is restricted by a sandbox and does
+        not own the connection manager of the client (see
+        @ref HttpClientIo::HttpClientConnectionManager::closeAll() "HttpClientConnectionManager::closeAll()")
     */
     close() {
-        mgr.closeAll();
-        # Recreate the manager so the client can be reused after close
+        # both rights are needed before anything is changed: to close the manager of the client, and to make a new one
+        HttpClientIo::HttpClientConnectionManager old = mgr;
+        code<nothing()> closer = old.getCloser();
         mgr = createConnectionManager();
+        closer();
     }
 
     #! Internal: Sends an XML-RPC request via HTTP POST and returns the parsed response

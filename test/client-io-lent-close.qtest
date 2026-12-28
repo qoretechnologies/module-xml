@@ -1,0 +1,170 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# valgrind: skip - it checks the callers that may close or delete a client in the Qore code of the clients, which the C++ code does not decide
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires xml
+%requires HttpServer
+%requires HttpServerUtil
+%requires XmlRpcClientIo
+%requires WebDavClientIo
+%requires SoapClientIo
+
+%exec-class ClientIoLentCloseTest
+
+#! milliseconds; a hang guard only, never a timing assertion
+const HangGuard = 60000;
+
+#! Answers a GET request with "ok" and any other request with an XML-RPC response
+class TestHandler inherits AbstractHttpRequestHandler {
+    hash<HttpResponseInfo> handleRequest(hash<auto> cx, hash<auto> hdr, *data body) {
+        if (cx.raw_path == "/soap") {
+            return makeResponse(202, "");
+        }
+        if (hdr.method == "GET") {
+            return makeResponse(200, "ok", {"Content-Type": "text/plain"});
+        }
+        return makeResponse(200, make_xmlrpc_response("ok"), {"Content-Type": "text/xml"});
+    }
+}
+
+class ClientIoLentCloseTest inherits QUnit::Test {
+    private {
+        HttpServer server;
+        string url;
+        #! code that may not use the network and has a client of the host
+        Program restricted(PO_NEW_STYLE | PO_NO_NETWORK);
+
+        const Source = "sub do_close(object c) { c.close(); } our hash<auto> h; sub keep(object c) { h.c = c; } "
+            "sub drop() { remove h.c; }";
+        const Wsdl = "<definitions name=\"Test\" targetNamespace=\"urn:test\" xmlns:tns=\"urn:test\" "
+            "xmlns=\"http://schemas.xmlsoap.org/wsdl/\" xmlns:soap=\"http://schemas.xmlsoap.org/wsdl/soap/\" "
+            "xmlns:x=\"http://www.w3.org/2001/XMLSchema\"><types>"
+            "<x:schema targetNamespace=\"urn:test\"><x:element name=\"value\" type=\"x:string\"/></x:schema></types>"
+            "<message name=\"in\"><part name=\"body\" element=\"tns:value\"/></message>"
+            "<portType name=\"p\"><operation name=\"send\"><input message=\"tns:in\"/></operation></portType>"
+            "<binding name=\"b\" type=\"tns:p\"><soap:binding style=\"document\" "
+            "transport=\"http://schemas.xmlsoap.org/soap/http\"/><operation name=\"send\"><soap:operation "
+            "soapAction=\"send\"/><input><soap:body use=\"literal\"/></input></operation></binding>"
+            "<service name=\"s\"><port name=\"port\" binding=\"tns:b\"><soap:address "
+            "location=\"http://127.0.0.1:1/\"/></port></service></definitions>";
+        const CertFile = get_script_dir() + "/certs/localhost-cert.pem";
+        const KeyFile = get_script_dir() + "/certs/localhost-key.pem";
+    }
+
+    constructor() : Test("ClientIoLentCloseTest", "1.0", \ARGV) {
+        addTestCase("a refused close() leaves the client as it is", \refusedTest());
+        addTestCase("code in a sandbox that may use the network cannot take over the client", \sandboxTest());
+        addTestCase("the owner closes the client and uses it again", \ownerTest());
+        addTestCase("the last reference is released by code that may not close the client", \lastReferenceTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        server = new HttpServer(<HttpServerOptionInfo>{});
+        TestHandler handler();
+        server.setHandler("test", "/", NOTHING, handler);
+        server.setDefaultHandler("test", handler);
+        url = "http://127.0.0.1:"
+            + server.addListener(<HttpListenerOptionInfo>{"service": 0, "node": "127.0.0.1"}).port;
+        restricted.parse(Source, "restricted");
+    }
+
+    globalTearDown() {
+        delete server;
+    }
+
+    #! the clients with the call that each one is tested with
+    private list<hash<auto>> getClients() {
+        hash<auto> opts = {"timeout": HangGuard, "connect_timeout": HangGuard};
+        XmlRpcClientIo rpc(url + "/RPC2", opts);
+        WebDavClientIo dav({"url": url} + opts);
+        hash<auto> soap_opts = {"wsdl": Wsdl, "url": url + "/soap"} + opts;
+        SoapClientIo soap(soap_opts);
+        # with a second connection manager, for the requests to another origin
+        SoapClientIo soap2(soap_opts + {"ssl_cert_path": CertFile, "ssl_key_path": KeyFile});
+        code send = string sub (SoapClientIo client) {
+            assertNothing(client.callOperation("send", {"body": "x"}));
+            return "ok";
+        };
+        return (
+            {"name": "SoapClientIo", "client": soap, "call": auto sub () { return send(soap); }},
+            {"name": "SoapClientIo with a certificate", "client": soap2, "call": auto sub () { return send(soap2); }},
+            {"name": "XmlRpcClientIo", "client": rpc, "call": auto sub () { return rpc.call("test").params; }},
+            {"name": "WebDavClientIo", "client": dav, "call": auto sub () { return dav.get("/"); }},
+        );
+    }
+
+    refusedTest() {
+        foreach hash<auto> i in (getClients()) {
+            assertEq("ok", i.call(), i.name + ": before");
+            assertThrows("PERMISSION-DENIED", \restricted.callFunction(), ("do_close", i.client),
+                i.name + ": the access is refused");
+            # twice, as the first call can have an open connection
+            assertEq("ok", i.call(), i.name + ": after");
+            assertEq("ok", i.call(), i.name + ": after, again");
+            i.client.close();
+        }
+    }
+
+    sandboxTest() {
+        foreach hash<auto> i in (getClients()) {
+            assertEq("ok", i.call(), i.name + ": before");
+            SandboxManager sm();
+            sm.setNetworkDefaultPolicy(True);
+            Program borrower(PO_NEW_STYLE | PO_NO_CHILD_PO_RESTRICTIONS);
+            borrower.setSandboxManager(sm);
+            borrower.parse(Source, "borrower");
+            # each time: the client has no manager of the borrower's after the first one
+            foreach int n in (xrange(3)) {
+                assertThrows("PERMISSION-DENIED", \borrower.callFunction(), ("do_close", i.client),
+                    sprintf("%s: refused, %d", i.name, n));
+                assertEq("ok", i.call(), sprintf("%s: after, %d", i.name, n));
+            }
+            # the rules of the borrower are not those of the owner's calls
+            sm.setNetworkDefaultPolicy(False);
+            assertEq("ok", i.call(), i.name + ": after a rule for the borrower");
+            delete borrower;
+            assertEq("ok", i.call(), i.name + ": without the borrower");
+            i.client.close();
+            assertEq("ok", i.call(), i.name + ": closed by its owner");
+            i.client.close();
+        }
+    }
+
+    ownerTest() {
+        foreach hash<auto> i in (getClients()) {
+            foreach int n in (xrange(3)) {
+                assertEq("ok", i.call(), sprintf("%s: %d", i.name, n));
+                i.client.close();
+            }
+        }
+    }
+
+    lastReferenceTest() {
+        hash<auto> opts = {"timeout": HangGuard, "connect_timeout": HangGuard};
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        Program sandboxed(PO_NEW_STYLE | PO_NO_CHILD_PO_RESTRICTIONS);
+        sandboxed.setSandboxManager(sm);
+        sandboxed.parse(Source, "sandboxed");
+        foreach hash<auto> i in ({"parse options": restricted, "sandbox": sandboxed}.pairIterator()) {
+            foreach string name in ("XmlRpcClientIo", "WebDavClientIo") {
+                string label = i.key + ": " + name;
+                # with a connection in the pool
+                object client = name == "XmlRpcClientIo"
+                    ? new XmlRpcClientIo(url + "/RPC2", opts)
+                    : new WebDavClientIo({"url": url} + opts);
+                assertEq("ok", name == "XmlRpcClientIo" ? client.call("test").params : client.get("/"), label);
+                i.value.callFunction("keep", client);
+                remove client;
+                # the destructor makes no connection manager, and a refusal to close the present one is no error
+                assertNothing(i.value.callFunction("drop"), label);
+            }
+        }
+    }
+}
