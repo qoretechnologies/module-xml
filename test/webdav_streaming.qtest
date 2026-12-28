@@ -37,6 +37,29 @@ class RecordingFsWebDavHandler inherits WebDavHandler::FsWebDavHandler {
     }
 }
 
+# delegates HTTP/2 body-streaming PUT/POST to a sandboxed Program calling AbstractWebDavHandler::streamBodyToOutputStream
+class SandboxWebDavProxyHandler inherits HttpServer::AbstractHttpRequestHandler {
+    private {
+        Program tenant;
+    }
+
+    constructor(Program tenant) {
+        self.tenant = tenant;
+    }
+
+    bool wantsBodyStreaming(hash<auto> cx, hash<auto> hdr) {
+        return True;
+    }
+
+    hash<HttpResponseInfo> handleRequest(hash<auto> cx, hash<auto> hdr, *data body) {
+        hash<auto> res = tenant.callFunction("stream_upload", cx, hdr);
+        if (res.code == 201) {
+            return makeResponse(201, sprintf("ok:%d", res.size), {"Content-Type": "text/plain"});
+        }
+        return makeResponse(res.code, res.err ?? "error", {"Content-Type": "text/plain"});
+    }
+}
+
 # Test the WebDavHandler v1.3 automatic body-streaming for PUT/POST.
 #
 # The framework's wantsBodyStreaming opt-in is honored only on HTTP/2 and HTTP/3 — HTTP/1.1
@@ -57,6 +80,10 @@ class Main inherits QUnit::Test {
         addTestCase("streamBodyToOutputStream HTTP/2 body limit and errors", \testStreamHttp2Errors());
         addTestCase("body read error responses", \testBodyReadErrorResponse());
         addTestCase("streamed uploads over HTTP/2 and HTTP/3", \testStreamedUploads());
+        addTestCase("streamBodyToOutputStream prefers open_body_queue and cancel_body_queue",
+            \testStreamHttp2OpenBodyQueue());
+        addTestCase("streamed HTTP/2 uploads from sandboxed and trusted handlers on registered server",
+            \testStreamedHttp2RegisteredServer());
         addTestCase("streamBodyToOutputStream errors with no streaming context",
             \testStreamMissingContext());
         addTestCase("buffered PUT round-trip (HTTP/1.1)", \testBufferedRoundTrip());
@@ -264,6 +291,147 @@ class Main inherits QUnit::Test {
             assertEq(replacement, ReadOnlyFile::readBinaryFile(tmp.path + DirSep + protocol.name + "-put.bin"));
         }
         assertEq(0, handler.uploads.size());
+    }
+
+    testStreamHttp2OpenBodyQueue() {
+        # When open_body_queue is offered, streamBodyToOutputStream uses it instead of register_body_queue
+        bool open_called = False;
+        bool reg_called = False;
+        *string cancel_err;
+        Queue q();
+        q.push(<01020304>);
+        q.push(<05060708>);
+        q.push(NOTHING);
+        hash<auto> cx = {
+            "header-info": {
+                "http2": True,
+                "stream_id": 1,
+                "open_body_queue": Queue sub (*int max_size) {
+                    open_called = True;
+                    return q;
+                },
+                "cancel_body_queue": sub (string err, string desc) {
+                    cancel_err = err;
+                },
+                "register_body_queue": sub (Queue rq) {
+                    reg_called = True;
+                    rq.push(NOTHING);
+                },
+            },
+        };
+        BinaryOutputStream out();
+        WebDavHandler::AbstractWebDavHandler::streamBodyToOutputStream(cx, {"method": "PUT"}, out, 30s);
+        assertTrue(open_called, "open_body_queue was called");
+        assertFalse(reg_called, "register_body_queue was not called when open_body_queue is present");
+        assertNothing(cancel_err, "cancel_body_queue was not called on normal completion");
+        assertEq(<0102030405060708>, out.getData());
+
+        # On error (e.g. body exceeds limit), cancel_body_queue is called instead of q.setError()
+        Queue q2();
+        q2.push(binary(strmul("a", 64)));
+        q2.push(NOTHING);
+        hash<auto> cx2 = {
+            "header-info": {
+                "http2": True,
+                "stream_id": 3,
+                "max_request_body_size": 16,
+                "open_body_queue": Queue sub (*int max_size) {
+                    return q2;
+                },
+                "cancel_body_queue": sub (string err, string desc) {
+                    cancel_err = err;
+                },
+            },
+        };
+        BinaryOutputStream out2();
+        assertThrows("HTTP-BODY-TOO-LARGE",
+            \WebDavHandler::AbstractWebDavHandler::streamBodyToOutputStream(), (cx2, {"method": "PUT"}, out2, 30s));
+        assertEq("WEBDAV-STREAMING-CANCELLED", cancel_err, "cancel_body_queue was called on abandoned read");
+    }
+
+    testStreamedHttp2RegisteredServer() {
+        const int Limit = 128 * 1024;
+        TmpDir tmp();
+        string webdav_dir = get_script_dir() + DirSep + ".." + DirSep + "qlib";
+
+        # Sandboxed tenant program invoking WebDavHandler::AbstractWebDavHandler::streamBodyToOutputStream()
+        SandboxManager sm();
+        sm.setIsolationDomain("webdav-tenant-9767");
+        Program tenant(PO_NEW_STYLE | PO_NO_PROCESS_CONTROL);
+        tenant.setSandboxManager(sm);
+        tenant.parse(sprintf("
+%%modern
+%%prepend-module-path %y
+%%requires HttpServerUtil
+%%requires WebDavHandler
+
+hash<auto> sub stream_upload(hash<auto> cx, hash<auto> hdr) {
+    BinaryOutputStream out();
+    try {
+        WebDavHandler::AbstractWebDavHandler::streamBodyToOutputStream(cx, hdr, out, 30s);
+        return {\"code\": 201, \"size\": out.getData().size()};
+    } catch (hash<ExceptionInfo> ex) {
+        *hash<HttpResponseInfo> err_resp = WebDavHandler::AbstractWebDavHandler::getBodyReadErrorResponse(ex);
+        if (err_resp) {
+            return {\"code\": err_resp.code, \"err\": ex.err};
+        }
+        return {\"code\": 500, \"err\": ex.err};
+    }
+}
+", webdav_dir), "webdav-sandbox-tenant");
+
+        # Trusted FsWebDavHandler at /trusted and sandboxed streaming handler at /sandbox
+        RecordingFsWebDavHandler trusted_handler(tmp.path);
+        trusted_handler.setBodyStreamingThreshold(0);
+
+        # Delegate /sandbox PUT/POST to the sandboxed tenant program
+        SandboxWebDavProxyHandler sandbox_handler(tenant);
+
+        HttpServer srv();
+        srv.waitForAsyncIo();
+        srv.setMaxRequestBodySize(Limit);
+        srv.setHandler("sandbox-webdav", "/sandbox", NOTHING, sandbox_handler);
+        srv.setDefaultHandler("trusted-webdav", trusted_handler);
+        map srv.addHttpMethod($1), trusted_handler.getHttpMethods();
+        string dir = get_script_dir() + DirSep + "certs" + DirSep;
+        int port = srv.addListener(<HttpListenerOptionInfo>{
+            "node": "127.0.0.1",
+            "service": 0,
+            "cert": new SSLCertificate(ReadOnlyFile::readTextFile(dir + "localhost-cert.pem")),
+            "key": new SSLPrivateKey(ReadOnlyFile::readTextFile(dir + "localhost-key.pem")),
+        }).port;
+        srv.waitForAsyncIo();
+        on_exit srv.stop();
+
+        # Register the server in a process-wide registration
+        SandboxManager::checkProcessWideRegistrationOf("test-webdav-server-9767", srv);
+
+        binary data = binary(strmul("0123456789abcdef", 4 * 1024));
+        binary large = binary(strmul("0123456789abcdef", Limit / 16 + 1024));
+        HTTPClient client({"url": sprintf("https://127.0.0.1:%d", port), "http_version": "2.0",
+            "error_passthru": True, "timeout": 30000, "connect_timeout": 15000, "ssl_verify_cert": False});
+
+        # 1. Trusted WebDavHandler over HTTP/2 on registered server
+        hash<auto> info;
+        client.send(data, "PUT", "/trusted-h2.bin", {"Content-Type": "application/octet-stream"}, False, \info);
+        assertEq(201, info."response-headers".status_code, "trusted HTTP/2 PUT on registered server");
+        assertEq({"method": "PUT", "protocol": "h2", "streamed": True}, trusted_handler.uploads.get(10000));
+        assertEq(data, ReadOnlyFile::readBinaryFile(tmp.path + DirSep + "trusted-h2.bin"));
+
+        # 2. Sandboxed handler streaming PUT body over HTTP/2 on registered server
+        auto sb_resp = client.send(data, "PUT", "/sandbox/item.bin",
+            {"Content-Type": "application/octet-stream"}, False, \info);
+        assertEq(201, info."response-headers".status_code,
+            sprintf("sandboxed HTTP/2 PUT on registered server (resp=%y)", sb_resp));
+        assertEq(sprintf("ok:%d", data.size()), sb_resp.body, "sandboxed HTTP/2 PUT received full body");
+
+        # 3. Sandboxed handler oversized PUT over HTTP/2 on registered server -> 413 (uses cancel_body_queue)
+        HTTPClient large_client({"url": sprintf("https://127.0.0.1:%d", port), "http_version": "2.0",
+            "error_passthru": True, "timeout": 30000, "connect_timeout": 15000, "ssl_verify_cert": False});
+        auto sb_large = large_client.send(large, "PUT", "/sandbox/large.bin",
+            {"Content-Type": "application/octet-stream"}, False, \info);
+        assertEq(413, info."response-headers".status_code,
+            sprintf("sandboxed HTTP/2 oversized PUT returned 413 (resp=%y)", sb_large));
     }
 
     testStreamMissingContext() {
