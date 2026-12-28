@@ -218,7 +218,15 @@ XmlRpcClientIo client({"url": "http://localhost:8080/RPC2", "timeout": 30000});
     destructor() {
         # no value if the constructor raised an exception
         if (mgr) {
-            mgr.closeAll();
+            try {
+                mgr.closeAll();
+            } catch (hash<ExceptionInfo> ex) {
+                # code in a sandbox that does not own the manager may not close its connections, also if it releases the
+                # last reference to the client: the manager closes them when it is deleted
+                if (ex.err != "PERMISSION-DENIED") {
+                    rethrow;
+                }
+            }
         }
     }
 
