@@ -206,7 +206,9 @@ public class SoapClientIo {
         @throw HTTP-ENDPOINT-URL-ERROR the selected endpoint is not a valid absolute HTTP(S) URL
 
         @note A remote %WSDL and the documents that it imports are retrieved with an ordinary HTTP client with the
-        same TLS client options and proxy; only SOAP operation traffic uses the async connection manager.
+        same TLS client options and proxy; only SOAP operation traffic uses the async connection manager.  The
+        headers with credentials and the client certificate are sent for them only to some servers: for a local %WSDL
+        to the server of the \c url option, if it is given; see @ref wsdl_document_credentials.
 
         @par Example
         @code{.py}
@@ -285,7 +287,7 @@ SoapClientIo client({"wsdl": service, "url": "https://example.org/services/v1"})
             *string def_path;
             *string document_location;
             hash<string, string> aliases();
-            *HTTPClient http_client = getDocumentClient();
+            *HTTPClient http_client = getDocumentClient(h.url);
             auto parsed = WSDL::WSDLLib::getWSDL(source, http_client, h.headers, \def_path, \document_location,
                 \aliases);
             if (!exists parsed) {
@@ -813,16 +815,23 @@ auto result = client.getSoapResponse("echo", "/resource");
     }
 
     #! returns the client that retrieves the WSDL and its imports, or NOTHING if it needs no options
-    /** The options are those for TLS, the proxy and \c sensitive_headers.
+    /** The options are those for TLS, the proxy and \c sensitive_headers, and the URL that the caller gave: for a %WSDL
+        that is on no server, only the server of this URL gets the credentials.  The login in the URL is not used for
+        documents.
 
         An \c HTTPClient takes the verification of the server as \c ssl_verify_cert only, and the client certificate
         and key that were already read as data
+
+        @param given_url the \c url option of the client
     */
-    private *HTTPClient getDocumentClient() {
-        if (!conn_mgr_opts) {
+    private *HTTPClient getDocumentClient(*string given_url) {
+        if (!conn_mgr_opts && !exists given_url) {
             return;
         }
         hash<auto> opts = conn_mgr_opts{"ssl_ca_file", "ssl_ca_path", "ssl_trust_store", "ssl_pinned_cert"};
+        if (exists given_url) {
+            opts.url = get_http_endpoint_url(given_url, NOTHING);
+        }
         if (conn_mgr_opts.proxy_url) {
             opts.proxy = conn_mgr_opts.proxy_url;
         }
