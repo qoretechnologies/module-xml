@@ -91,6 +91,8 @@ class WsdlDocumentClientTest inherits QUnit::Test {
         addTestCase("a document that is on no server names the servers for the credentials", \localTest());
         addTestCase("the WSDL documents that a local one imports", \localImportTest());
         addTestCase("a schema that is added to a document on no server", \localAddedTest());
+        addTestCase("an object from the asynchronous retriever", \asyncObjectTest());
+        addTestCase("the documents of a local WSDL of a SOAP client", \soapClientLocalTest());
         addTestCase("a client certificate stays with the server of the client", \certificateTest());
         addTestCase("the address of an added schema does not move a SOAP client", \soapClientTest());
         addTestCase("the error for a document says that a certificate object is not used",
@@ -359,14 +361,15 @@ class WsdlDocumentClientTest inherits QUnit::Test {
     }
 
     #! loads a document with one of the retrievers
-    private static load(string how, string source, *HTTPClient client, *hash<auto> opts) {
+    private static load(string how, string source, *string url, *hash<auto> opts) {
+        *HTTPClient client = url ? new HTTPClient({"url": url}) : NOTHING;
         if (how == "schema") {
             new XsdSchema(source, opts + {"http_client": client, "http_headers": Headers});
         } else if (how == "service") {
             new WebService(source, opts + {"http_client": client, "http_headers": Headers});
         } else {
             WsdlPollOperation op(opts.document_location ?? source,
-                client ? client.getHttpConfig(){"url", "username", "password"} : NOTHING, Headers);
+                url ? {"url": url} : NOTHING, Headers);
             while (*hash<SocketPollInfo> info = op.continuePoll()) {
                 Socket::poll((<SocketPollInfo>{"events": info.events, "socket": info.socket},), 20s);
             }
@@ -377,8 +380,8 @@ class WsdlDocumentClientTest inherits QUnit::Test {
     #! the credentials go where the caller's own documents or the URL of the client lead, not where a server leads
     private localTest() {
         TmpDir dir();
-        # the first server names itself, by a relative and by a complete location, the second one, and a place there by a
-        # redirection; the second one names itself and the first one
+        # the first server names itself, by a relative and by a complete location, the second one, and a place there by
+        # a redirection; the second one names itself and the first one
         handler.documents = {
             "/root.xsd": schema("root", {"near": "near.xsd", "far": "http://" + second + "/far.xsd",
                 "moved": "moved.xsd"}),
@@ -413,12 +416,13 @@ class WsdlDocumentClientTest inherits QUnit::Test {
                 forms.text = {"def_path": dir.path};
             }
             foreach string form in (keys forms) {
-                foreach *string host in (NOTHING, first, second) {
-                    *HTTPClient client = host ? new HTTPClient({"url": "http://" + host + "/"}) : NOTHING;
-                    string label = sprintf("%s, %s, client: %s", how, form,
-                        !host ? "none" : (host == first ? "first" : "second"));
+                # a URL can be without a scheme
+                foreach *string url in (NOTHING, "http://" + first + "/", "http://" + second + "/", first, second + "/",
+                        "HTTP://" + first) {
+                    *string host = (url =~ x/^(?:HTTP:\/\/)?([^\/]+)/i)[0];
+                    string label = sprintf("%s, %s, client: %s", how, form, url ?? "none");
                     handler.take();
-                    load(how, sources{how}, client, forms{form});
+                    load(how, sources{how}, url, forms{form});
                     hash<string, bool> got = map {$1.host + $1.path: exists $1."x-vendor-token"}, handler.take();
                     hash<string, bool> expected = {
                         first + "/root.xsd": host != second,
@@ -462,8 +466,9 @@ class WsdlDocumentClientTest inherits QUnit::Test {
             "/c.wsdl": part("c", {}, {"sc": "sc.xsd"}),
         };
         on_exit handler.documents = {};
-        string source = replace(wsdl("http://" + first + "/"), "<types>", "<import namespace=\"urn:a\" location=\"http://"
-            + first + "/a.wsdl\"/><import namespace=\"urn:local\" location=\"local.wsdl\"/><types>");
+        string source = replace(wsdl("http://" + first + "/"), "<types>",
+            "<import namespace=\"urn:a\" location=\"http://" + first + "/a.wsdl\"/>"
+            "<import namespace=\"urn:local\" location=\"local.wsdl\"/><types>");
         foreach hash<auto> i in ({"root.wsdl": source, "local.wsdl": part("local", {"c": "http://" + second
                 + "/c.wsdl"})}.pairIterator()) {
             File f();
@@ -487,6 +492,22 @@ class WsdlDocumentClientTest inherits QUnit::Test {
         }
     }
 
+    #! an object from the asynchronous retriever outlives it, and gives the error of a missing document
+    private asyncObjectTest() {
+        WebService service;
+        {
+            WsdlPollOperation op(wsdl("http://" + first + "/"), NOTHING, Headers);
+            while (*hash<SocketPollInfo> info = op.continuePoll()) {
+                Socket::poll((<SocketPollInfo>{"events": info.events, "socket": info.socket},), 20s);
+            }
+            service = op.getOutput();
+            delete op;
+        }
+        handler.take();
+        assertThrows("WSDL-ASYNC-IMPORT", "missing async import", \service.addSchemaString(), importing(first, "late"));
+        assertEq(0, handler.take().size());
+    }
+
     #! no server is known for such a document, so the client must have a URL of its own
     private localAddedTest() {
         foreach string location in ("resource://svc:own.xsd", "RESOURCE://svc:own.xsd", "file:///own.xsd",
@@ -505,6 +526,81 @@ class WsdlDocumentClientTest inherits QUnit::Test {
             assertEq(location =~ /^x-/ ? NOTHING : Headers."X-Vendor-Token", add(schema, first)."x-vendor-token",
                 location);
             assertNothing(add(schema, second)."x-vendor-token", location);
+        }
+    }
+
+    #! with the "url" option, only its server gets the credentials, also if the client has no other options
+    private soapClientLocalTest() {
+        string source = replace(wsdl("http://" + first + "/service"), "<types>",
+            "<types>" + schema("start", {"one": "http://" + first + "/one.xsd", "two": "http://" + second
+                + "/two.xsd"}, "x:"));
+        TmpDir dir();
+        File f();
+        f.open2(dir.path + "/service.wsdl", O_CREAT | O_WRONLY);
+        f.write(source);
+        f.close();
+        # the login in a URL is not for documents
+        list<hash<auto>> forms = (
+            {"to": (first, second)},
+            {"to": (first,), "opts": {"url": "http://" + first + "/service"}},
+            {"to": (second,), "opts": {"url": "http://" + second + "/service"}},
+            {"to": (first,), "opts": {"url": "http://user:invented@" + first + "/service"}},
+            {"to": (second,), "opts": {"url": "http://" + second + "/service", "ssl_verify_cert": False}},
+            {"to": (), "opts": {"url": "http://localhost:9/service"}},
+            # not for SoapClientIo, whose URL must have a scheme
+            {"to": (first,), "opts": {"url": first + "/service"}},
+            {"to": (first,), "opts": {"url": "user:invented@" + first}},
+        );
+        foreach hash<auto> wsdl_opt in ({"wsdl": source}, {"wsdl_file": dir.path + "/service.wsdl"}) {
+            foreach hash<auto> form in (forms) {
+                bool scheme = !form.opts.url || form.opts.url =~ /^http:/;
+                foreach string kind in ("SoapClient", "SoapClientIo", "connection", "io connection", "poll") {
+                    if (!scheme && inlist(kind, ("SoapClientIo", "io connection"))) {
+                        continue;
+                    }
+                    handler.take();
+                    hash<auto> opts = wsdl_opt + {"headers": Headers} + form.opts;
+                    # a connection has the same option under another name, and the location of the WSDL in its URL
+                    hash<auto> conn_opts = opts - ("wsdl", "wsdl_file", "url")
+                        + (opts.url ? {"target_url": opts.url} : NOTHING)
+                        + (opts.wsdl ? {"wsdl": opts.wsdl} : {"wsdl": "file://" + opts.wsdl_file});
+                    switch (kind) {
+                        case "SoapClient":
+                            new SoapClient(opts);
+                            break;
+                        case "SoapClientIo":
+                            (new SoapClientIo(opts)).close();
+                            break;
+                        case "connection":
+                            new SoapConnection("local", "local", "soap://localhost/x", {}, conn_opts).get(False);
+                            break;
+                        case "io connection":
+                            new SoapIoConnection("local", "local", "soapio://localhost/x", {},
+                                conn_opts).get(False).close();
+                            break;
+                        case "poll": {
+                            AbstractPollOperation op = new SoapConnection("local", "local", "soap://localhost/x",
+                                {}, conn_opts).startPollConnect();
+                            while (*hash<SocketPollInfo> info = op.continuePoll()) {
+                                Socket::poll((<SocketPollInfo>{"events": info.events, "socket": info.socket},), 20s);
+                            }
+                            assertTrue(op.goalReached());
+                            break;
+                        }
+                    }
+                    string label = sprintf("%s, %s, url: %s", kind, wsdl_opt.firstKey(),
+                        form.opts.url ?? "none");
+                    hash<string, hash<auto>> got = map {$1.host: $1}, handler.take();
+                    assertEq(sort((first, second)), sort(keys got),
+                        label + ": both documents were requested");
+                    foreach string host in (first, second) {
+                        assertEq(inlist(host, form.to) ? Headers."X-Vendor-Token" : NOTHING,
+                            got{host}."x-vendor-token", label + (host == first ? ": first" : ": second"));
+                        assertEq(Headers."X-App", got{host}."x-app", label);
+                        assertNothing(got{host}.authorization, label);
+                    }
+                }
+            }
         }
     }
 
@@ -557,7 +653,10 @@ class WsdlDocumentClientTest inherits QUnit::Test {
         const string Note = "given to the constructor of the client as objects are not used for documents";
         hash<auto> data_opts = {"ssl_cert_data": cert.getDER(), "ssl_key_data": key.getDER()};
         foreach hash<auto> i in (
-            {"url": "https://" + host, "name": "own", "note": True},
+            {"url": "https://" + host, "name": "own", "opts": {"http_version": "1.1"}, "objects": True, "note": True},
+            # with HTTP/3, an error of the client does not always say that the server ended the handshake
+            {"url": "https://" + host, "name": "own"},
+            {"url": "https://" + host, "name": "own", "opts": {"http_version": "3.0"}, "objects": True},
             {"url": "https://" + plain_host, "name": "status400", "note": True},
             {"url": "https://" + plain_host, "name": "status401", "note": True},
             {"url": "https://" + plain_host, "name": "status403", "note": True},
@@ -568,9 +667,9 @@ class WsdlDocumentClientTest inherits QUnit::Test {
         ) {
             string source = replace(importing("host", i.name), "http://host", i.url);
             foreach bool added in (False, True) {
-                HTTPClient document_client = i.opts
+                HTTPClient document_client = i.opts && !i.objects
                     ? new HTTPClient(opts + {"url": i.url} + i.opts)
-                    : new HTTPClient(opts + {"url": i.url}, cert, key, ());
+                    : new HTTPClient(opts + {"url": i.url} + i.opts, cert, key, ());
                 *string desc;
                 try {
                     XsdSchema schema(added ? imported("first") : source, {"http_client": document_client});
@@ -578,9 +677,9 @@ class WsdlDocumentClientTest inherits QUnit::Test {
                 } catch (hash<ExceptionInfo> ex) {
                     desc = ex.desc;
                 }
-                string label = sprintf("%s/%s, added: %y", i.url, i.name, added);
+                string label = sprintf("%s/%s, %y, added: %y", i.url, i.name, i.opts.http_version, added);
                 assertRegex("^error loading WSDL from", desc ?? "no error", label);
-                assertEq(i.note, (desc ?? "").find(Note) >= 0, label + ": " + desc);
+                assertEq(i.note ?? (desc =~ /alert/), (desc ?? "").find(Note) >= 0, label + ": " + desc);
             }
         }
     }
