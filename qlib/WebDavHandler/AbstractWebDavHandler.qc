@@ -140,12 +140,15 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
         - <b>HTTP/3</b>: loops @ref Qore::Socket::readQuicStreamDataBlock() until it
           returns @ref NOTHING (end-of-stream); a body exceeding the server's maximum request
           body size fails with \c HTTP-BODY-TOO-LARGE after the data buffered until then
-        - <b>HTTP/2</b>: registers an unlimited @ref Qore::Thread::Queue "Queue" with
-          \c cx."header-info".register_body_queue(q) and drains it: each binary value is a
+        - <b>HTTP/2</b>: obtains the server-owned @ref Qore::Thread::Queue "Queue" with
+          \c cx."header-info".open_body_queue() when the server offers it (falling back to
+          registering an unlimited Queue with \c cx."header-info".register_body_queue(q) on
+          older %Qore versions) and drains it completely before returning: each binary value is a
           chunk of the body, @ref NOTHING ends it, and a hash with \c err and \c desc keys
           (\c HTTP-BODY-TOO-LARGE) ends a body exceeding the server's maximum request body
           size and is raised as an exception; if the drain stops early, the body read is
-          cancelled with @ref Qore::Thread::Queue::setError() "Queue::setError()", so the
+          cancelled with \c cx."header-info".cancel_body_queue() when available or
+          @ref Qore::Thread::Queue::setError() "Queue::setError()" otherwise, so the
           server discards the rest of the body
         - <b>Size limit</b>: a streaming handler enforces the total body size itself; when
           \c cx."header-info".max_request_body_size is a positive limit (the server's effective
@@ -190,12 +193,29 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
             }
             return;
         }
-        if (hi.http2 && hi.register_body_queue.callp()) {
-            # the I/O thread pushes the body into an unlimited queue
-            Qore::Thread::Queue q();
-            hi.register_body_queue(q);
+        if (hi.http2 && (hi.open_body_queue.callp() || hi.register_body_queue.callp())) {
+            Qore::Thread::Queue q;
+            *code<nothing(string, string)> cancel_q;
+            if (hi.open_body_queue.callp()) {
+                # prefer the server-owned bounded Queue so sandboxed handlers of a registered server can stream
+                # without registering their own Queue on Http2PollOperationBase (qore#9767); drained before return
+                q = hi.open_body_queue();
+                if (hi.cancel_body_queue.callp()) {
+                    cancel_q = hi.cancel_body_queue;
+                }
+            } else {
+                # fallback for older Qore without open_body_queue: the I/O thread pushes into an unlimited queue
+                q = new Qore::Thread::Queue();
+                hi.register_body_queue(q);
+            }
             # an abandoned read discards the rest of the body instead of buffering it
-            on_error q.setError("WEBDAV-STREAMING-CANCELLED", "the request body read was abandoned");
+            on_error {
+                if (cancel_q) {
+                    cancel_q("WEBDAV-STREAMING-CANCELLED", "the request body read was abandoned");
+                } else {
+                    q.setError("WEBDAV-STREAMING-CANCELLED", "the request body read was abandoned");
+                }
+            }
             while (True) {
                 auto chunk = q.get(io_timeout);
                 switch (chunk.typeCode()) {
