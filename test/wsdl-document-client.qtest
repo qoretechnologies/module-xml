@@ -13,6 +13,7 @@
 %requires xml
 %requires QUnit
 %requires HttpServer
+%requires FsUtil
 %requires Util
 %requires WSDL
 %requires SoapClient
@@ -24,6 +25,10 @@
 class SchemaHandler inherits HttpServer::AbstractHttpRequestHandler {
     public {
         Queue requests();
+        #! further schemas by path
+        hash<string, string> documents();
+        #! the targets of redirections by path
+        hash<string, string> redirects();
         #! the document at /contract.wsdl
         string contract;
     }
@@ -32,6 +37,12 @@ class SchemaHandler inherits HttpServer::AbstractHttpRequestHandler {
         requests.push({"path": cx.raw_path} + hdr{"method", "x-vendor-token", "x-app", "authorization"} + {"host": hdr.host});
         if (cx.raw_path == "/contract.wsdl") {
             return makeResponse(200, contract, {"Content-Type": "text/xml"});
+        }
+        if (*string document = documents{cx.raw_path}) {
+            return makeResponse(200, document, {"Content-Type": "text/xml"});
+        }
+        if (*string target = redirects{cx.raw_path}) {
+            return makeResponse(302, "", {"Location": target});
         }
         if (*string status = (cx.raw_path =~ x/status([0-9]+)/)[0]) {
             return makeResponse(status.toInt(), "refused", {"Content-Type": "text/plain"});
@@ -77,6 +88,9 @@ class WsdlDocumentClientTest inherits QUnit::Test {
         addTestCase("a client that its owner has moved sends no credentials to its first server", \movedTest());
         addTestCase("the documents of the creation do not move the client", \createdTest());
         addTestCase("a client without a URL belongs to the server of the document", \noUrlTest());
+        addTestCase("a document that is on no server names the servers for the credentials", \localTest());
+        addTestCase("the WSDL documents that a local one imports", \localImportTest());
+        addTestCase("a schema that is added to a document on no server", \localAddedTest());
         addTestCase("a client certificate stays with the server of the client", \certificateTest());
         addTestCase("the address of an added schema does not move a SOAP client", \soapClientTest());
         addTestCase("the error for a document says that a certificate object is not used",
@@ -279,7 +293,8 @@ class WsdlDocumentClientTest inherits QUnit::Test {
                     "document_location": "http://" + first + "/contract.wsdl"})
                 : (new SoapClient({"wsdl": "http://" + first + "/contract.wsdl", "headers": Headers})).getWebService();
             assertEq(second, handler.take().last().host, kind);
-            foreach int n in (xrange(2)) {
+            # also after the client was on the other server
+            for (int n = 0; n < 2; ++n) {
                 assertEq(Headers."X-Vendor-Token", add(service, first)."x-vendor-token", kind);
                 assertNothing(add(service, second)."x-vendor-token", kind);
             }
@@ -332,6 +347,165 @@ class WsdlDocumentClientTest inherits QUnit::Test {
         assertNothing(add(schema, first)."x-vendor-token");
         schema = new XsdSchema(imported("own"), opts - "http_client");
         assertNothing(add(schema, first)."x-vendor-token");
+    }
+
+    #! the text of a schema in the namespace "urn:<name>" that imports others, given as name: location
+    private static string schema(string name, hash<string, string> imports, string prefix = "") {
+        return sprintf("<%sschema xmlns%s=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:%s\">",
+            prefix, prefix ? ":" + prefix.substr(0, -1) : "", name)
+            + (foldl $1 + $2, (map sprintf("<%simport namespace=\"urn:%s\" schemaLocation=\"%s\"/>", prefix, $1.key,
+                $1.value), imports.pairIterator()))
+            + sprintf("</%sschema>", prefix);
+    }
+
+    #! loads a document with one of the retrievers
+    private static load(string how, string source, *HTTPClient client, *hash<auto> opts) {
+        if (how == "schema") {
+            new XsdSchema(source, opts + {"http_client": client, "http_headers": Headers});
+        } else if (how == "service") {
+            new WebService(source, opts + {"http_client": client, "http_headers": Headers});
+        } else {
+            WsdlPollOperation op(opts.document_location ?? source,
+                client ? client.getHttpConfig(){"url", "username", "password"} : NOTHING, Headers);
+            while (*hash<SocketPollInfo> info = op.continuePoll()) {
+                Socket::poll((<SocketPollInfo>{"events": info.events, "socket": info.socket},), 20s);
+            }
+            @assert(op.goalReached());
+        }
+    }
+
+    #! the credentials go where the caller's own documents or the URL of the client lead, not where a server leads
+    private localTest() {
+        TmpDir dir();
+        # the first server names itself, by a relative and by a complete location, the second one, and a place there by a
+        # redirection; the second one names itself and the first one
+        handler.documents = {
+            "/root.xsd": schema("root", {"near": "near.xsd", "far": "http://" + second + "/far.xsd",
+                "moved": "moved.xsd"}),
+            "/near.xsd": schema("near", {"near2": "http://" + first + "/near2.xsd"}),
+            "/far.xsd": schema("far", {"far2": "far2.xsd", "back": "http://" + first + "/back.xsd"}),
+            "/target.xsd": schema("moved", {"after": "after.xsd"}),
+        };
+        handler.redirects = {"/moved.xsd": "http://" + second + "/target.xsd"};
+        on_exit {
+            handler.documents = {};
+            handler.redirects = {};
+        }
+        # the caller's documents: one names the first server and another local one, which names the second server
+        hash<string, string> imports = {"root": "http://" + first + "/root.xsd", "local": "local.xsd"};
+        File f();
+        f.open2(dir.path + "/local.xsd", O_CREAT | O_WRONLY);
+        f.write(schema("local", {"own": "http://" + second + "/own.xsd"}));
+        f.close();
+        hash<string, string> sources = {
+            "schema": schema("start", imports),
+            "service": replace(wsdl("http://" + first + "/"), "<types>",
+                "<types>" + schema("start", imports, "x:")),
+        };
+        sources.poll = sources.service;
+        foreach string how in (keys sources) {
+            string path = dir.path + "/" + how;
+            f.open2(path, O_CREAT | O_WRONLY);
+            f.write(sources{how});
+            f.close();
+            hash<string, hash<auto>> forms = {"file": {"document_location": "file://" + path}};
+            if (how != "poll") {
+                forms.text = {"def_path": dir.path};
+            }
+            foreach string form in (keys forms) {
+                foreach *string host in (NOTHING, first, second) {
+                    *HTTPClient client = host ? new HTTPClient({"url": "http://" + host + "/"}) : NOTHING;
+                    string label = sprintf("%s, %s, client: %s", how, form,
+                        !host ? "none" : (host == first ? "first" : "second"));
+                    handler.take();
+                    load(how, sources{how}, client, forms{form});
+                    hash<string, bool> got = map {$1.host + $1.path: exists $1."x-vendor-token"}, handler.take();
+                    hash<string, bool> expected = {
+                        first + "/root.xsd": host != second,
+                        first + "/near.xsd": host != second,
+                        first + "/near2.xsd": host != second,
+                        first + "/moved.xsd": host != second,
+                        second + "/own.xsd": host != first,
+                        # named by the first server, or by the second one after that
+                        second + "/far.xsd": host == second,
+                        second + "/far2.xsd": host == second,
+                        second + "/target.xsd": False,
+                        second + "/after.xsd": host == second,
+                        first + "/back.xsd": host == first,
+                    };
+                    assertEq((), keys (expected - keys got), label + ": all were requested");
+                    foreach string key in (keys expected) {
+                        assertEq(expected{key}, got{key}, label + ": " + (key.startsWith(first) ? "first" : "second")
+                            + (key =~ x/(\/.*)$/)[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #! the text of a WSDL without a service that imports others and has a schema with imports, given as name: location
+    private static string part(string name, hash<string, string> imports, *hash<string, string> schemas) {
+        return sprintf("<definitions targetNamespace=\"urn:%s\" xmlns=\"http://schemas.xmlsoap.org/wsdl/\" "
+            "xmlns:x=\"http://www.w3.org/2001/XMLSchema\">", name)
+            + (foldl $1 + $2, (map sprintf("<import namespace=\"urn:%s\" location=\"%s\"/>", $1.key, $1.value),
+                imports.pairIterator()))
+            + (schemas ? "<types>" + schema(name + "-types", schemas, "x:") + "</types>" : "") + "</definitions>";
+    }
+
+    private localImportTest() {
+        TmpDir dir();
+        handler.documents = {
+            "/a.wsdl": part("a", {"b": "http://" + second + "/b.wsdl", "a2": "a2.wsdl"},
+                {"sa": "sa.xsd", "sb": "http://" + second + "/sb.xsd"}),
+            "/a2.wsdl": part("a2", {}, {"sa2": "http://" + first + "/sa2.xsd"}),
+            "/b.wsdl": part("b", {}, {"sback": "http://" + first + "/sback.xsd"}),
+            "/c.wsdl": part("c", {}, {"sc": "sc.xsd"}),
+        };
+        on_exit handler.documents = {};
+        string source = replace(wsdl("http://" + first + "/"), "<types>", "<import namespace=\"urn:a\" location=\"http://"
+            + first + "/a.wsdl\"/><import namespace=\"urn:local\" location=\"local.wsdl\"/><types>");
+        foreach hash<auto> i in ({"root.wsdl": source, "local.wsdl": part("local", {"c": "http://" + second
+                + "/c.wsdl"})}.pairIterator()) {
+            File f();
+            f.open2(dir.path + "/" + i.key, O_CREAT | O_WRONLY);
+            f.write(i.value);
+        }
+        hash<string, bool> expected = {
+            first + "/a.wsdl": True, first + "/a2.wsdl": True, first + "/sa.xsd": True, first + "/sa2.xsd": True,
+            second + "/c.wsdl": True, second + "/sc.xsd": True,
+            # not named by the caller's documents
+            second + "/b.wsdl": False, second + "/sb.xsd": False, first + "/sback.xsd": False,
+        };
+        foreach string how in ("service", "poll", "text") {
+            handler.take();
+            load(how == "text" ? "service" : how, source, NOTHING,
+                how == "text" ? {"def_path": dir.path} : {"document_location": "file://" + dir.path + "/root.wsdl"});
+            hash<string, bool> got = map {$1.host + $1.path: exists $1."x-vendor-token"}, handler.take();
+            foreach string key in (keys expected) {
+                assertEq(expected{key}, got{key}, how + (key =~ x/(\/.*)$/)[0]);
+            }
+        }
+    }
+
+    #! no server is known for such a document, so the client must have a URL of its own
+    private localAddedTest() {
+        foreach string location in ("resource://svc:own.xsd", "RESOURCE://svc:own.xsd", "file:///own.xsd",
+                "x-custom://svc:own.xsd") {
+            hash<auto> opts = {"http_headers": Headers, "document_location": location};
+            foreach *HTTPClient client in (NOTHING, new HTTPClient()) {
+                XsdSchema schema(imported("own"), opts + {"http_client": client});
+                foreach string host in (first, second) {
+                    hash<auto> request = add(schema, host);
+                    assertNothing(request."x-vendor-token", location);
+                    assertEq(Headers."X-App", request."x-app", location);
+                }
+            }
+            XsdSchema schema(imported("own"), opts + {"http_client": new HTTPClient({"url": "http://" + first})});
+            # nothing is known about the scheme of a handler
+            assertEq(location =~ /^x-/ ? NOTHING : Headers."X-Vendor-Token", add(schema, first)."x-vendor-token",
+                location);
+            assertNothing(add(schema, second)."x-vendor-token", location);
+        }
     }
 
     private certificateTest() {
