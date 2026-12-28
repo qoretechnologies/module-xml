@@ -114,11 +114,20 @@ protected:
 
     static int streamReadCallback(void* context, char* buffer, int len) {
         QoreXmlReader *xmlReader = static_cast<QoreXmlReader*>(context);
+        // the stream belongs to one thread
+        if (!xmlReader->inputStream->check(xmlReader->xs)) {
+            return -1;
+        }
         int64 i = xmlReader->inputStream->read(buffer, len, xmlReader->xs);
         if (*xmlReader->xs) {
             return -1;
         }
-        return i;
+        if (i < 0 || i > len) {
+            xmlReader->xs->raiseException("INPUT-STREAM-ERROR", "the read() method of the input stream returned " QLLD
+                " bytes with a limit of %d", i, len);
+            return -1;
+        }
+        return static_cast<int>(i);
     }
 
     static int streamCloseCallback(void* context) {

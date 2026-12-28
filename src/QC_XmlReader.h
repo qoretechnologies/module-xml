@@ -29,6 +29,8 @@
 
 #include "QC_XmlDoc.h"
 
+#include <atomic>
+
 DLLEXPORT extern qore_classid_t CID_XMLREADER;
 DLLLOCAL QoreClass *initXmlReaderClass(QoreNamespace& ns);
 
@@ -45,7 +47,47 @@ private:
 protected:
    const int xml_parse_options = QORE_XML_READER_OPTIONS;
 
+   // set while a call uses the reader
+   std::atomic<bool> in_use{false};
+
 public:
+    //! holds a reader for the length of a call
+    /** The read() method of a stream written in Qore can call the reader again, and so can another thread, but libxml2
+        reads one document with one call at a time.  A lock is no solution, as the call would wait for itself, so the
+        second call raises \c XML-IN-USE-ERROR.  The reader is given back when the helper goes out of scope, however
+        the call ends.
+    */
+    class CallHelper {
+    public:
+        DLLLOCAL CallHelper(QoreXmlReaderData& r, const char* cls, ExceptionSink* xsink) {
+            bool expected = false;
+            if (r.in_use.compare_exchange_strong(expected, true, std::memory_order_acquire,
+                    std::memory_order_relaxed)) {
+                reader = &r;
+                return;
+            }
+            xsink->raiseException("XML-IN-USE-ERROR", "another call of this %s object is running; an object of this "
+                "class can be used by one call at a time, and not by the methods of the stream that it reads", cls);
+        }
+
+        DLLLOCAL ~CallHelper() {
+            if (reader) {
+                reader->in_use.store(false, std::memory_order_release);
+            }
+        }
+
+        CallHelper(const CallHelper&) = delete;
+        CallHelper& operator=(const CallHelper&) = delete;
+
+        //! returns true if the call can use the reader
+        DLLLOCAL explicit operator bool() const {
+            return reader;
+        }
+
+    private:
+        QoreXmlReaderData* reader = nullptr;
+    };
+
    DLLLOCAL QoreXmlReaderData(InputStream* is, const char* n_enc, int options, const QoreHashNode* opts, ExceptionSink* xsink) : QoreXmlReader(xsink, is, n_enc, options, opts), enc(n_enc ? n_enc : ""), xml_parse_options(options) {
    }
 
