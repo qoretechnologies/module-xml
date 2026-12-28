@@ -1,0 +1,127 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# valgrind: skip - it checks the access checks in the Qore code of the connection classes, which the C++ code does not decide
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%requires qore >= 3.0
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+%prepend-module-path "${SCRIPT_DIR}"
+
+%requires QUnit
+%requires xml
+%requires ConnectionProvider
+%requires SoapClient
+%requires XmlRpcConnection
+%requires WebDavClient
+%requires WebDavClientIo
+%requires ConnectionCheckFixture
+
+%exec-class ConnectionChecksTest
+
+#! Tests that startPollConnect() of the connection classes of this module makes the same access check as get()
+/** Each connection is used with and without a request as the ping: the classes make the operation themselves with one,
+    and use another method without one
+*/
+public class ConnectionChecksTest inherits QUnit::Test {
+    public {
+        #! The connection classes with a polling method of their own, with the URL scheme
+        const Schemes = {
+            "SoapConnection": "soap",
+            "XmlRpcConnection": "xmlrpc",
+            "WebDavConnection": "webdav",
+            "WebDavIoConnection": "webdavio",
+        };
+
+        #! The options for a ping with a request, and without one
+        const Pings = {
+            "with a request": {"ping_method": "GET", "ping_path": "/x"},
+            "without a request": {},
+        };
+    }
+
+    constructor() : Test("connection checks", "1.0") {
+        addTestCase("a sandboxed caller is refused", \refusedTest());
+        addTestCase("the host uses the same connections", \hostTest());
+        addTestCase("a sandboxed caller uses an allowed connection", \allowedTest());
+        set_return_value(main());
+    }
+
+    #! Returns a Program with a sandbox that calls the code it is given
+    private static Program getSandboxed() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        p.parse("auto sub through(code c) { return c(); }", "connection-checks-sandbox");
+        return p;
+    }
+
+    #! Makes a socket that takes TCP connections
+    private static Socket getListener() {
+        Socket rv();
+        rv.bindINET("127.0.0.1", 0, True);
+        rv.listen(20);
+        return rv;
+    }
+
+    #! Creates a connection to the socket; the ones of the fixture belong to a module with uncontrolled external I/O
+    private static AbstractConnection getConnection(string cls, bool fixture, hash<auto> opts, Socket listener) {
+        return Class::forName((fixture ? "Fixture" : "") + cls).newObject({
+            "name": "test-" + cls,
+            "desc": "connection checks",
+            "url": sprintf("%s://127.0.0.1:%d", Schemes{cls}, listener.getSocketInfo().port),
+            "opts": opts,
+        });
+    }
+
+    #! Makes the first step of an operation: it waits for its socket then, or a plain local connection is made already
+    private static bool start(AbstractPollOperation op) {
+        return exists op.continuePoll() || op.goalReached();
+    }
+
+    refusedTest() {
+        Program p = getSandboxed();
+        foreach string cls in (keys Schemes) {
+            foreach hash<auto> ping in (Pings.pairIterator()) {
+                Socket listener = getListener();
+                AbstractConnection conn = getConnection(cls, True, ping.value, listener);
+                string status = conn.status;
+                assertThrows("APP-SANDBOX-ACCESS-DENIED", "XmlTestConnectionCheckApp", sub () {
+                    p.callFunction("through", auto sub () { return conn.get(); });
+                }, NOTHING, cls + " get()");
+                assertThrows("APP-SANDBOX-ACCESS-DENIED", "XmlTestConnectionCheckApp", sub () {
+                    p.callFunction("through", auto sub () { return conn.startPollConnect(); });
+                }, NOTHING, sprintf("%s startPollConnect() %s", cls, ping.key));
+                assertFalse(listener.isDataAvailable(0), cls + ": no connection is made");
+                assertEq(status, conn.status, cls + ": the status is unchanged");
+            }
+        }
+    }
+
+    hostTest() {
+        foreach string cls in (keys Schemes) {
+            foreach hash<auto> ping in (Pings.pairIterator()) {
+                Socket listener = getListener();
+                AbstractPollOperation op = getConnection(cls, True, ping.value, listener).startPollConnect();
+                assertTrue(start(op), sprintf("%s %s: the operation runs", cls, ping.key));
+                assertTrue(listener.isDataAvailable(60s), sprintf("%s %s: it makes a connection", cls, ping.key));
+            }
+        }
+    }
+
+    allowedTest() {
+        Program p = getSandboxed();
+        assertTrue(p.callFunction("through", auto sub () { return SandboxManager::isRestricted(); }),
+            "the caller is restricted");
+        foreach string cls in (keys Schemes) {
+            foreach hash<auto> ping in (Pings.pairIterator()) {
+                Socket listener = getListener();
+                AbstractConnection conn = getConnection(cls, False, ping.value, listener);
+                assertTrue(p.callFunction("through", auto sub () { return start(conn.startPollConnect()); }),
+                    sprintf("%s %s: the operation runs", cls, ping.key));
+            }
+        }
+    }
+}
