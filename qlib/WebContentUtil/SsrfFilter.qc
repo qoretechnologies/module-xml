@@ -69,20 +69,15 @@ SsrfFilter::checkUrl("http://localhost:8080/", {"allow_private": True});
     @since %WebContentUtil 1.0
 */
 public class SsrfFilter {
-    #! Returns a URL with any password masked, for messages; never throws
+    #! Returns a URL with its credentials and the values of its parameters masked, for messages; never throws
     /** @param url the URL, which might not be valid
 
-        @return the URL without its password (see @ref Qore::get_safe_url() "get_safe_url()"); for a string that is not
-        a valid URL, the text between the first \c ':' and the last \c '@' of its authority is replaced with
-        \c "<masked>"
+        @return the URL as @ref Util::mask_diagnostic_url() "mask_diagnostic_url()" gives it: without its password, a
+        user name that has no password, and the values of its query, its fragment and its path parameters; for a string
+        that is not a valid URL, \c "<masked>"
     */
     static string maskUrl(string url) {
-        try {
-            return get_safe_url(url);
-        } catch (hash<ExceptionInfo> ex) {
-            # not a URL that can be parsed
-        }
-        return regex_subst(url, "^([^:/?#]+://[^:/?#@]*):[^/?#]*@", "$1:<masked>@");
+        return mask_diagnostic_url(url);
     }
 
     #! Hostname patterns that match well-known internal services

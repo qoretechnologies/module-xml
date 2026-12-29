@@ -483,6 +483,7 @@ public class WebCrawler {
     private seedFromSitemap() {
         string url = sitemap_url ?? scope.origin + "/sitemap.xml";
         list<string> sitemap_urls;
+        int next_check = clock_getmillis();
         try {
             sitemap_urls = SitemapParser::fetchAndParse(url, {
                 "user_agent": user_agent,
@@ -498,6 +499,13 @@ public class WebCrawler {
                 "before_request": sub (string request_url) {
                     cancellation.check();
                     countRequest(max_attempts / 2);
+                },
+                "before_entry": sub () {
+                    # the caller's code is not called for every entry
+                    if (cancellation.hasCheck() && clock_getmillis() >= next_check) {
+                        cancellation.check();
+                        next_check = clock_getmillis() + CancelSlice.durationMilliseconds();
+                    }
                 },
                 "error_callback": sub (string error_url, hash<ExceptionInfo> ex) {
                     reportSitemapError(url, error_url, ex);
@@ -1461,12 +1469,12 @@ if (SsrfFilter::isLocalScheme(parse_url(source).protocol)) {
         if (!scheme.val()) {
             throw "WEBCRAWLER-UNSUPPORTED-SCHEME",
                 sprintf("seed URL %y has no scheme; the crawler fetches %y URLs "
-                    "only", url, (keys CrawlableSchemes));
+                    "only", SsrfFilter::maskUrl(url), (keys CrawlableSchemes));
         }
         if (!(CrawlableSchemes{scheme.lwr()} ?? False)) {
             throw "WEBCRAWLER-UNSUPPORTED-SCHEME",
                 sprintf("seed URL %y uses scheme %y, which cannot be crawled; the "
-                    "crawler fetches %y URLs only%s", url, scheme,
+                    "crawler fetches %y URLs only%s", SsrfFilter::maskUrl(url), scheme,
                     (keys CrawlableSchemes),
                     scheme.lwr() == "file"
                         ? " (use LocalDocReader for local documentation)" : "");
