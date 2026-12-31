@@ -1,0 +1,965 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires HttpServer
+%requires HttpServerUtil
+%requires WebDavHandler
+%requires QUnit
+%requires FsUtil
+%requires json
+
+%exec-class WebDavProxyTest
+
+#! a restricted Program with a handler that reports what it gets
+const TenantOpts = PO_NEW_STYLE | PO_STRICT_ARGS | PO_REQUIRE_TYPES;
+const TenantCode = "%requires HttpServerUtil
+%requires WebDavHandler
+%requires json
+
+string sub report(hash<auto> cx, hash<auto> hdr, *data body) {
+    list<string> objects = ();
+    code scan = sub (string path, hash<auto> h) {
+        foreach hash<auto> i in (h.pairIterator()) {
+            if (i.value.typeCode() == NT_HASH) {
+                scan(path + i.key + '.', i.value);
+            } else if (i.value.typeCode() == NT_OBJECT || i.value.callp()) {
+                objects += path + i.key;
+            }
+        }
+    };
+    scan('', cx);
+    return make_json({
+        'authorization': hdr.authorization,
+        'cx_authorization': cx.hdr.authorization,
+        'raw_authorization': (map $1, keys (cx.'header-info'.'headers-raw' ?? {}), $1.lwr() == 'authorization')[0],
+        'cookie': hdr.cookie,
+        'agent': hdr.'user-agent',
+        'user': cx.user,
+        'auth': cx.auth,
+        'platform': cx.platform_token,
+        'path': cx.raw_path,
+        'objects': objects,
+        'body': body ? body.size() : NOTHING,
+    });
+}
+
+class TenantDav inherits WebDavHandler::DummyWebDavHandler {
+    hash<HttpServer::HttpResponseInfo> handleGet(hash<auto> cx, hash<auto> hdr, *data body) {
+        return response(200, '%s', report(cx, hdr, body));
+    }
+
+    hash<HttpServer::HttpResponseInfo> handlePut(hash<auto> cx, hash<auto> hdr, *data body) {
+        return response(200, '%s', report(cx, hdr, body));
+    }
+}
+
+# checks the requests itself, and reports what it gets for that
+class TenantLoginDav inherits TenantDav {
+    *hash<HttpServer::HttpResponseInfo> authenticateRequest(HttpServer::HttpListenerInterface listener,
+            hash<auto> hdr, reference<hash<auto>> cx) {
+        if (hdr.'x-login' != 'alice') {
+            return response(403, 'refused by the child');
+        }
+        cx.auth = 'own value';
+        cx.user = make_json({'user': 'tenant:alice', 'authorization': hdr.authorization,
+            'cx_authorization': cx.hdr.authorization, 'proxy_secret': cx.proxy_secret});
+    }
+}
+
+# reports what its own code gets before it serves the request
+class TenantCheckDav inherits WebDavHandler::FsWebDavHandler {
+    constructor(string dir, string base, *HttpServer::AbstractAuthenticator a) : FsWebDavHandler(dir, a, base) {
+    }
+
+    string view(hash<auto> cx, hash<auto> hdr) {
+        return make_json({
+            'authorization': hdr.authorization ?? cx.hdr.authorization,
+            'cookie': hdr.cookie,
+            'key': hdr.'x-proxy-key' ?? cx.hdr.'x-proxy-key' ?? cx.'header-info'.'headers-raw'.'X-Proxy-Key',
+            'shared': hdr.'x-shared-key',
+            'paths': (map $1, (hdr.path, hdr.method_path, cx.raw_path, cx.orig_path, cx.masked_path, cx.url.path,
+                cx.'header-info'.'request-uri'), $1 =~ /proxy_key/),
+            'hidden': sprintf('%y', (cx, hdr)) =~ /proxy_key=/ ? True : False,
+            'objects': (map $1.key, (cx.'header-info' ?? {}).pairIterator(),
+                $1.value.typeCode() == NT_OBJECT || $1.value.callp()),
+            'state': (map $1, ('uctx', 'session_token', 'sock_key', 'socket', 'socket-info', 'listener', 'extra'),
+                cx.hasKey($1)),
+            'user': cx.user,
+        });
+    }
+
+    *hash<HttpServer::HttpResponseInfo> preprocessRequest(HttpServer::HttpListenerInterface listener,
+            reference<hash<auto>> hdr, reference<hash<auto>> cx) {
+        if (hdr.'x-refuse') {
+            return response(409, 'refused before the login');
+        }
+        hdr.'x-preprocess' = view(cx, hdr);
+        if (!hdr.'x-keep') {
+            # its own authenticator gets this, as with the server
+            hdr.authorization = 'set by the child';
+        }
+        cx.user = 'root';
+        cx.raw_path = '/other/a';
+        cx.uctx = {'own': 1};
+    }
+
+    *hash<HttpServer::HttpResponseInfo> authenticateRequest(HttpServer::HttpListenerInterface listener,
+            hash<auto> hdr, reference<hash<auto>> cx) {
+        cx.user = view(cx, hdr);
+        cx.seen = hdr.'x-preprocess';
+    }
+
+    hash<HttpServer::HttpResponseInfo> handleGet(hash<auto> cx, hash<auto> hdr, *data body) {
+        return response(200, '%s', make_json({'login': cx.user, 'preprocess': cx.seen, 'serve': view(cx, hdr)}));
+    }
+}
+
+# a proxy of its own
+class TenantProxy inherits WebDavHandler::WebDavHandlerProxy {
+    constructor(string base) : WebDavHandlerProxy({'login': new TenantLoginDav(base + '/login')}, base) {
+    }
+}
+
+WebDavHandler::AbstractWebDavHandler sub get_check_handler(string dir, *HttpServer::AbstractAuthenticator a) {
+    return new TenantCheckDav(dir, '/tenant', a);
+}
+
+WebDavHandler::AbstractWebDavHandler sub get_proxy() {
+    return new TenantProxy('/tenant');
+}
+
+WebDavHandler::AbstractWebDavHandler sub get_handler() {
+    return new TenantDav('/tenant');
+}
+
+WebDavHandler::AbstractWebDavHandler sub get_login_handler() {
+    return new TenantLoginDav('/tenant');
+}
+";
+
+#! a handler of the host that reports what it gets
+class HostDav inherits WebDavHandler::DummyWebDavHandler {
+    constructor(string base, *HttpServer::AbstractAuthenticator auth) : DummyWebDavHandler(base) {
+        if (auth) {
+            setAuthenticator(auth);
+        }
+    }
+
+    hash<HttpResponseInfo> handleCopy(hash<auto> cx, hash<auto> hdr, *data body) {
+        return response(201, "copied");
+    }
+
+    hash<HttpResponseInfo> handleMove(hash<auto> cx, hash<auto> hdr, *data body) {
+        return response(201, "moved");
+    }
+
+    hash<HttpResponseInfo> handleGet(hash<auto> cx, hash<auto> hdr, *data body) {
+        return response(200, "%s", make_json({
+            "authorization": hdr.authorization,
+            "cookie": hdr.cookie,
+            "user": cx.user,
+            "platform": cx.platform_token,
+            "extra": cx.extra,
+            "own": (map $1, keys cx, $1 =~ /^webdav-proxy/)[0],
+            "path": cx.raw_path,
+            "preprocess": hdr."x-preprocess",
+            "uctx": cx.uctx,
+        }));
+    }
+
+    hash<HttpResponseInfo> handlePut(hash<auto> cx, hash<auto> hdr, *data body) {
+        return response(200, "%d", (body ?? "").size());
+    }
+}
+
+#! a handler of the host that looks at a request before the login
+class PreprocessDav inherits HostDav {
+    constructor(string base, *HttpServer::AbstractAuthenticator auth) : HostDav(base, auth) {
+    }
+
+    *hash<HttpResponseInfo> preprocessRequest(HttpServer::HttpListenerInterface listener,
+            reference<hash<auto>> hdr, reference<hash<auto>> cx) {
+        if (hdr."x-refuse") {
+            return response(409, "refused before the login");
+        }
+        hdr."x-preprocess" = "yes";
+        remove hdr.cookie;
+        cx.extra = "from preprocessRequest()";
+        cx.uctx = {"own": 1};
+    }
+}
+
+#! a proxy that reports what its own code gets after the login
+class ReportProxy inherits WebDavHandler::WebDavHandlerProxy {
+    public {
+        *hash<auto> seen;
+    }
+
+    constructor(hash<string, WebDavHandler::AbstractWebDavHandler> children) : WebDavHandlerProxy(children) {
+    }
+
+    private *hash<HttpResponseInfo> checkAuth(string method, hash<auto> cx, hash<auto> hdr, *data body) {
+        seen = {"user": cx.user, "authorization": hdr.authorization, "preprocess": hdr."x-preprocess",
+            "extra": cx.extra, "uctx": cx.uctx, "path": cx.raw_path};
+    }
+}
+
+namespace Other {
+#! a handler with the name of the proxy that checks the requests itself
+class WebDavHandlerProxy inherits WebDavHandler::DummyWebDavHandler {
+    *hash<HttpResponseInfo> authenticateRequest(HttpServer::HttpListenerInterface listener, hash<auto> hdr,
+            reference<hash<auto>> cx) {
+        return response(403, "refused");
+    }
+}
+}
+
+#! accepts one invented user
+class OneUser inherits HttpServer::AbstractAuthenticator {
+    private {
+        string user;
+        string realm;
+        string key;
+    }
+
+    constructor(string user, string realm, string key = "user") {
+        self.user = user;
+        self.realm = realm;
+        self.key = key;
+    }
+
+    bool requiresAuthentication() {
+        return True;
+    }
+
+    string getRealm() {
+        return realm;
+    }
+
+    authenticate(reference<hash<auto>> cx, string user, string pass = "") {
+        if (user != self.user && self.user != "*") {
+            throw "AUTHENTICATION-ERROR", "unknown user";
+        }
+        cx{key} = key == "user" ? realm + ":" + user : user;
+    }
+}
+
+#! declares credentials of its own, and keeps what it got
+class DeclaringUser inherits OneUser {
+    public {
+        *hash<auto> got;
+    }
+    private {
+        list<string> names;
+    }
+
+    constructor(string user, string realm, string key, softlist<string> names) : OneUser(user, realm, key) {
+        self.names = names;
+    }
+
+    *list<string> getPlatformCredentialHeaders() {
+        return map "X-" + $1 + "-Key", names;
+    }
+
+    *list<string> getPlatformCredentialQueryParams() {
+        return map $1.lwr() + "_key", names;
+    }
+
+    *hash<HttpResponseInfo> authenticateRequest(HttpServer::HttpListenerInterface listener, hash<auto> hdr,
+            reference<hash<auto>> cx) {
+        got = {"hdr": hdr, "cx": cx};
+        return OneUser::authenticateRequest(listener, hdr, \cx);
+    }
+}
+
+class Server inherits HttpServer {
+    private {
+        int port;
+    }
+
+    constructor(WebDavHandler::AbstractWebDavHandler handler) : HttpServer(<HttpServerOptionInfo>{"debug": True}) {
+        setHandler("webdavhandler", "/", NOTHING, handler);
+        setDefaultHandler("webdavhandler", handler);
+        map addHttpMethod($1), handler.getHttpMethods();
+        *SSLCertificate cert;
+        *SSLPrivateKey key;
+        if (WebDavProxyTest::http_version) {
+            cert = new SSLCertificate(ReadOnlyFile::readTextFile(get_script_dir() + "/certs/localhost-cert.pem"));
+            key = new SSLPrivateKey(ReadOnlyFile::readTextFile(get_script_dir() + "/certs/localhost-key.pem"));
+        }
+        waitForAsyncIo();
+        port = addListener(<HttpListenerOptionInfo>{
+            "node": "127.0.0.1",
+            "service": 0,
+            "cert": cert,
+            "key": key,
+            "enable_h3": exists cert,
+        }).port;
+        waitForAsyncIo();
+    }
+
+    int getPort() {
+        return port;
+    }
+}
+
+class WebDavProxyTest inherits QUnit::Test {
+    public {
+        #! the version for the requests of a test case; if not set, they are sent with HTTP/1.1 and without TLS
+        static *string http_version;
+    }
+
+    private {
+        Program tenant;
+
+        # the only directory that the restricted Program can read; it is empty
+        TmpDir dir();
+    }
+
+    constructor() : Test("webdav proxy", "1.0") {
+        addTestCase("a child of a restricted Program", \restrictedChildTest());
+        addTestCase("the authentication of the proxy and of its children", \authenticationTest());
+        addTestCase("one child for a path", \pathTest());
+        addTestCase("proxies in proxies", \nestedTest());
+        addTestCase("the authentication of a child of a restricted Program", \restrictedAuthenticationTest());
+        addTestCase("what the code of a restricted Program gets for its check", \restrictedViewTest());
+        addTestCase("the authenticator of a child of a restricted Program", \restrictedAuthenticatorTest());
+        addTestCase("before the authentication", \preprocessTest());
+        addTestCase("the values of the server", \serverValuesTest());
+        addTestCase("proxies that filter", \filterTest());
+        addTestCase("COPY and MOVE", \destinationTest());
+        addTestCase("the body of a request", \bodyTest());
+        addTestCase("persistent sessions", \sessionTest());
+        addTestCase("HTTP/2 and HTTP/3", \versionTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        tenant = new Program(TenantOpts);
+        SandboxManager sm();
+        sm.addFilesystemAllowedPath(dir.path, QSEC_READ);
+        tenant.setSandboxManager(sm);
+        tenant.parse(TenantCode, "tenant");
+    }
+
+    private WebDavHandler::AbstractWebDavHandler getTenant() {
+        return tenant.callFunction("get_handler");
+    }
+
+    #! sends requests with their paths as they are on one connection, and returns the responses
+    private static list<hash<auto>> send(int port, softlist<hash<auto>> requests) {
+        if (http_version) {
+            return sendWithVersion(port, requests);
+        }
+        Socket s();
+        s.connect("127.0.0.1:" + port);
+        on_exit s.close();
+        list<hash<auto>> rv = ();
+        foreach hash<auto> r in (requests) {
+            string req = sprintf("%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n", r.method ?? "GET", r.path, port);
+            foreach hash<auto> i in (r.hdr.pairIterator()) {
+                req += sprintf("%s: %s\r\n", i.key, i.value);
+            }
+            req += sprintf("Content-Length: %d\r\n\r\n", r.body ? r.body.size() : 0) + r.body;
+            s.send(req);
+            hash<auto> resp = s.readHTTPHeader(10s);
+            *data body;
+            if (resp."content-length".toInt() > 0) {
+                body = s.recv(resp."content-length".toInt(), 10s);
+            } else if (resp."transfer-encoding" == "chunked") {
+                body = s.readHTTPChunkedBody(10s).body;
+            }
+            rv += {"status": resp.status_code, "body": body};
+            if (resp.connection == "close") {
+                break;
+            }
+        }
+        return rv;
+    }
+
+    #! sends requests with HTTP/2 or HTTP/3, and returns the responses
+    private static list<hash<auto>> sendWithVersion(int port, list<hash<auto>> requests) {
+        HTTPClient client({"url": sprintf("https://127.0.0.1:%d", port), "http_version": http_version,
+            "ssl_verify_cert": False, "error_passthru": True, "timeout": 20s, "connect_timeout": 15s});
+        list<hash<auto>> rv = ();
+        foreach hash<auto> r in (requests) {
+            hash<auto> info;
+            hash<auto> resp = client.send(r.body, r.method ?? "GET", r.path, r.hdr, False, \info);
+            if (resp.http_version.toInt() != http_version.toInt()) {
+                throw "TEST-ERROR", sprintf("the response has HTTP version %y, not %y", resp.http_version,
+                    http_version);
+            }
+            rv += {"status": resp.status_code, "body": resp.body};
+        }
+        return rv;
+    }
+
+    #! runs the test cases that send requests with their credentials and bodies again
+    private versionTest() {
+        on_exit http_version = NOTHING;
+        foreach string version in ("2.0", "3.0") {
+            http_version = version;
+            restrictedChildTest();
+            authenticationTest();
+            nestedTest();
+            restrictedAuthenticationTest();
+            restrictedViewTest();
+            restrictedAuthenticatorTest();
+            preprocessTest();
+            serverValuesTest();
+            filterTest();
+            bodyTest();
+        }
+    }
+
+    #! returns the headers of a request of the given user, with Basic authentication
+    private static hash<auto> login(string user, *hash<auto> hdr) {
+        return {"Authorization": "Basic " + make_base64_string(user + ":pw")} + hdr;
+    }
+
+    private static hash<auto> report(hash<auto> response) {
+        return parse_json(response.body.toString());
+    }
+
+    private restrictedChildTest() {
+        WebDavHandler::WebDavHandlerProxy inner({"tenant": getTenant(), "host": new HostDav("/in/host")}, "/in");
+        WebDavHandler::WebDavHandlerProxy proxy({
+            "tenant": getTenant(),
+            "host": new HostDav("/host"),
+            "in": inner,
+        });
+        # decided for the proxy as for any handler that runs the code of other objects
+        assertTrue(proxy.hostsSandboxedCode());
+        assertTrue(inner.hostsSandboxedCode());
+        assertTrue(new WebDavHandler::WebDavHandlerProxy({"in": inner}).hostsSandboxedCode());
+        assertFalse(new WebDavHandler::WebDavHandlerProxy({"host": new HostDav("/host")}).hostsSandboxedCode());
+
+        Server srv(proxy);
+        on_exit srv.stop();
+        hash<auto> hdr = login("alice", {"Cookie": "session=1", "User-Agent": "row"});
+        foreach string path in ("/tenant/a", "/in/tenant/a") {
+            hash<auto> r = send(srv.getPort(), {"path": path, "hdr": hdr})[0];
+            assertEq(200, r.status, path);
+            hash<auto> seen = report(r);
+            foreach string key in ("authorization", "cx_authorization", "raw_authorization", "cookie", "auth") {
+                assertNothing(seen{key}, path + ": " + key);
+            }
+            assertEq((), seen.objects, path);
+            # the rest of the request is the child's
+            assertEq("row", seen.agent, path);
+            assertEq(path, seen.path, path);
+        }
+        # a child of the host gets the request as it is
+        foreach string path in ("/host/a", "/in/host/a") {
+            hash<auto> seen = report(send(srv.getPort(), {"path": path, "hdr": hdr})[0]);
+            assertEq(hdr.Authorization, seen.authorization, path);
+            assertEq("session=1", seen.cookie, path);
+        }
+        # a proxy that asks for the filter has it for each child
+        proxy.setFilterRequests();
+        assertNothing(report(send(srv.getPort(), {"path": "/host/a", "hdr": hdr})[0]).authorization);
+    }
+
+    private authenticationTest() {
+        HostDav child("/files", new OneUser("alice", "files"));
+        WebDavHandler::WebDavHandlerProxy proxy({"files": child, "open": new HostDav("/open")});
+        Server srv(proxy);
+        on_exit srv.stop();
+        code status = int sub (string path, *hash<auto> hdr) {
+            return send(srv.getPort(), {"path": path, "hdr": hdr})[0].status;
+        };
+
+        # only the child has an authenticator
+        assertEq(401, status("/files/a"));
+        assertEq(401, status("/files/a", login("bob")));
+        hash<auto> seen = report(send(srv.getPort(), {"path": "/files/a", "hdr": login("alice")})[0]);
+        assertEq("files:alice", seen.user);
+        assertNothing(seen.own);
+        # a child without one is as before
+        assertEq(200, status("/open/a"));
+
+        # what a client sends has no effect on it
+        foreach string name in ("User", "X-User", "Webdav-Proxy-Authentication") {
+            hash<auto> hdr = {name: "files:alice"};
+            assertEq(401, status("/files/a", hdr), name);
+            assertEq("files:alice", report(send(srv.getPort(), {"path": "/files/a",
+                "hdr": login("alice", {name: "root"})})[0]).user, name);
+        }
+
+        # each request of a connection is authenticated for its own child
+        # (the server closes the connection after a refusal)
+        assertEq((200, 200, 200, 401), (map $1.status, send(srv.getPort(), (
+            {"path": "/files/a", "hdr": login("alice")}, {"path": "/open/a"},
+            {"path": "/files/a", "hdr": login("alice")}, {"path": "/files/a", "hdr": login("bob")}))));
+
+        # both have to accept the request
+        proxy.setAuthenticator(new OneUser("*", "proxy"));
+        assertEq(401, status("/files/a"));
+        assertEq(401, status("/files/a", login("bob")));
+        assertEq("files:alice", report(send(srv.getPort(), {"path": "/files/a", "hdr": login("alice")})[0]).user);
+        assertEq("proxy:bob", report(send(srv.getPort(), {"path": "/open/a", "hdr": login("bob")})[0]).user);
+        proxy.setAuthenticator(new OneUser("bob", "proxy"));
+        assertEq(401, status("/files/a", login("alice")));
+        assertEq(401, status("/files/a", login("bob")));
+        # the user of the proxy stays if the child sets other values only
+        child.setAuthenticator(new OneUser("bob", "files", "extra"));
+        seen = report(send(srv.getPort(), {"path": "/files/a", "hdr": login("bob")})[0]);
+        assertEq(("proxy:bob", "bob"), (seen.user, seen.extra));
+
+        # the answer to somebody whom the proxy doesn't know is the same for each path
+        list<hash<auto>> answers = map send(srv.getPort(), {"path": $1})[0], ("/files/a", "/open/a", "/none/a");
+        assertEq((401, 401, 401), (map $1.status, answers));
+        assertEq(answers[0].body, answers[2].body);
+        assertEq(answers[1].body, answers[2].body);
+
+        # a call past the server's authentication is refused
+        hash<auto> r = proxy.handleRequest({"id": 1, "raw_path": "/files/a"}, {"method": "GET", "path": "/files/a"});
+        assertEq(500, r.code);
+        assertRegex("not authenticated for the collection \"files\"", r.body);
+    }
+
+    #! The child that authenticates a request is the one that serves it, however the path is written
+    private pathTest() {
+        WebDavHandler::WebDavHandlerProxy proxy({"files": new HostDav("/files", new OneUser("alice", "files")),
+            "other": new HostDav("/other", new OneUser("bob", "other"))});
+        Server srv(proxy);
+        on_exit srv.stop();
+        # the child for each path, if any
+        foreach hash<auto> i in ({
+            "/files": "files", "/files/": "files", "//files/a": "files", "///files//a": "files",
+            "/files/../other/a": "files", "/files/%2e%2e/other/a": "files", "/files%2f..%2fother/a": NOTHING,
+            "/other/../files/a": "other", "/./files/a": NOTHING, "/../files/a": NOTHING, "/%66iles/a": NOTHING,
+            "/FILES/a": NOTHING, "/files./a": NOTHING, "/none": NOTHING, "/": NOTHING,
+        }.pairIterator()) {
+            foreach string user in ("alice", "bob") {
+                hash<auto> r = send(srv.getPort(), {"path": i.key, "hdr": login(user)})[0];
+                string label = i.key + ", " + user;
+                if (!i.value) {
+                    assertEq(501, r.status, label);
+                } else if ((i.value == "files") == (user == "alice")) {
+                    assertEq(200, r.status, label);
+                    assertEq(i.value + ":" + user, report(r).user, label);
+                } else {
+                    assertEq(401, r.status, label);
+                }
+            }
+        }
+    }
+
+    private nestedTest() {
+        WebDavHandler::WebDavHandlerProxy inner({"files": new HostDav("/in/files", new OneUser("alice", "files")),
+            "open": new HostDav("/in/open")}, "/in");
+        WebDavHandler::WebDavHandlerProxy proxy({"in": inner});
+        Server srv(proxy);
+        on_exit srv.stop();
+        code get = hash<auto> sub (string path, *string user) {
+            return send(srv.getPort(), {"path": path, "hdr": user ? login(user) : NOTHING})[0];
+        };
+        assertEq(401, get("/in/files/a").status);
+        assertEq(401, get("/in/files/a", "bob").status);
+        hash<auto> seen = report(get("/in/files/a", "alice"));
+        assertEq("files:alice", seen.user);
+        assertNothing(seen.own);
+        assertEq(200, get("/in/open/a").status);
+        assertEq(501, get("/in/none/a").status);
+
+        # each of the three has to accept the request
+        inner.setAuthenticator(new OneUser("*", "inner"));
+        assertEq(401, get("/in/open/a").status);
+        assertEq("inner:bob", report(get("/in/open/a", "bob")).user);
+        assertEq("files:alice", report(get("/in/files/a", "alice")).user);
+        proxy.setAuthenticator(new OneUser("bob", "proxy"));
+        assertEq(401, get("/in/files/a", "alice").status);
+        assertEq(401, get("/in/files/a", "bob").status);
+        assertEq("inner:bob", report(get("/in/open/a", "bob")).user);
+    }
+
+    private restrictedAuthenticationTest() {
+        WebDavHandler::WebDavHandlerProxy proxy({"tenant": tenant.callFunction("get_login_handler"),
+            "plain": getTenant()});
+        Server srv(proxy);
+        on_exit srv.stop();
+        hash<auto> direct;
+        {
+            Server tenant_srv(tenant.callFunction("get_login_handler"));
+            on_exit tenant_srv.stop();
+            direct = report(send(tenant_srv.getPort(), {"path": "/tenant/a",
+                "hdr": login("alice", {"X-Login": "alice"})})[0]);
+        }
+        foreach *string key in (NOTHING, "user", "proxy_secret") {
+            if (key) {
+                proxy.setAuthenticator(new OneUser("alice", "proxy", key));
+            }
+            assertEq(403, send(srv.getPort(), {"path": "/tenant/a", "hdr": login("alice")})[0].status, key);
+            hash<auto> r = send(srv.getPort(), {"path": "/tenant/a", "hdr": login("alice", {"X-Login": "alice"})})[0];
+            assertEq(200, r.status, key);
+            hash<auto> seen = report(r);
+            # the same as without the proxy
+            assertEq(direct, seen, key);
+            foreach string name in ("authorization", "cx_authorization", "raw_authorization") {
+                assertNothing(seen{name}, name);
+            }
+            assertEq((), seen.objects);
+            # its own code got no credentials for the check, and nothing that is the proxy's
+            hash<auto> checked = parse_json(seen.user);
+            assertEq({"user": "tenant:alice"}, (map {$1: checked{$1}}, keys checked, exists checked{$1}), key);
+        }
+        # what the proxy knows of the user is given to a child without a check of its own
+        proxy.setAuthenticator(new OneUser("alice", "proxy"));
+        hash<auto> seen = report(send(srv.getPort(), {"path": "/plain/a", "hdr": login("alice")})[0]);
+        assertEq("proxy:alice", seen.user);
+        assertNothing(seen.authorization);
+    }
+
+    #! what the code of the restricted child got in its three methods
+    private static hash<auto> views(hash<auto> response) {
+        return map {$1.key: parse_json($1.value)}, report(response).pairIterator();
+    }
+
+    private restrictedViewTest() {
+        AbstractWebDavHandler child = tenant.callFunction("get_check_handler", dir.path);
+        # nobody can ask for the field for a child of a restricted Program
+        assertThrows("REQUEST-ERROR", \child.setRequestCredentialHeaders(), "authorization");
+        ReportProxy proxy({"tenant": child});
+        DeclaringUser auth("alice", "proxy", "platform_token", "Proxy");
+        Server srv(proxy);
+        on_exit srv.stop();
+        hash<auto> request = {
+            "path": "/tenant/a?proxy_key=secret&other=1",
+            "hdr": login("alice", {"X-Proxy-Key": "secret", "Cookie": "session=1"}),
+        };
+        foreach bool with_auth in (False, True) {
+            if (with_auth) {
+                proxy.setAuthenticator(auth);
+            }
+            hash<auto> r = send(srv.getPort(), request)[0];
+            assertEq(200, r.status);
+            foreach hash<auto> i in (views(r).pairIterator()) {
+                string label = sprintf("%s, %y", i.key, with_auth);
+                assertNothing(i.value.cookie, label);
+                assertEq((), i.value.state, label);
+                if (i.key == "preprocess" || i.key == "login") {
+                    # the child gets the field as it set it itself, but never that of the client
+                    assertTrue(i.value.authorization != request.hdr.Authorization, label);
+                }
+                if (with_auth) {
+                    assertNothing(i.value.key, label);
+                    assertEq((), i.value.paths, label);
+                }
+            }
+            # the proxy gets no user from the code of the child, and nothing that it changed
+            assertEq({"user": with_auth ? "alice" : NOTHING, "authorization": request.hdr.Authorization,
+                "preprocess": NOTHING, "extra": NOTHING, "uctx": NOTHING, "path": request.path}, proxy.seen);
+        }
+        # the user of the proxy stays
+        proxy.setAuthenticator(new OneUser("alice", "proxy"));
+        assertEq(200, send(srv.getPort(), request)[0].status);
+        assertEq("proxy:alice", proxy.seen.user);
+        # the proxy asks for the field and has no authenticator: it is for the proxy, not for the child
+        ReportProxy open({"tenant": child});
+        open.setRequestCredentialHeaders("authorization");
+        foreach hash<auto> i in (serve(open, "/tenant/a", {"authorization": request.hdr.Authorization},
+                {}).pairIterator()) {
+            assertTrue(i.value.authorization != request.hdr.Authorization, i.key);
+        }
+
+        # the state of the proxy, as on a connection of its own
+        hash<auto> state = {"uctx": {"proxy": 1}, "session_token": "s", "sock_key": "k", "socket": "127.0.0.1:1",
+            "socket-info": {"port": 1}, "extra": "proxy"};
+        foreach *AbstractAuthenticator own in ((NOTHING, new OneUser("alice", "own", "extra"))) {
+            ReportProxy other({"tenant": tenant.callFunction("get_check_handler", dir.path, own)});
+            foreach hash<auto> i in (serve(other, "/tenant/a",
+                    {"authorization": request.hdr.Authorization, "x-keep": "1"}, state).pairIterator()) {
+                assertEq((), i.value.state, i.key);
+            }
+        }
+    }
+
+    #! calls the methods of the handler for a request as the server does, and returns what the restricted child got
+    private static hash<auto> serve(AbstractWebDavHandler handler, string path, hash<auto> hdr, hash<auto> state) {
+        Listener listener();
+        hdr += {"method": "GET", "path": path};
+        hash<auto> cx = {"id": 1, "raw_path": path, "handler_name": "row", "hdr": hdr} + state;
+        *hash<auto> r = handler.preprocessRequest(listener, \hdr, \cx)
+            ?? handler.authenticateRequest(listener, hdr, \cx) ?? handler.handleRequest(cx, hdr);
+        return WebDavProxyTest::views({"body": r.body});
+    }
+
+    #! fields that hold a URI, and a query that can't be decoded; the authenticator of the child declares nothing
+    private restrictedAuthenticatorFieldsTest() {
+        DeclaringUser own("alice", "own", "platform_token", ());
+        WebDavHandler::WebDavHandlerProxy proxy({"tenant": tenant.callFunction("get_check_handler", dir.path, own)});
+        proxy.setAuthenticator(new DeclaringUser("alice", "proxy", "platform_token", "Proxy"));
+        Server srv(proxy);
+        on_exit srv.stop();
+        string referer = "http://127.0.0.1/a?proxy_key=1&other=2";
+        foreach hash<auto> row in ((
+            {"path": "/tenant/a?other=3", "seen": "/tenant/a?other=3", "referer": "http://127.0.0.1/a?other=2"},
+            {"path": "/tenant/a?proxy_key=1&other=3", "seen": "/tenant/a?other=3",
+                "referer": "http://127.0.0.1/a?other=2"},
+        )) {
+            hash<auto> r = send(srv.getPort(), {"path": row.path, "hdr": login("alice", {"Referer": referer,
+                "X-Keep": "1", "X-Plain": "4"})})[0];
+            assertEq(200, r.status, row.path);
+            foreach hash<auto> i in (views(r).pairIterator()) {
+                assertFalse(i.value.hidden, sprintf("%s, %s", row.path, i.key));
+                assertEq((), i.value.objects, sprintf("%s, %s", row.path, i.key));
+            }
+            assertEq((login("alice").Authorization, row.referer, "4", row.seen), (own.got.hdr.authorization,
+                own.got.hdr.referer, own.got.hdr."x-plain", own.got.cx.raw_path), row.path);
+            assertFalse(sprintf("%y", own.got) =~ /proxy_key/, row.path);
+        }
+
+        # the server refuses such a query over HTTP/1.1, and a client can encode it; so without a server
+        string path = "/tenant/a?proxy_key=1&other=%ff";
+        hash<auto> hdr = {"authorization": login("alice").Authorization, "referer": referer, "x-keep": "1",
+            "x-plain": "4"};
+        hash<auto> received = {"Authorization": hdr.authorization, "Referer": referer, "X-Keep": "1", "X-Plain": "4"};
+        foreach *AbstractAuthenticator auth in ((NOTHING, own)) {
+            WebDavHandler::WebDavHandlerProxy other({
+                "tenant": tenant.callFunction("get_check_handler", dir.path, auth),
+            });
+            other.setAuthenticator(new DeclaringUser("alice", "proxy", "platform_token", "Proxy"));
+            foreach hash<auto> i in (serve(other, path, hdr + {"headers": hdr}, {
+                "orig_path": path,
+                "url": parse_url("http://127.0.0.1" + path),
+                "header-info": {
+                    "headers-raw": received,
+                    "request-uri": "GET " + path + " HTTP/1.1",
+                    "body_reader": new Mutex(),
+                    "io_wake": sub () {},
+                },
+            }).pairIterator()) {
+                assertFalse(i.value.hidden, sprintf("%s, %y", i.key, exists auth));
+                assertEq((), i.value.objects, sprintf("%s, %y", i.key, exists auth));
+            }
+        }
+        assertEq((login("alice").Authorization, "http://127.0.0.1/a?other=2", "4", "/tenant/a"),
+            (own.got.hdr.authorization, own.got.hdr.referer, own.got.hdr."x-plain", own.got.cx.raw_path));
+        assertFalse(sprintf("%y", own.got) =~ /proxy_key/);
+    }
+
+    private restrictedAuthenticatorTest() {
+        DeclaringUser own("alice", "own", "platform_token", ("Own", "Shared"));
+        AbstractWebDavHandler child = tenant.callFunction("get_check_handler", dir.path, own);
+        WebDavHandler::WebDavHandlerProxy proxy({"tenant": child});
+        proxy.setAuthenticator(new DeclaringUser("alice", "proxy", "platform_token", ("Proxy", "Shared")));
+        Server srv(proxy);
+        on_exit srv.stop();
+        hash<auto> r = send(srv.getPort(), {
+            "path": "/tenant/a?proxy_key=secret&own_key=1&shared_key=2&other=3",
+            "hdr": {"Authorization": login("alice").Authorization, "X-Proxy-Key": "secret", "X-Own-Key": "1",
+                "X-Shared-Key": "2", "X-Keep": "1"},
+        })[0];
+        assertEq(200, r.status);
+        # the authenticator, which is of the host, gets what it needs and nothing that only the proxy declares
+        assertEq((login("alice").Authorization, "1", "2"),
+            (own.got.hdr.authorization, own.got.hdr."x-own-key", own.got.hdr."x-shared-key"));
+        assertEq("/tenant/a?own_key=1&shared_key=2&other=3", own.got.cx.raw_path);
+        assertRegex("own_key=1&shared_key=2&other=3$", own.got.hdr.path);
+        assertFalse(sprintf("%y", own.got) =~ /secret|proxy_key/);
+        # the code of the child gets none of them
+        foreach hash<auto> i in (views(r).pairIterator()) {
+            assertNothing(i.value.key, i.key);
+            assertNothing(i.value.shared, i.key);
+            assertEq((), i.value.paths, i.key);
+        }
+        assertFalse(r.body.toString() =~ /secret|shared_key|own_key/);
+        assertEq(401, send(srv.getPort(), {"path": "/tenant/a"})[0].status);
+        assertEq(401, send(srv.getPort(), {"path": "/tenant/a", "hdr": login("bob")})[0].status);
+        restrictedAuthenticatorFieldsTest();
+        delete own;
+        assertEq(501, send(srv.getPort(), {"path": "/tenant/a", "hdr": login("alice")})[0].status);
+    }
+
+    private preprocessTest() {
+        OneUser auth("alice", "proxy", "platform_token");
+        ReportProxy proxy({
+            "host": new PreprocessDav("/host"),
+            "tenant": tenant.callFunction("get_check_handler", dir.path),
+            "in": new WebDavHandler::WebDavHandlerProxy({"host": new PreprocessDav("/in/host"),
+                "tenant": tenant.callFunction("get_check_handler", dir.path)}, "/in"),
+            "open": new HostDav("/open"),
+        });
+        Server srv(proxy);
+        on_exit srv.stop();
+        foreach bool with_auth in (False, True) {
+            if (with_auth) {
+                proxy.setAuthenticator(auth);
+            }
+            foreach string path in ("/host/a", "/tenant/a", "/in/host/a", "/in/tenant/a") {
+                # a response ends the request, also before a login that would be refused
+                foreach string user in ("alice", "bob") {
+                    hash<auto> r = send(srv.getPort(), {"path": path, "hdr": login(user, {"X-Refuse": "1"})})[0];
+                    assertEq(409, r.status, path);
+                    assertRegex("refused before the login", r.body.toString());
+                }
+                assertEq(200, send(srv.getPort(), {"path": path, "hdr": login("alice")})[0].status, path);
+                assertEq((path, login("alice").Authorization, NOTHING, NOTHING),
+                    (proxy.seen.path, proxy.seen.authorization, proxy.seen.preprocess, proxy.seen.extra), path);
+                if (with_auth) {
+                    assertEq(401, send(srv.getPort(), {"path": path, "hdr": login("bob")})[0].status, path);
+                }
+            }
+            # what the child changed is there for the child
+            foreach string path in ("/host/a", "/in/host/a") {
+                hash<auto> seen = report(send(srv.getPort(), {"path": path,
+                    "hdr": login("alice", {"Cookie": "session=1"})})[0]);
+                assertEq(("yes", "from preprocessRequest()", path), (seen.preprocess, seen.extra, seen.path));
+                assertNothing(seen.cookie, path);
+            }
+            # other children are as before
+            assertEq(200, send(srv.getPort(), {"path": "/open/a", "hdr": login("alice", {"X-Refuse": "1"})})[0].status);
+        }
+        # a call past the server's authentication is refused
+        assertEq(500, proxy.handleRequest({"id": 1, "raw_path": "/host/a"}, {"method": "GET", "path": "/host/a"}).code);
+        # the method is called also if a subclass of the proxy does not hand it on
+        hash<auto> cx = {"id": 1, "raw_path": "/host/a", "handler_name": "row"};
+        assertEq(409, proxy.authenticateRequest(new Listener(), login("alice", {"x-refuse": "1"})
+            + {"authorization": login("alice").Authorization}, \cx).code);
+    }
+
+    private serverValuesTest() {
+        PreprocessDav child("/host", new OneUser("alice", "host", "uctx"));
+        WebDavHandler::WebDavHandlerProxy proxy({"host": child, "same": new Other::WebDavHandlerProxy(),
+            "in": new WebDavHandler::WebDavHandlerProxy({"open": new HostDav("/in/open")}, "/in")});
+        Listener listener();
+        hash<auto> hdr = {"method": "GET", "path": "/host/a", "authorization": login("alice").Authorization};
+        hash<auto> cx = {"id": 1, "raw_path": "/host/a", "handler_name": "row", "uctx": {"server": 1}};
+        assertNothing(proxy.preprocessRequest(listener, \hdr, \cx));
+        assertNothing(proxy.authenticateRequest(listener, hdr, \cx));
+        hash<auto> seen = parse_json(proxy.handleRequest(cx, hdr).body);
+        assertEq({"server": 1}, seen.uctx);
+        assertEq("from preprocessRequest()", seen.extra);
+
+        # a class with the name of the proxy is not taken for it
+        assertEq(500, proxy.handleRequest({"id": 1, "raw_path": "/same/a"}, {"method": "GET", "path": "/same/a"}).code);
+        assertEq(200, proxy.handleRequest({"id": 1, "raw_path": "/in/open/a"},
+            {"method": "GET", "path": "/in/open/a"}).code);
+        # a proxy of a restricted Program gets no object of this one, so its children that need a login are refused
+        WebDavHandler::WebDavHandlerProxy outer({"tenant": tenant.callFunction("get_proxy")});
+        Server srv(outer);
+        on_exit srv.stop();
+        assertEq(500, send(srv.getPort(), {"path": "/tenant/login/a", "hdr": {"X-Login": "alice"}})[0].status);
+        assertEq(403, send(srv.getPort(), {"path": "/tenant/login/a"})[0].status);
+    }
+
+    private filterTest() {
+        code get_inner = WebDavHandler::WebDavHandlerProxy sub () {
+            return new WebDavHandler::WebDavHandlerProxy({
+                "files": new HostDav("/in/files", new OneUser("alice", "files")),
+                "host": new HostDav("/in/host"),
+            }, "/in");
+        };
+        # the outer one
+        WebDavHandler::WebDavHandlerProxy proxy({"in": get_inner()});
+        proxy.setFilterRequests();
+        proxy.setAuthenticator(new DeclaringUser("*", "proxy", "platform_token", "Proxy"));
+        {
+            Server srv(proxy);
+            on_exit srv.stop();
+            foreach string path in ("/in/files/a", "/in/files/a?proxy_key=1") {
+                hash<auto> r = send(srv.getPort(), {"path": path, "hdr": login("alice")})[0];
+                assertEq(200, r.status, path);
+                hash<auto> seen = report(r);
+                assertEq(("files:alice", "/in/files/a"), (seen.user, seen.path));
+                assertNothing(seen.authorization);
+                assertNothing(seen.own);
+            }
+            assertEq(401, send(srv.getPort(), {"path": "/in/files/a", "hdr": login("bob")})[0].status);
+        }
+
+        # the inner one: the body is read by the server
+        WebDavHandler::WebDavHandlerProxy inner = get_inner();
+        inner.setFilterRequests();
+        proxy = new WebDavHandler::WebDavHandlerProxy({"in": inner, "host": new HostDav("/host")});
+        proxy.setBodyStreamingThreshold(0);
+        hash<auto> large = {"method": "PUT", "content-length": "100000000"};
+        assertFalse(proxy.wantsBodyStreaming({"raw_path": "/in/host/a"}, large));
+        assertTrue(proxy.wantsBodyStreaming({"raw_path": "/host/a"}, large));
+        Server srv(proxy);
+        on_exit srv.stop();
+        hash<auto> r = send(srv.getPort(), {"method": "PUT", "path": "/in/host/a", "body": strmul("x", 100000)})[0];
+        assertEq((200, "100000"), (r.status, r.body.toString()));
+    }
+
+    private destinationTest() {
+        WebDavHandler::WebDavHandlerProxy proxy({"files": new HostDav("/files"),
+            "other": new HostDav("/other", new OneUser("bob", "other"))});
+        Server srv(proxy);
+        on_exit srv.stop();
+        string url = "http://127.0.0.1:" + srv.getPort();
+        foreach string method in ("COPY", "MOVE") {
+            foreach hash<auto> i in ({
+                "/files/b": 201, "//files/b": 201, url + "/files/b": 201, "/files/../other/b": 201,
+                "/other/b": 502, "//other/b": 502, url + "/other/b": 502, "/other/../files/b": 502,
+                "/none/b": 502, "/%66iles/b": 502, "/": 502,
+            }.pairIterator()) {
+                assertEq(i.value, send(srv.getPort(), {"method": method, "path": "/files/a",
+                    "hdr": {"Destination": i.key}})[0].status, method + " " + i.key);
+            }
+            assertEq(400, send(srv.getPort(), {"method": method, "path": "/files/a"})[0].status, method);
+            # the user of one child can't write to the other one
+            assertEq(502, send(srv.getPort(), {"method": method, "path": "/other/a",
+                "hdr": login("bob", {"Destination": "/files/b"})})[0].status, method);
+        }
+    }
+
+    private bodyTest() {
+        WebDavHandler::WebDavHandlerProxy proxy({"tenant": getTenant(), "host": new HostDav("/host"),
+            "in": new WebDavHandler::WebDavHandlerProxy({"tenant": getTenant()}, "/in")});
+        hash<auto> large = {"method": "PUT", "content-length": "100000000"};
+        assertTrue(proxy.wantsBodyStreaming({"raw_path": "/host/a"}, large));
+        assertTrue(proxy.wantsBodyStreaming({"raw_path": "/other/a"}, large));
+        assertFalse(proxy.wantsBodyStreaming({"raw_path": "/tenant/a"}, large));
+        assertFalse(proxy.wantsBodyStreaming({"raw_path": "/in/tenant/a"}, large));
+        assertFalse(proxy.wantsBodyStreaming({"raw_path": "/host/a"}, {"method": "GET"}));
+
+        proxy.setBodyStreamingThreshold(0);
+        Server srv(proxy);
+        on_exit srv.stop();
+        foreach string path in ("/tenant/a", "/in/tenant/a") {
+            hash<auto> r = send(srv.getPort(), {"method": "PUT", "path": path, "body": strmul("x", 10000)})[0];
+            assertEq(200, r.status, path);
+            assertEq(10000, report(r).body, path);
+        }
+    }
+
+    private sessionTest() {
+        WebDavHandler::WebDavHandlerProxy proxy({"tenant": getTenant(), "host": new HostDav("/host"),
+            "in": new WebDavHandler::WebDavHandlerProxy({"tenant": getTenant(), "host": new HostDav("/in/host")},
+                "/in")});
+        # the empty key is that of a session of the host
+        foreach hash<auto> i in ({"/host/a": True, "/in/host/a": True, "/": True, "/other": True, "/tenant/a": False,
+                "/in/tenant/a": False}.pairIterator()) {
+            assertEq(i.value, AbstractHttpRequestHandler::servesSession(proxy, {"raw_path": i.key}, ""), i.key);
+        }
+
+        # on the thread of a session of the host, no child of another owner is called
+        Listener listener();
+        foreach hash<auto> i in ({"/host/a": 200, "/tenant/a": 503, "/in/tenant/a": 503}.pairIterator()) {
+            hash<auto> cx = {"id": 1, "raw_path": i.key, "handler_name": "row"};
+            hash<auto> r = AbstractHttpRequestHandler::runRecorded(proxy, "", listener, new Socket(), cx,
+                {"method": "GET", "path": i.key});
+            assertEq(i.value, r.response.code, i.key);
+        }
+    }
+}
+
+#! a listener for calls that no server makes
+class Listener inherits HttpServer::HttpListenerInterface {
+    nothing log(string fmt, ...) {
+    }
+
+    nothing logError(string fmt, ...) {
+    }
+
+    nothing addUserThreadContext(hash<auto> uctx) {
+    }
+
+    auto removeUserThreadContext(*string k) {
+    }
+}

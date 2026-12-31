@@ -101,6 +101,7 @@ public class SaxWriteDataProvider inherits DataProvider::AbstractDataProvider {
         string encoding;
 
         bool finished = False;
+        *hash<ExceptionInfo> finish_error;
 
         #! accumulated records
         list<hash<auto>> records = ();
@@ -195,21 +196,25 @@ public class SaxWriteDataProvider inherits DataProvider::AbstractDataProvider {
 
     #! Writes accumulated records as XML to the output destination
     commit() {
+        if (finish_error) {
+            throw finish_error.err, finish_error.desc, finish_error.arg;
+        }
         if (finished) {
             return;
         }
         binary data = getData();
         # An output failure may already have written bytes. Never replay them.
         finished = True;
-        if (path) {
-            OutputStreamWrapper os = FileLocationHandler::getOutputStreamForLocation(path);
-            on_exit {
-                os.close();
-                os.waitForIo();
+        try {
+            if (path) {
+                OutputStreamWrapper os = FileLocationHandler::getOutputStreamForLocation(path);
+                ProviderOutputStream::writeAll(os, data);
+            } else if (stream) {
+                stream.write(data);
             }
-            os.write(data);
-        } else if (stream) {
-            stream.write(data);
+        } catch (hash<ExceptionInfo> ex) {
+            finish_error = ex;
+            rethrow;
         }
     }
 
