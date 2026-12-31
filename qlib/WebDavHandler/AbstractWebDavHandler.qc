@@ -449,7 +449,7 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
     hash<HttpResponseInfo> response(int response_code = 200, data msg = "OK") {
         return new hash<HttpResponseInfo>({
             "code": response_code,
-            "body": sprintf(msg, argv),
+            "body": vsprintf(msg, argv),
         });
     }
 
