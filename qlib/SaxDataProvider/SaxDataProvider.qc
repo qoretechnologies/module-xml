@@ -149,7 +149,8 @@ public class SaxDataProvider inherits DataProvider::AbstractDataProvider {
 
     #! Returns the object name
     string getName() {
-        return location ?? sprintf("stream %s", self.uniqueHash());
+        # the location is given with any password masked
+        return location ? get_masked_url(location) : sprintf("stream %s", self.uniqueHash());
     }
 
     #! Returns an iterator for zero or more records matching the search options
