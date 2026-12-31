@@ -1,0 +1,253 @@
+#!/usr/bin/env qore
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires HttpServer
+%requires HttpServerUtil
+%requires WebDavHandler
+%requires QUnit
+%requires FsUtil
+%requires json
+
+%exec-class WebDavProxyTest
+
+#! a restricted Program with a handler that reports what it gets
+const TenantOpts = PO_NEW_STYLE | PO_STRICT_ARGS | PO_REQUIRE_TYPES;
+const TenantCode = "%requires HttpServerUtil
+%requires WebDavHandler
+%requires json
+
+string sub report(hash<auto> cx, hash<auto> hdr, *data body) {
+    list<string> objects = ();
+    code scan = sub (string path, hash<auto> h) {
+        foreach hash<auto> i in (h.pairIterator()) {
+            if (i.value.typeCode() == NT_HASH) {
+                scan(path + i.key + '.', i.value);
+            } else if (i.value.typeCode() == NT_OBJECT || i.value.callp()) {
+                objects += path + i.key;
+            }
+        }
+    };
+    scan('', cx);
+    return make_json({
+        'authorization': hdr.authorization,
+        'cx_authorization': cx.hdr.authorization,
+        'raw_authorization': (map $1, keys (cx.'header-info'.'headers-raw' ?? {}), $1.lwr() == 'authorization')[0],
+        'cookie': hdr.cookie,
+        'agent': hdr.'user-agent',
+        'user': cx.user,
+        'auth': cx.auth,
+        'platform': cx.platform_token,
+        'path': cx.raw_path,
+        'objects': objects,
+        'body': body ? body.size() : NOTHING,
+    });
+}
+
+class TenantDav inherits WebDavHandler::DummyWebDavHandler {
+    hash<HttpServer::HttpResponseInfo> handleGet(hash<auto> cx, hash<auto> hdr, *data body) {
+        return response(200, '%s', report(cx, hdr, body));
+    }
+
+    hash<HttpServer::HttpResponseInfo> handlePut(hash<auto> cx, hash<auto> hdr, *data body) {
+        return response(200, '%s', report(cx, hdr, body));
+    }
+}
+
+WebDavHandler::AbstractWebDavHandler sub get_handler() {
+    return new TenantDav('/tenant');
+}
+";
+
+#! a handler of the host that reports what it gets
+class HostDav inherits WebDavHandler::DummyWebDavHandler {
+    constructor(string base, *HttpServer::AbstractAuthenticator auth) : DummyWebDavHandler(base) {
+        if (auth) {
+            setAuthenticator(auth);
+        }
+    }
+
+    hash<HttpResponseInfo> handleGet(hash<auto> cx, hash<auto> hdr, *data body) {
+        return response(200, "%s", make_json({
+            "authorization": hdr.authorization,
+            "cookie": hdr.cookie,
+            "user": cx.user,
+            "platform": cx.platform_token,
+            "own": (map $1, keys cx, $1 =~ /^webdav-proxy/)[0],
+            "path": cx.raw_path,
+        }));
+    }
+}
+
+class Server inherits HttpServer {
+    private {
+        int port;
+    }
+
+    constructor(WebDavHandler::AbstractWebDavHandler handler) : HttpServer(<HttpServerOptionInfo>{"debug": True}) {
+        setHandler("webdavhandler", "/", NOTHING, handler);
+        setDefaultHandler("webdavhandler", handler);
+        map addHttpMethod($1), handler.getHttpMethods();
+        port = addListener(<HttpListenerOptionInfo>{"node": "127.0.0.1", "service": 0}).port;
+    }
+
+    int getPort() {
+        return port;
+    }
+}
+
+class WebDavProxyTest inherits QUnit::Test {
+    private {
+        Program tenant;
+    }
+
+    constructor() : Test("webdav proxy", "1.0") {
+        addTestCase("a child of a restricted Program", \restrictedChildTest());
+        addTestCase("the body of a request", \bodyTest());
+        addTestCase("persistent sessions", \sessionTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        tenant = new Program(TenantOpts);
+        tenant.setSandboxManager(new SandboxManager());
+        tenant.parse(TenantCode, "tenant");
+    }
+
+    private WebDavHandler::AbstractWebDavHandler getTenant() {
+        return tenant.callFunction("get_handler");
+    }
+
+    #! sends requests with their paths as they are on one connection, and returns the responses
+    private static list<hash<auto>> send(int port, softlist<hash<auto>> requests) {
+        Socket s();
+        s.connect("127.0.0.1:" + port);
+        on_exit s.close();
+        list<hash<auto>> rv = ();
+        foreach hash<auto> r in (requests) {
+            string req = sprintf("%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n", r.method ?? "GET", r.path, port);
+            foreach hash<auto> i in (r.hdr.pairIterator()) {
+                req += sprintf("%s: %s\r\n", i.key, i.value);
+            }
+            req += sprintf("Content-Length: %d\r\n\r\n", r.body ? r.body.size() : 0) + r.body;
+            s.send(req);
+            hash<auto> resp = s.readHTTPHeader(10s);
+            *data body;
+            if (resp."content-length".toInt() > 0) {
+                body = s.recv(resp."content-length".toInt(), 10s);
+            } else if (resp."transfer-encoding" == "chunked") {
+                body = s.readHTTPChunkedBody(10s).body;
+            }
+            rv += {"status": resp.status_code, "body": body};
+            if (resp.connection == "close") {
+                break;
+            }
+        }
+        return rv;
+    }
+
+    #! returns the headers of a request of the given user, with Basic authentication
+    private static hash<auto> login(string user, *hash<auto> hdr) {
+        return {"Authorization": "Basic " + make_base64_string(user + ":pw")} + hdr;
+    }
+
+    private static hash<auto> report(hash<auto> response) {
+        return parse_json(response.body.toString());
+    }
+
+    private restrictedChildTest() {
+        WebDavHandler::WebDavHandlerProxy inner({"tenant": getTenant(), "host": new HostDav("/in/host")}, "/in");
+        WebDavHandler::WebDavHandlerProxy proxy({
+            "tenant": getTenant(),
+            "host": new HostDav("/host"),
+            "in": inner,
+        });
+        # decided for the proxy as for any handler that runs the code of other objects
+        assertTrue(proxy.hostsSandboxedCode());
+        assertTrue(inner.hostsSandboxedCode());
+        assertTrue(new WebDavHandler::WebDavHandlerProxy({"in": inner}).hostsSandboxedCode());
+        assertFalse(new WebDavHandler::WebDavHandlerProxy({"host": new HostDav("/host")}).hostsSandboxedCode());
+
+        Server srv(proxy);
+        on_exit srv.stop();
+        hash<auto> hdr = login("alice", {"Cookie": "session=1", "User-Agent": "row"});
+        foreach string path in ("/tenant/a", "/in/tenant/a") {
+            hash<auto> r = send(srv.getPort(), {"path": path, "hdr": hdr})[0];
+            assertEq(200, r.status, path);
+            hash<auto> seen = report(r);
+            foreach string key in ("authorization", "cx_authorization", "raw_authorization", "cookie", "auth") {
+                assertNothing(seen{key}, path + ": " + key);
+            }
+            assertEq((), seen.objects, path);
+            # the rest of the request is the child's
+            assertEq("row", seen.agent, path);
+            assertEq(path, seen.path, path);
+        }
+        # a child of the host gets the request as it is
+        foreach string path in ("/host/a", "/in/host/a") {
+            hash<auto> seen = report(send(srv.getPort(), {"path": path, "hdr": hdr})[0]);
+            assertEq(hdr.Authorization, seen.authorization, path);
+            assertEq("session=1", seen.cookie, path);
+        }
+        # a proxy that asks for the filter has it for each child
+        proxy.setFilterRequests();
+        assertNothing(report(send(srv.getPort(), {"path": "/host/a", "hdr": hdr})[0]).authorization);
+    }
+
+    private bodyTest() {
+        WebDavHandler::WebDavHandlerProxy proxy({"tenant": getTenant(), "host": new HostDav("/host"),
+            "in": new WebDavHandler::WebDavHandlerProxy({"tenant": getTenant()}, "/in")});
+        hash<auto> large = {"method": "PUT", "content-length": "100000000"};
+        assertTrue(proxy.wantsBodyStreaming({"raw_path": "/host/a"}, large));
+        assertTrue(proxy.wantsBodyStreaming({"raw_path": "/other/a"}, large));
+        assertFalse(proxy.wantsBodyStreaming({"raw_path": "/tenant/a"}, large));
+        assertFalse(proxy.wantsBodyStreaming({"raw_path": "/in/tenant/a"}, large));
+        assertFalse(proxy.wantsBodyStreaming({"raw_path": "/host/a"}, {"method": "GET"}));
+
+        proxy.setBodyStreamingThreshold(0);
+        Server srv(proxy);
+        on_exit srv.stop();
+        foreach string path in ("/tenant/a", "/in/tenant/a") {
+            hash<auto> r = send(srv.getPort(), {"method": "PUT", "path": path, "body": strmul("x", 10000)})[0];
+            assertEq(200, r.status, path);
+            assertEq(10000, report(r).body, path);
+        }
+    }
+
+    private sessionTest() {
+        WebDavHandler::WebDavHandlerProxy proxy({"tenant": getTenant(), "host": new HostDav("/host"),
+            "in": new WebDavHandler::WebDavHandlerProxy({"tenant": getTenant(), "host": new HostDav("/in/host")},
+                "/in")});
+        # the empty key is that of a session of the host
+        foreach hash<auto> i in ({"/host/a": True, "/in/host/a": True, "/": True, "/other": True, "/tenant/a": False,
+                "/in/tenant/a": False}.pairIterator()) {
+            assertEq(i.value, AbstractHttpRequestHandler::servesSession(proxy, {"raw_path": i.key}, ""), i.key);
+        }
+
+        # on the thread of a session of the host, no child of another owner is called
+        Listener listener();
+        foreach hash<auto> i in ({"/host/a": 200, "/tenant/a": 503, "/in/tenant/a": 503}.pairIterator()) {
+            hash<auto> cx = {"id": 1, "raw_path": i.key, "handler_name": "row"};
+            hash<auto> r = AbstractHttpRequestHandler::runRecorded(proxy, "", listener, new Socket(), cx,
+                {"method": "GET", "path": i.key});
+            assertEq(i.value, r.response.code, i.key);
+        }
+    }
+}
+
+#! a listener for calls that no server makes
+class Listener inherits HttpServer::HttpListenerInterface {
+    nothing log(string fmt, ...) {
+    }
+
+    nothing logError(string fmt, ...) {
+    }
+
+    nothing addUserThreadContext(hash<auto> uctx) {
+    }
+
+    auto removeUserThreadContext(*string k) {
+    }
+}

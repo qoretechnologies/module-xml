@@ -35,6 +35,13 @@ public namespace WebDavHandler {
     FsWebDavHandler files("/srv/documents", NOTHING, "/dav/files");
     WebDavHandlerProxy proxy({"files": files}, "/dav");
     @endcode
+
+    @par Children of Restricted Programs
+    The proxy hands a request on in the same way as the server does.  A child whose class is of a restricted %Program
+    gets the request without its credentials, the server's objects and the state of the proxy (see
+    @ref httpserverutil_request_credentials).  A credential header field for which a handler can ask with
+    \c setRequestCredentialHeaders() is given to such a child only if the proxy and the child both asked for it.
+    The body of a request for such a child is read by the server and given to it as a whole.
 */
 public class WebDavHandlerProxy inherits DummyWebDavHandler {
     private {
@@ -46,6 +53,8 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
     */
     constructor(hash<string, AbstractWebDavHandler> interfaces) {
         m_ifaces = interfaces;
+        AbstractHttpRequestHandler::setHostsCode(\WebDavHandlerProxy::checkSessionOwners(),
+            \WebDavHandlerProxy::getHostedObjectsOf());
     }
 
     #! Creates the object with the given argument and an in-memory property handler
@@ -56,6 +65,8 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
     constructor(hash<string, AbstractWebDavHandler> interfaces, string virtual_relative_path_base)
             : DummyWebDavHandler(virtual_relative_path_base) {
         m_ifaces = interfaces;
+        AbstractHttpRequestHandler::setHostsCode(\WebDavHandlerProxy::checkSessionOwners(),
+            \WebDavHandlerProxy::getHostedObjectsOf());
     }
 
     #! Creates the object with the given arguments
@@ -68,17 +79,102 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
             string virtual_relative_path_base = "/")
                 : DummyWebDavHandler(logger, new InMemoryWebDavPropertyHandler(), virtual_relative_path_base) {
         m_ifaces = interfaces;
+        AbstractHttpRequestHandler::setHostsCode(\WebDavHandlerProxy::checkSessionOwners(),
+            \WebDavHandlerProxy::getHostedObjectsOf());
     }
 
-    private *hash<HttpResponseInfo> handleChildRaw(hash<auto> cx, hash<auto> hdr, *data body) {
-        string path = getRelativePath(cx.raw_path);
-        path =~ s/^\/+//;
-        list<string> parts = path.split("/");
-        if (parts.size() && m_ifaces.hasKey(parts[0])) {
-            # Child dispatch must derive its filesystem path and enforce its own
-            # authentication and lock preconditions before invoking a method.
-            return m_ifaces{parts[0]}.handleRequest(cx, hdr, body);
+    #! Returns @ref False for a request that a child of a restricted %Program serves
+    /** Such a child gets nothing with which it could read the body itself, so the server reads the body
+
+        @param cx the request context
+        @param hdr the request headers
+
+        @return @ref True if the framework should deliver the body as a stream
+
+        @since %WebDavHandler 1.4
+    */
+    bool wantsBodyStreaming(hash<auto> cx, hash<auto> hdr) {
+        if (!DummyWebDavHandler::wantsBodyStreaming(cx, hdr)) {
+            return False;
         }
+        foreach AbstractWebDavHandler child in (getPathHandlers(cx.raw_path)) {
+            if (filtersRequestsFor(child)) {
+                return False;
+            }
+        }
+        return True;
+    }
+
+    #! Returns the name of the child that serves a path, if any
+    private:internal *string getChildName(string raw_path) {
+        string path = getRelativePath(raw_path);
+        path =~ s/^\/+//;
+        *string name = path.split("/")[0];
+        return exists name && m_ifaces.hasKey(name) ? name : NOTHING;
+    }
+
+    #! Returns the child that serves a path and, for a child that is a proxy itself, the handlers below it
+    /** No code of a restricted %Program is called: the children of such a proxy are its own matter
+    */
+    private:internal list<AbstractWebDavHandler> getPathHandlers(string raw_path) {
+        *string name = getChildName(raw_path);
+        if (!exists name) {
+            return ();
+        }
+        AbstractWebDavHandler child = m_ifaces{name};
+        list<AbstractWebDavHandler> rv = (child,);
+        if (child instanceof WebDavHandlerProxy && !child.handlerClassIsRestricted()) {
+            rv += cast<WebDavHandlerProxy>(child).getPathHandlers(raw_path);
+        }
+        return rv;
+    }
+
+    #! Returns the children and, for each child that is a proxy itself, the handlers below it
+    private:internal list<object> getHostedHandlers() {
+        list<object> rv = ();
+        foreach AbstractWebDavHandler child in (m_ifaces.iterator()) {
+            rv += child;
+            if (child instanceof WebDavHandlerProxy && !child.handlerClassIsRestricted()) {
+                rv += cast<WebDavHandlerProxy>(child).getHostedHandlers();
+            }
+        }
+        return rv;
+    }
+
+    #! Returns the objects whose code the handler runs; see AbstractHttpRequestHandler::setHostsCode()
+    private:internal static list<object> getHostedObjectsOf(object handler) {
+        return cast<WebDavHandlerProxy>(handler).getHostedHandlers();
+    }
+
+    #! Returns @ref True if the children on the path of a request are of the owners of a persistent session
+    /** See AbstractHttpRequestHandler::setHostsCode()
+    */
+    private:internal static bool checkSessionOwners(object handler, hash<auto> cx, string key) {
+        return AbstractHttpRequestHandler::sessionCodeMatches(handler,
+            cast<WebDavHandlerProxy>(handler).getPathHandlers(cx.raw_path), key);
+    }
+
+    #! Hands the request to the child on its path; returns no value if there is none
+    private *hash<HttpResponseInfo> handleChildRaw(hash<auto> cx, hash<auto> hdr, *data body) {
+        *string name = getChildName(cx.raw_path);
+        if (!exists name) {
+            return;
+        }
+        # before any code of the child runs
+        if (!AbstractHttpRequestHandler::allowSessionCode(self, getPathHandlers(cx.raw_path), True)) {
+            return response(503, "the request was not executed; send it again on another connection");
+        }
+        AbstractWebDavHandler child = m_ifaces{name};
+        if (filtersRequestsFor(child)) {
+            # without what the options of the child withhold, then without what those of the proxy withhold
+            hash<HttpServer::HttpFilteredRequestInfo> filtered = child.withholdCredentialsForDispatch(cx, hdr);
+            filtered = withholdRequestCredentials(filtered.cx, filtered.hdr);
+            cx = filtered.cx;
+            hdr = filtered.hdr;
+        }
+        # Child dispatch must derive its filesystem path and enforce its own
+        # lock preconditions before invoking a method.
+        return child.handleRequest(cx, hdr, body);
     }
 
     private hash<HttpResponseInfo> handleChild(hash<auto> cx, hash<auto> hdr, *data body) {
