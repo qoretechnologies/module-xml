@@ -82,6 +82,9 @@ class TenantCheckDav inherits WebDavHandler::FsWebDavHandler {
             'shared': hdr.'x-shared-key',
             'paths': (map $1, (hdr.path, hdr.method_path, cx.raw_path, cx.orig_path, cx.masked_path, cx.url.path,
                 cx.'header-info'.'request-uri'), $1 =~ /proxy_key/),
+            'hidden': sprintf('%y', (cx, hdr)) =~ /proxy_key=/ ? True : False,
+            'objects': (map $1.key, (cx.'header-info' ?? {}).pairIterator(),
+                $1.value.typeCode() == NT_OBJECT || $1.value.callp()),
             'state': (map $1, ('uctx', 'session_token', 'sock_key', 'socket', 'socket-info', 'listener', 'extra'),
                 cx.hasKey($1)),
             'user': cx.user,
@@ -682,6 +685,60 @@ class WebDavProxyTest inherits QUnit::Test {
         return WebDavProxyTest::views({"body": r.body});
     }
 
+    #! fields that hold a URI, and a query that can't be decoded; the authenticator of the child declares nothing
+    private restrictedAuthenticatorFieldsTest() {
+        DeclaringUser own("alice", "own", "platform_token", ());
+        WebDavHandler::WebDavHandlerProxy proxy({"tenant": tenant.callFunction("get_check_handler", dir.path, own)});
+        proxy.setAuthenticator(new DeclaringUser("alice", "proxy", "platform_token", "Proxy"));
+        Server srv(proxy);
+        on_exit srv.stop();
+        string referer = "http://127.0.0.1/a?proxy_key=1&other=2";
+        foreach hash<auto> row in ((
+            {"path": "/tenant/a?other=3", "seen": "/tenant/a?other=3", "referer": "http://127.0.0.1/a?other=2"},
+            {"path": "/tenant/a?proxy_key=1&other=3", "seen": "/tenant/a?other=3",
+                "referer": "http://127.0.0.1/a?other=2"},
+        )) {
+            hash<auto> r = send(srv.getPort(), {"path": row.path, "hdr": login("alice", {"Referer": referer,
+                "X-Keep": "1", "X-Plain": "4"})})[0];
+            assertEq(200, r.status, row.path);
+            foreach hash<auto> i in (views(r).pairIterator()) {
+                assertFalse(i.value.hidden, sprintf("%s, %s", row.path, i.key));
+                assertEq((), i.value.objects, sprintf("%s, %s", row.path, i.key));
+            }
+            assertEq((login("alice").Authorization, row.referer, "4", row.seen), (own.got.hdr.authorization,
+                own.got.hdr.referer, own.got.hdr."x-plain", own.got.cx.raw_path), row.path);
+            assertFalse(sprintf("%y", own.got) =~ /proxy_key/, row.path);
+        }
+
+        # the server refuses such a query over HTTP/1.1, and a client can encode it; so without a server
+        string path = "/tenant/a?proxy_key=1&other=%ff";
+        hash<auto> hdr = {"authorization": login("alice").Authorization, "referer": referer, "x-keep": "1",
+            "x-plain": "4"};
+        hash<auto> received = {"Authorization": hdr.authorization, "Referer": referer, "X-Keep": "1", "X-Plain": "4"};
+        foreach *AbstractAuthenticator auth in ((NOTHING, own)) {
+            WebDavHandler::WebDavHandlerProxy other({
+                "tenant": tenant.callFunction("get_check_handler", dir.path, auth),
+            });
+            other.setAuthenticator(new DeclaringUser("alice", "proxy", "platform_token", "Proxy"));
+            foreach hash<auto> i in (serve(other, path, hdr + {"headers": hdr}, {
+                "orig_path": path,
+                "url": parse_url("http://127.0.0.1" + path),
+                "header-info": {
+                    "headers-raw": received,
+                    "request-uri": "GET " + path + " HTTP/1.1",
+                    "body_reader": new Mutex(),
+                    "io_wake": sub () {},
+                },
+            }).pairIterator()) {
+                assertFalse(i.value.hidden, sprintf("%s, %y", i.key, exists auth));
+                assertEq((), i.value.objects, sprintf("%s, %y", i.key, exists auth));
+            }
+        }
+        assertEq((login("alice").Authorization, "http://127.0.0.1/a?other=2", "4", "/tenant/a"),
+            (own.got.hdr.authorization, own.got.hdr.referer, own.got.hdr."x-plain", own.got.cx.raw_path));
+        assertFalse(sprintf("%y", own.got) =~ /proxy_key/);
+    }
+
     private restrictedAuthenticatorTest() {
         DeclaringUser own("alice", "own", "platform_token", ("Own", "Shared"));
         AbstractWebDavHandler child = tenant.callFunction("get_check_handler", dir.path, own);
@@ -710,6 +767,7 @@ class WebDavProxyTest inherits QUnit::Test {
         assertFalse(r.body.toString() =~ /secret|shared_key|own_key/);
         assertEq(401, send(srv.getPort(), {"path": "/tenant/a"})[0].status);
         assertEq(401, send(srv.getPort(), {"path": "/tenant/a", "hdr": login("bob")})[0].status);
+        restrictedAuthenticatorFieldsTest();
         delete own;
         assertEq(501, send(srv.getPort(), {"path": "/tenant/a", "hdr": login("alice")})[0].status);
     }

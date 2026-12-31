@@ -322,61 +322,73 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
                 || AbstractHttpRequestHandler::objectIsRestricted(authenticator)) {
             return filtered;
         }
+        # the filtered request, with the fields that the filter left out as a whole and that not only the
+        # authenticator of the proxy declares
         hash<HttpServer::HttpFilteredRequestInfo> rv = filtered;
-        rv.cx += cx{ChildKeys};
-        rv.hdr = hdr;
-        # the path for log messages
-        if (exists filtered.cx.masked_path) {
-            rv.cx.masked_path = filtered.cx.masked_path;
-        }
-        # what only the authenticator of the proxy declares
+        rv.cx = cx{ChildKeys} + filtered.cx;
         hash<string, bool> own = (map {$1: True}, child.getPlatformDeclaredHeaders()) ?? {};
         hash<string, bool> names = (map {$1: True}, getPlatformDeclaredHeaders(), !own{$1}) ?? {};
-        if (names) {
-            rv.hdr = withoutNames(rv.hdr, names);
-            foreach string key in ("hdr", "trailers") {
-                if (rv.cx{key}.typeCode() == NT_HASH) {
-                    rv.cx{key} = withoutNames(rv.cx{key}, names);
-                }
+        rv.hdr = WebDavHandlerProxy::withFields(filtered.hdr, hdr, names);
+        foreach string key in ("hdr", "trailers") {
+            if (cx{key}.typeCode() == NT_HASH) {
+                rv.cx{key} = WebDavHandlerProxy::withFields(rv.cx{key}, cx{key}, names);
             }
-            if (rv.cx."header-info"."headers-raw".typeCode() == NT_HASH) {
-                rv.cx."header-info"."headers-raw" = withoutNames(rv.cx."header-info"."headers-raw", names);
-            }
+        }
+        if (cx.url.typeCode() == NT_HASH) {
+            rv.cx.url = WebDavHandlerProxy::withFields(rv.cx.url, cx.url, {});
+        }
+        if (cx."header-info"."headers-raw".typeCode() == NT_HASH) {
+            rv.cx."header-info"."headers-raw" = WebDavHandlerProxy::withFields(
+                rv.cx."header-info"."headers-raw", cx."header-info"."headers-raw", names);
+        }
+        # a query that can't be decoded was left out as a whole
+        if (inlist("query", filtered.withheld)) {
+            return rv;
         }
         # the filter gives the names of the parameters that it removed from the query
         own = (map {$1.lwr(): True}, authenticator.getPlatformCredentialQueryParams()) ?? {};
-        list<string> params = map $1.substr(6), filtered.withheld,
-            $1 =~ /^query:/ && !own{$1.substr(6).lwr()};
+        list<string> params = (map $1.substr(6), filtered.withheld,
+            $1 =~ /^query:/ && !own{$1.substr(6).lwr()}) ?? ();
+        code clean = string sub (string path) {
+            return params ? HttpServer::AbstractStreamRequest::removeQueryParameters(path, params, cx.raw_path) : path;
+        };
+        rv.hdr = WebDavHandlerProxy::withPaths(rv.hdr, hdr, ("path", "method_path"), clean);
+        if (rv.cx.hdr.typeCode() == NT_HASH) {
+            rv.cx.hdr = WebDavHandlerProxy::withPaths(rv.cx.hdr, cx.hdr, ("path", "method_path"), clean);
+        }
+        rv.cx = WebDavHandlerProxy::withPaths(rv.cx, cx, ("orig_path", "raw_path"), clean);
+        if (rv.cx.url.typeCode() == NT_HASH) {
+            rv.cx.url = WebDavHandlerProxy::withPaths(rv.cx.url, cx.url, "path", clean);
+        }
         if (params) {
-            code clean = string sub (string path) {
-                return HttpServer::AbstractStreamRequest::removeQueryParameters(path, params, cx.raw_path);
-            };
-            rv.hdr = withoutParameters(rv.hdr, ("path", "method_path"), clean);
-            if (rv.cx.hdr.typeCode() == NT_HASH) {
-                rv.cx.hdr = withoutParameters(rv.cx.hdr, ("path", "method_path"), clean);
-            }
-            rv.cx = withoutParameters(rv.cx, ("orig_path", "raw_path"), clean);
-            if (rv.cx.url.typeCode() == NT_HASH) {
-                rv.cx.url = withoutParameters(rv.cx.url, "path", clean);
-            }
             # the request line as it was received
             remove rv.cx."header-info"."request-uri";
+        } else if (exists cx."header-info"."request-uri") {
+            rv.cx."header-info"."request-uri" = cx."header-info"."request-uri";
         }
         return rv;
     }
 
-    #! Returns header fields without those with the given names, also in the hash of the fields as received
-    private:internal static hash<auto> withoutNames(hash<auto> hdr, hash<string, bool> names) {
-        hash<auto> rv = map {$1.key: $1.value}, hdr.pairIterator(), !names{$1.key.lwr()};
-        if (rv.headers.typeCode() == NT_HASH) {
-            rv.headers = WebDavHandlerProxy::withoutNames(rv.headers, names);
+    #! Returns filtered header fields with the fields of the request that are missing in them
+    /** Also in the hash of the fields as received; a field with one of the given lower-case names stays missing
+    */
+    private:internal static hash<auto> withFields(*hash<auto> filtered, hash<auto> hdr, hash<string, bool> names) {
+        hash<auto> rv = {};
+        foreach hash<auto> i in (hdr.pairIterator()) {
+            if (filtered.hasKey(i.key)) {
+                rv{i.key} = i.key == "headers" && i.value.typeCode() == NT_HASH
+                    ? WebDavHandlerProxy::withFields(filtered.headers, i.value, names)
+                    : filtered{i.key};
+            } else if (!names{i.key.lwr()}) {
+                rv{i.key} = i.value;
+            }
         }
         return rv;
     }
 
-    #! Returns the hash with the paths of the given keys as the code returns them
-    private:internal static hash<auto> withoutParameters(hash<auto> h, softlist<string> paths, code clean) {
-        map h{$1} = clean(h{$1}), paths, h{$1}.typeCode() == NT_STRING;
+    #! Returns the hash with the paths of the given keys in the request as the code returns them
+    private:internal static hash<auto> withPaths(hash<auto> h, hash<auto> raw, softlist<string> paths, code clean) {
+        map h{$1} = clean(raw{$1}), paths, raw{$1}.typeCode() == NT_STRING;
         return h;
     }
 
