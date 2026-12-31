@@ -23,42 +23,89 @@
 
 public namespace WebDavHandler {
 
-#! What the authentication of a request for the child of a proxy gave
-/** An object, so that the code of a restricted %Program never gets it in a request context
+#! What a proxy keeps in the request context of a request for its child
+/** The changes that the child made to the request before it serves it, which no other code gets, and the proof that the
+    child authenticated the request.  It is an object, so the request filter gives it to no handler that gets its
+    requests filtered; a proxy gives it back to a child that is a proxy of trusted code itself.
 */
-class WebDavProxyAuthentication {
+class WebDavProxyRequest {
     private:internal {
-        #! the child that authenticated the request
+        #! the child that serves the request
         AbstractWebDavHandler child;
 
         #! the path that the child was chosen for
-        string raw_path;
+        string path;
 
-        #! the values of the request context that the authentication of the child set
-        hash<auto> values;
+        #! the changes of the header fields
+        hash<auto> hdr_changes;
+
+        #! the changes of the request context
+        hash<auto> cx_changes;
+
+        #! if the child authenticated the request
+        bool authenticated = False;
 
         #! what is withheld from a child of a restricted %Program; see authenticateRestrictedRequest()
-        *hash<auto> changes;
+        *hash<auto> withheld;
     }
 
-    constructor(AbstractWebDavHandler child, string raw_path, hash<auto> values, *hash<auto> changes) {
+    constructor(AbstractWebDavHandler child, string raw_path) {
         self.child = child;
-        self.raw_path = raw_path;
-        self.values = values;
-        self.changes = changes;
+        path = WebDavProxyRequest::getPath(raw_path);
     }
 
-    #! Returns @ref True if this child authenticated the request for this path
+    #! Returns @ref True if the request is the one of this path for this child
     bool isFor(AbstractWebDavHandler child, string raw_path) {
-        return self.child === child && self.raw_path === raw_path;
+        return self.child === child && path === WebDavProxyRequest::getPath(raw_path);
     }
 
+    #! Records what the child changed in the request that it got
+    addChanges(hash<auto> hdr, hash<auto> new_hdr, hash<auto> cx, hash<auto> new_cx, *softlist<string> ignore) {
+        hdr_changes = WebDavProxyRequest::getChanges(hdr, new_hdr, hdr_changes);
+        cx_changes = WebDavProxyRequest::getChanges(cx - ignore, new_cx - ignore, cx_changes);
+    }
+
+    setAuthenticated(*hash<auto> withheld) {
+        authenticated = True;
+        self.withheld = withheld;
+    }
+
+    bool isAuthenticated() {
+        return authenticated;
+    }
+
+    *hash<auto> getWithheld() {
+        return withheld;
+    }
+
+    #! Returns the values that the child set in the request context
     hash<auto> getValues() {
-        return values;
+        return cx_changes.set ?? {};
     }
 
-    *hash<auto> getChanges() {
-        return changes;
+    #! Returns the header fields with the changes of the child
+    hash<auto> getHeaders(hash<auto> hdr) {
+        return (hdr - hdr_changes.removed) + hdr_changes.set;
+    }
+
+    #! Returns the request context with the changes of the child
+    hash<auto> getContext(hash<auto> cx) {
+        return (cx - cx_changes.removed) + cx_changes.set;
+    }
+
+    #! Returns the path without the query: the request filter can remove parameters of the query
+    private:internal static string getPath(string raw_path) {
+        return (raw_path =~ x/^([^?]*)/)[0] ?? "";
+    }
+
+    #! Returns the changes between two hashes, after earlier changes
+    private:internal static hash<auto> getChanges(hash<auto> before, hash<auto> after, *hash<auto> earlier) {
+        hash<auto> set = map {$1: after{$1}}, keys after, !before.hasKey($1) || after{$1} !== before{$1};
+        list<string> removed = select keys before, !after.hasKey($1);
+        return {
+            "set": ((earlier.set ?? {}) - removed) + set,
+            "removed": (select (earlier.removed ?? ()), !after.hasKey($1)) + removed,
+        };
     }
 }
 
@@ -79,7 +126,12 @@ class WebDavProxyAuthentication {
     A request for a child is authenticated by the authenticator of the proxy, if it has one, and then by that of the
     child, if it has one: both have to accept it.  The child gets the values that its own authenticator sets in the
     request context, such as \c user.  A path that belongs to no child is only authenticated by the proxy.  The
-    \c checkAuth() method of a subclass of the proxy is called after both.
+    \c checkAuth() method of a subclass of the proxy is called after both; it gets no \c user that a child of a
+    restricted %Program set.
+
+    The \c preprocessRequest() method of the child is called when the server calls that of the proxy, before the
+    authentication, and a response that it returns ends the request.  What it changes in the request is for the child
+    only.
 
     @par COPY and MOVE
     A resource can be copied or moved only within the same child; a \c Destination that belongs to another child or to
@@ -89,7 +141,10 @@ class WebDavProxyAuthentication {
     The proxy hands a request on in the same way as the server does.  A child whose class is of a restricted %Program
     gets the request without its credentials, the server's objects and the state of the proxy (see
     @ref httpserverutil_request_credentials).  A credential header field for which a handler can ask with
-    \c setRequestCredentialHeaders() is given to such a child only if the proxy and the child both asked for it.
+    \c setRequestCredentialHeaders() is given to such a child only if the proxy and the child both asked for it.  This
+    is also so while the child checks a request itself.  Only an authenticator of trusted code that such a child has
+    gets the credentials of the request, without the header fields and query parameters that only the authenticator of
+    the proxy declares as its own.
     The body of a request for such a child is read by the server and given to it as a whole.
 */
 public class WebDavHandlerProxy inherits DummyWebDavHandler {
@@ -98,8 +153,18 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
     }
 
     private:internal {
-        #! the key of the request context for the WebDavProxyAuthentication object of the request
-        const AuthenticationKey = "webdav-proxy-authentication";
+        #! the key of the request context for the WebDavProxyRequest object of the request
+        const RequestKey = "webdav-proxy-request";
+
+        #! the keys of the request context that no child changes, as in the HTTP server for a handler
+        const ServerKeys = ("header-info", "id", "listener", "listener-id", "logger", "persistent_session_attempt",
+            "session_token", "sock_key", "socket", "socket-info", "peer", "peer-info", "peer-info-future",
+            "client-cert", "ssl", "handler_name", "uctx");
+
+        #! the keys of the request context that a child of a restricted %Program gets or its authenticator needs
+        const ChildKeys = select (HttpServer::AbstractStreamRequest::ContextKeys
+            + HttpServer::AbstractStreamRequest::ServerContextKeys),
+            !inlist($1, HttpServer::AbstractStreamRequest::HandlerStateKeys);
     }
 
     #! Creates the object with an empty logger and an in-memory property handler
@@ -137,6 +202,25 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
             \WebDavHandlerProxy::getHostedObjectsOf());
     }
 
+    #! Calls the method of the child on the path of the request
+    /** @param listener the listener
+        @param hdr the request headers
+        @param cx the request context
+
+        @return the response of the child, if it ends the request
+
+        @since %WebDavHandler 1.4
+    */
+    *hash<HttpResponseInfo> preprocessRequest(HttpServer::HttpListenerInterface listener, reference<hash<auto>> hdr,
+            reference<hash<auto>> cx) {
+        if (*hash<HttpResponseInfo> rv = DummyWebDavHandler::preprocessRequest(listener, \hdr, \cx)) {
+            return rv;
+        }
+        if (*string name = getChildName(cx.raw_path)) {
+            return preprocessForChild(m_ifaces{name}, listener, hdr, \cx);
+        }
+    }
+
     #! Authenticates the request for the proxy and then for the child on its path
     /** @param listener the listener
         @param hdr the request headers
@@ -157,27 +241,143 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
             return;
         }
         AbstractWebDavHandler child = m_ifaces{name};
-        *hash<auto> changes;
-        hash<auto> child_cx = cx;
-        *hash<HttpResponseInfo> rv;
-        if (child.handlerClassIsRestricted()) {
-            # as in the server: without what the authenticator of the proxy set for the code of the proxy
-            child_cx = withoutOwnValues(before, cx);
-            before = child_cx;
-            rv = child.authenticateRestrictedRequest(listener, hdr, \child_cx, \changes);
-        } else {
-            before = cx;
-            rv = child.authenticateRequest(listener, hdr, \child_cx);
+        # a subclass can have its own preprocessRequest()
+        if (!exists getRequestOf(child, cx)) {
+            if (*hash<HttpResponseInfo> rv = preprocessForChild(child, listener, hdr, \cx)) {
+                return rv;
+            }
         }
-        if (rv) {
+        WebDavProxyRequest request = getRequestOf(child, cx);
+        *hash<auto> withheld;
+        if (child.handlerClassIsRestricted()) {
+            hash<HttpServer::HttpFilteredRequestInfo> given = getRequestForRestricted(child,
+                withoutOwnValues(before, cx), hdr);
+            given.cx = request.getContext(given.cx);
+            given.hdr = request.getHeaders(given.hdr);
+            hash<auto> child_cx = given.cx;
+            if (*hash<HttpResponseInfo> rv = child.authenticateRestrictedRequest(listener, given.hdr, \child_cx,
+                    \withheld)) {
+                return rv;
+            }
+            request.addChanges({}, {}, given.cx, child_cx, ServerKeys);
+        } else {
+            hash<auto> given = request.getContext(cx - RequestKey);
+            hash<auto> child_cx = given;
+            if (*hash<HttpResponseInfo> rv = child.authenticateRequest(listener, request.getHeaders(hdr),
+                    \child_cx)) {
+                return rv;
+            }
+            request.addChanges({}, {}, given, child_cx, ServerKeys);
+            # the user of the request for the server, if the proxy itself has none; never one that restricted code set
+            if (!cx.user.val() && child_cx.user.val()) {
+                cx.user = child_cx.user;
+            }
+        }
+        request.setAuthenticated(withheld);
+    }
+
+    #! Calls preprocessRequest() of the child, and keeps what it changes for the child
+    private:internal *hash<HttpResponseInfo> preprocessForChild(AbstractWebDavHandler child,
+            HttpServer::HttpListenerInterface listener, hash<auto> hdr, reference<hash<auto>> cx) {
+        remove cx{RequestKey};
+        WebDavProxyRequest request(child, cx.raw_path);
+        hash<HttpServer::HttpFilteredRequestInfo> given = <HttpServer::HttpFilteredRequestInfo>{
+            "cx": cx,
+            "hdr": hdr,
+        };
+        list<string> ignore = ServerKeys;
+        if (child.handlerClassIsRestricted()) {
+            given = getRequestForRestricted(child, cx, hdr);
+            given = child.withholdCredentialsForDispatch(given.cx, given.hdr);
+            # it is decided with the path which request it is
+            ignore += "raw_path";
+        }
+        hash<auto> child_hdr = given.hdr;
+        hash<auto> child_cx = given.cx;
+        if (*hash<HttpResponseInfo> rv = child.preprocessRequest(listener, \child_hdr, \child_cx)) {
             return rv;
         }
-        hash<auto> values = map {$1: child_cx{$1}}, keys child_cx, !before.hasKey($1) || child_cx{$1} !== before{$1};
-        # the user of the request for the server, if the proxy itself has none
-        if (values.user.val() && !cx.user.val()) {
-            cx.user = values.user;
+        request.addChanges(given.hdr, child_hdr, given.cx, child_cx, ignore);
+        cx{RequestKey} = request;
+    }
+
+    #! Returns the object with the changes of the child for the request, if there is one
+    private:internal *WebDavProxyRequest getRequestOf(AbstractWebDavHandler child, hash<auto> cx) {
+        auto request = cx{RequestKey};
+        if (request instanceof WebDavProxyRequest && request.isFor(child, cx.raw_path)) {
+            return request;
         }
-        cx{AuthenticationKey} = new WebDavProxyAuthentication(child, cx.raw_path, values, changes);
+    }
+
+    #! Returns the request for a child of a restricted %Program, before the child withholds anything itself
+    /** Without the state of the proxy.  An authenticator of trusted code that the child has needs the credentials of
+        the request; all other code gets the request as the filter of the proxy gives it
+    */
+    private:internal hash<HttpServer::HttpFilteredRequestInfo> getRequestForRestricted(AbstractWebDavHandler child,
+            hash<auto> cx, hash<auto> hdr) {
+        hash<HttpServer::HttpFilteredRequestInfo> filtered = withholdRequestCredentials(cx, hdr);
+        # a deleted authenticator is refused when the child authenticates the request
+        *AbstractAuthenticator authenticator = child.getAuthenticator();
+        if (!authenticator || authenticator instanceof PermissiveAuthenticator
+                || AbstractHttpRequestHandler::objectIsRestricted(authenticator)) {
+            return filtered;
+        }
+        hash<HttpServer::HttpFilteredRequestInfo> rv = filtered;
+        rv.cx += cx{ChildKeys};
+        rv.hdr = hdr;
+        # the path for log messages
+        if (exists filtered.cx.masked_path) {
+            rv.cx.masked_path = filtered.cx.masked_path;
+        }
+        # what only the authenticator of the proxy declares
+        hash<string, bool> own = (map {$1: True}, child.getPlatformDeclaredHeaders()) ?? {};
+        hash<string, bool> names = (map {$1: True}, getPlatformDeclaredHeaders(), !own{$1}) ?? {};
+        if (names) {
+            rv.hdr = withoutNames(rv.hdr, names);
+            foreach string key in ("hdr", "trailers") {
+                if (rv.cx{key}.typeCode() == NT_HASH) {
+                    rv.cx{key} = withoutNames(rv.cx{key}, names);
+                }
+            }
+            if (rv.cx."header-info"."headers-raw".typeCode() == NT_HASH) {
+                rv.cx."header-info"."headers-raw" = withoutNames(rv.cx."header-info"."headers-raw", names);
+            }
+        }
+        # the filter gives the names of the parameters that it removed from the query
+        own = (map {$1.lwr(): True}, authenticator.getPlatformCredentialQueryParams()) ?? {};
+        list<string> params = map $1.substr(6), filtered.withheld,
+            $1 =~ /^query:/ && !own{$1.substr(6).lwr()};
+        if (params) {
+            code clean = string sub (string path) {
+                return HttpServer::AbstractStreamRequest::removeQueryParameters(path, params, cx.raw_path);
+            };
+            rv.hdr = withoutParameters(rv.hdr, ("path", "method_path"), clean);
+            if (rv.cx.hdr.typeCode() == NT_HASH) {
+                rv.cx.hdr = withoutParameters(rv.cx.hdr, ("path", "method_path"), clean);
+            }
+            rv.cx = withoutParameters(rv.cx, ("orig_path", "raw_path"), clean);
+            if (rv.cx.url.typeCode() == NT_HASH) {
+                rv.cx.url = withoutParameters(rv.cx.url, "path", clean);
+            }
+            # the request line as it was received
+            remove rv.cx."header-info"."request-uri";
+        }
+        return rv;
+    }
+
+    #! Returns header fields without those with the given names, also in the hash of the fields as received
+    private:internal static hash<auto> withoutNames(hash<auto> hdr, hash<string, bool> names) {
+        hash<auto> rv = map {$1.key: $1.value}, hdr.pairIterator(), !names{$1.key.lwr()};
+        if (rv.headers.typeCode() == NT_HASH) {
+            rv.headers = WebDavHandlerProxy::withoutNames(rv.headers, names);
+        }
+        return rv;
+    }
+
+    #! Returns the hash with the paths of the given keys as the code returns them
+    private:internal static hash<auto> withoutParameters(hash<auto> h, softlist<string> paths, code clean) {
+        map h{$1} = clean(h{$1}), paths, h{$1}.typeCode() == NT_STRING;
+        return h;
     }
 
     #! Returns the context without the values of the authenticator of the proxy that no other code gets
@@ -202,7 +402,17 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
     private:internal static bool needsAuthentication(AbstractWebDavHandler child) {
         # a deleted authenticator is no value, but not "nothing"
         return exists child.getAuthenticator()
-            || (get_class_name(child) != "WebDavHandlerProxy" && child.overridesRequestAuthentication());
+            || (!WebDavHandlerProxy::isProxyItself(child) && child.overridesRequestAuthentication());
+    }
+
+    #! Returns @ref True if the class of the handler is this one, not a subclass or another one of this name
+    private:internal static bool isProxyItself(AbstractWebDavHandler handler) {
+%ifdef NO_REFLECTION
+        return False;
+%else
+        return Reflection::Class::getClass(handler).isEqual(
+            Reflection::Class::forName("WebDavHandler::WebDavHandlerProxy"));
+%endif
     }
 
     #! Returns @ref False for a request that a child of a restricted %Program serves
@@ -216,15 +426,23 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
         @since %WebDavHandler 1.4
     */
     bool wantsBodyStreaming(hash<auto> cx, hash<auto> hdr) {
-        if (!DummyWebDavHandler::wantsBodyStreaming(cx, hdr)) {
+        return DummyWebDavHandler::wantsBodyStreaming(cx, hdr) && !filtersPath(cx.raw_path);
+    }
+
+    #! Returns @ref True if this proxy, or one below it on the path, filters the request for its child
+    private:internal bool filtersPath(string raw_path) {
+        *string name = getChildName(raw_path);
+        if (!exists name) {
             return False;
         }
-        foreach AbstractWebDavHandler child in (getPathHandlers(cx.raw_path)) {
-            if (filtersRequestsFor(child)) {
-                return False;
-            }
-        }
-        return True;
+        AbstractWebDavHandler child = m_ifaces{name};
+        return filtersRequestsFor(child) || (WebDavHandlerProxy::isTrustedProxy(child)
+            && cast<WebDavHandlerProxy>(child).filtersPath(raw_path));
+    }
+
+    #! Returns @ref True for a proxy whose class is not of a restricted %Program
+    private:internal static bool isTrustedProxy(AbstractWebDavHandler handler) {
+        return handler instanceof WebDavHandlerProxy && !handler.handlerClassIsRestricted();
     }
 
     #! Returns the name of the child that serves a path, if any
@@ -245,7 +463,7 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
         }
         AbstractWebDavHandler child = m_ifaces{name};
         list<AbstractWebDavHandler> rv = (child,);
-        if (child instanceof WebDavHandlerProxy && !child.handlerClassIsRestricted()) {
+        if (WebDavHandlerProxy::isTrustedProxy(child)) {
             rv += cast<WebDavHandlerProxy>(child).getPathHandlers(raw_path);
         }
         return rv;
@@ -256,7 +474,7 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
         list<object> rv = ();
         foreach AbstractWebDavHandler child in (m_ifaces.iterator()) {
             rv += child;
-            if (child instanceof WebDavHandlerProxy && !child.handlerClassIsRestricted()) {
+            if (WebDavHandlerProxy::isTrustedProxy(child)) {
                 rv += cast<WebDavHandlerProxy>(child).getHostedHandlers();
             }
         }
@@ -287,32 +505,39 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
             return response(503, "the request was not executed; send it again on another connection");
         }
         AbstractWebDavHandler child = m_ifaces{name};
+        # the child that authenticated the request serves it, and no other one
+        *WebDavProxyRequest request = getRequestOf(child, cx);
+        if (!(request && request.isAuthenticated()) && needsAuthentication(child)) {
+            return response(500, "the request is refused: it was not authenticated for the collection %y", name);
+        }
+        remove cx{RequestKey};
+        *hash<auto> withheld;
+        hash<auto> values = {};
+        if (request) {
+            withheld = request.getWithheld();
+            values = request.getValues();
+            cx = request.getContext(cx);
+            hdr = request.getHeaders(hdr);
+        }
         if (DestMethods{hdr.method}) {
             *hash<UrlInfo> dest_url = parseURL(hdr.destination);
             if (getChildName(dest_url.path ?? hdr.destination) !== name) {
                 return response(502, "the destination is not in the collection %y of the source", name);
             }
         }
-        # the child that authenticated the request serves it, and no other one
-        auto authentication = remove cx{AuthenticationKey};
-        hash<auto> values = {};
-        *hash<auto> changes;
-        if (authentication instanceof WebDavProxyAuthentication && authentication.isFor(child, cx.raw_path)) {
-            values = authentication.getValues();
-            changes = authentication.getChanges();
-        } else if (needsAuthentication(child)) {
-            return response(500, "the request is refused: it was not authenticated for the collection %y", name);
-        }
-        cx += values;
         if (filtersRequestsFor(child)) {
             # without what the options of the child withhold, then without what those of the proxy withhold; the child
-            # gets what its own authenticator set for it
+            # gets what it set itself
             hash<HttpServer::HttpFilteredRequestInfo> filtered = child.withholdCredentialsForDispatch(cx, hdr,
-                changes);
-            values = filtered.cx{keys values};
+                withheld);
+            hash<auto> child_values = filtered.cx{keys values};
             filtered = withholdRequestCredentials(filtered.cx, filtered.hdr);
-            cx = values + filtered.cx;
+            cx = child_values + filtered.cx;
             hdr = filtered.hdr;
+            # a proxy needs its own object, which the filter removes as any other one
+            if (WebDavHandlerProxy::isTrustedProxy(child) && values.hasKey(RequestKey)) {
+                cx{RequestKey} = values{RequestKey};
+            }
         }
         # Child dispatch must derive its filesystem path and enforce its own
         # lock preconditions before invoking a method.
