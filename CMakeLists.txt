@@ -8,7 +8,7 @@ set (VERSION_PATCH 0)
 
 find_package(Qore 3.0 REQUIRED)
 # Import installed public indexes referenced by XML user-module documentation.
-list(APPEND QORE_DOXYGEN_MODULES HttpClientIo HttpUtil HttpServer HttpServerUtil DataProvider ConnectionProvider Mime Util Logger)
+list(APPEND QORE_DOXYGEN_MODULES HttpClientIo HttpUtil HttpServer HttpServerUtil DataProvider ConnectionProvider Mime Util Logger FileLocationHandler)
 option(QORE_XML_STRICT_DOCS "Fail XML documentation builds on warnings" OFF)
 # writes floats with the module's own fallback (std::to_chars()) also with a Qore library that has
 # q_concat_float_g(), so that CI tests the code used with older libraries (qore#8649)
