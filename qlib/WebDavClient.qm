@@ -31,7 +31,7 @@
 %modern
 
 module WebDavClient {
-    version = "1.3.1";
+    version = "1.4";
     desc = "WebDAV client module";
     author = "David Nichols <david@qore.org>";
     url = "http://qore.org";
@@ -83,12 +83,33 @@ client.mkcol("/newdir/");
 client.del("/test.txt");
     @endcode
 
+    @section webdavclientredirects Redirected Changes
+
+    A redirect with status 303 is the server's answer to a request that changes a resource: its target is requested
+    with \c GET, so what the target answers says nothing about the change.  Redirects with status 301, 302, 307 and 308
+    repeat the request at their target.  If the server answers \c put(), \c del(), \c mkcol(), \c copyResource(),
+    \c moveResource(), \c lock() or \c unlock() with status 303:
+    - the change is not reported as refused because of the status of the target: if the target answers with an error,
+      \c WEBDAV-ERROR (\c WEBDAV-LOCK-ERROR for \c lock()) says that the server got the request.  In the argument,
+      \c request_sent is @ref True, \c status_code is 303, and \c target_status_code is the status of the target;
+      check the state of the resource before the request is made again
+    - \c put() returns @ref False if the target answers with success, as the server did not say that a resource was
+      created; this does not mean that the resource existed before
+    - \c lock() always raises \c WEBDAV-LOCK-ERROR, as there is no answer with a lock token; the server can hold a lock,
+      which ends with its timeout
+    - if the target gives no answer, the error of the connection is raised with \c request_sent set to @ref True
+
     @anchor webdavclientrelnotes
 
     @subpage webdavclientreleasenotes
 */
 
 /** @page webdavclientreleasenotes WebDavClient Release Notes
+
+    @section webdavclient_v1_4 WebDavClient Module Version 1.4
+    - a redirect with status 303 is taken as the server's answer to a request that changes a resource, and the answer of
+      its target is not: errors say that the server got the request, \c lock() raises \c WEBDAV-LOCK-ERROR, and \c put()
+      does not return @ref True because of the status of the target (see @ref webdavclientredirects)
 
     @section webdavclient_v1_3_1 WebDavClient Module Version 1.3.1
     - @ref WebDavClient::WebDavConnection::startPollConnect() "WebDavConnection::startPollConnect()"
@@ -325,7 +346,11 @@ public namespace WebDavClient {
             @param content the file contents
             @param content_type optional content type (default: application/octet-stream)
 
-            @return True if a new resource was created, False if an existing resource was updated
+            @return True if the server says that a new resource was created, otherwise False: an existing resource was
+            updated, or the server answered with a redirect with status 303, which does not say which it was
+
+            @throw WEBDAV-ERROR the server answered the request with a redirect with status 303 whose target gave an
+            error; see @ref webdavclientredirects
         */
         bool put(string path, data content, *string content_type) {
             hash<auto> hdrs = {
@@ -333,31 +358,41 @@ public namespace WebDavClient {
             };
 
             hash<auto> info;
-            send(content, "PUT", resolvePath(path), hdrs, False, \info);
+            sendChange(content, "PUT", resolvePath(path), hdrs, False, \info);
 
-            return info."response-headers".status_code == 201;
+            # the status of the target of a redirect with status 303 is not that of the upload
+            return !isAnsweredByRedirect(info) && info."response-headers".status_code == 201;
         }
 
         #! Deletes a resource
         /** @param path the resource path
+
+            @throw WEBDAV-ERROR the server answered the request with a redirect with status 303 whose target gave an
+            error; see @ref webdavclientredirects
         */
         del(string path) {
             hash<auto> info;
-            send(NOTHING, "DELETE", resolvePath(path), NOTHING, False, \info);
+            sendChange(NOTHING, "DELETE", resolvePath(path), NOTHING, False, \info);
         }
 
         #! Creates a collection (directory)
         /** @param path the collection path
+
+            @throw WEBDAV-ERROR the server answered the request with a redirect with status 303 whose target gave an
+            error; see @ref webdavclientredirects
         */
         mkcol(string path) {
             hash<auto> info;
-            send(NOTHING, "MKCOL", resolvePath(path), NOTHING, False, \info);
+            sendChange(NOTHING, "MKCOL", resolvePath(path), NOTHING, False, \info);
         }
 
         #! Copies a resource
         /** @param src source path
             @param dest destination path
             @param overwrite whether to overwrite existing resources (default: True)
+
+            @throw WEBDAV-ERROR the server answered the request with a redirect with status 303 whose target gave an
+            error; see @ref webdavclientredirects
         */
         copyResource(string src, string dest, bool overwrite = True) {
             string abs_dest = getURL() + resolvePath(dest);
@@ -367,13 +402,16 @@ public namespace WebDavClient {
             };
 
             hash<auto> info;
-            send(NOTHING, "COPY", resolvePath(src), hdrs, False, \info);
+            sendChange(NOTHING, "COPY", resolvePath(src), hdrs, False, \info);
         }
 
         #! Moves a resource
         /** @param src source path
             @param dest destination path
             @param overwrite whether to overwrite existing resources (default: True)
+
+            @throw WEBDAV-ERROR the server answered the request with a redirect with status 303 whose target gave an
+            error; see @ref webdavclientredirects
         */
         moveResource(string src, string dest, bool overwrite = True) {
             string abs_dest = getURL() + resolvePath(dest);
@@ -383,7 +421,7 @@ public namespace WebDavClient {
             };
 
             hash<auto> info;
-            send(NOTHING, "MOVE", resolvePath(src), hdrs, False, \info);
+            sendChange(NOTHING, "MOVE", resolvePath(src), hdrs, False, \info);
         }
 
         #! Locks a resource
@@ -394,6 +432,9 @@ public namespace WebDavClient {
             @param depth "0" or "infinity"
 
             @return lock information including the lock token
+
+            @throw WEBDAV-LOCK-ERROR the server did not lock the resource, or it answered the request with a redirect
+            with status 303, so that it can hold a lock whose token is not known; see @ref webdavclientredirects
         */
         hash<WebDavLockInfo> lock(string path, string scope = "exclusive", *string owner,
                 int timeout = 0, string depth = "infinity") {
@@ -425,7 +466,12 @@ public namespace WebDavClient {
             }
 
             hash<auto> info;
-            hash<auto> resp = send(xml_body, "LOCK", resolvePath(path), hdrs, True, \info);
+            hash<auto> resp = sendChange(xml_body, "LOCK", resolvePath(path), hdrs, True, \info);
+
+            # there is no answer with a lock token, whatever the target of the redirect answers
+            if (isAnsweredByRedirect(info)) {
+                throwAnswered("LOCK", resp.status_code);
+            }
 
             if (resp.status_code != 200 && resp.status_code != 201) {
                 throw "WEBDAV-LOCK-ERROR", sprintf("LOCK failed with status %d", resp.status_code);
@@ -452,6 +498,9 @@ public namespace WebDavClient {
         #! Unlocks a resource
         /** @param path the resource path
             @param token the lock token
+
+            @throw WEBDAV-ERROR the server answered the request with a redirect with status 303 whose target gave an
+            error; see @ref webdavclientredirects
         */
         unlock(string path, string token) {
             hash<auto> hdrs = {
@@ -459,7 +508,7 @@ public namespace WebDavClient {
             };
 
             hash<auto> info;
-            send(NOTHING, "UNLOCK", resolvePath(path), hdrs, False, \info);
+            sendChange(NOTHING, "UNLOCK", resolvePath(path), hdrs, False, \info);
         }
 
         #! Checks if a resource exists
@@ -478,6 +527,69 @@ public namespace WebDavClient {
                 }
                 rethrow;
             }
+        }
+
+        #! Sends a request that changes a resource
+        /** If the server answered the request with a redirect with status 303, an error of the target of the redirect
+            says that the server got the request
+
+            @param body the body of the request, if any
+            @param method the HTTP method
+            @param path the resolved path
+            @param hdrs the headers of the request, if any
+            @param getbody the \c getbody argument of \c send()
+            @param info the information about the request
+
+            @return the response
+        */
+        private hash<auto> sendChange(*data body, string method, string path, *hash<auto> hdrs, bool getbody,
+                reference<hash<auto>> info) {
+            try {
+                return send(body, method, path, hdrs, getbody, \info);
+            } catch (hash<ExceptionInfo> ex) {
+                if (!isAnsweredByRedirect(info)) {
+                    rethrow;
+                }
+                hash<auto> arg = {} + (ex.arg.typeCode() == NT_HASH ? ex.arg : NOTHING);
+                if (arg.status_code.typeCode() == NT_INT) {
+                    throwAnswered(method, arg.status_code);
+                }
+                # no answer from the target
+                rethrow ex.err, sprintf("%s; %s", ex.desc, getAnsweredText(method)), arg + {"request_sent": True};
+            }
+        }
+
+        #! Returns True if a redirect with status 303 was followed: its target is requested with \c GET
+        private static bool isAnsweredByRedirect(*hash<auto> info) {
+            foreach hash<auto> hop in (info.redirects) {
+                if (hop.status_code == 303) {
+                    return True;
+                }
+            }
+            return False;
+        }
+
+        #! Returns the text for an error after a request that the server answered with a redirect with status 303
+        private static string getAnsweredText(string method) {
+            return sprintf("the server answered the %s request with a redirect (HTTP 303), so it got the request and "
+                "can have performed it%s", method,
+                method == "LOCK" ? "; it can hold a lock whose token is not known" : "");
+        }
+
+        #! Raises the error for a request that the server answered with a redirect with status 303
+        /** @param method the HTTP method of the request
+            @param target_status the status of the answer of the target of the redirect
+
+            @throw WEBDAV-ERROR always, or \c WEBDAV-LOCK-ERROR for \c LOCK
+        */
+        private static throwAnswered(string method, int target_status) {
+            throw method == "LOCK" ? "WEBDAV-LOCK-ERROR" : "WEBDAV-ERROR",
+                sprintf("%s; the target of the redirect, which was requested with GET, answered with status %d",
+                    getAnsweredText(method), target_status), {
+                    "status_code": 303,
+                    "target_status_code": target_status,
+                    "request_sent": True,
+                };
         }
 
         #! Resolves a path relative to the base path
