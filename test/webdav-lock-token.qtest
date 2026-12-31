@@ -1,0 +1,178 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# valgrind: skip - it checks what the Qore code of the clients makes of the answer to a lock, which the C++ code does not decide
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires HttpServer
+%requires HttpServerUtil
+%requires Logger
+%requires WebDavClient
+%requires WebDavClientIo
+
+%exec-class WebDavLockTokenTest
+
+#! Answers each request with the given status, Lock-Token header and body
+class LockHandler inherits AbstractHttpRequestHandler {
+    public {
+        int status = 200;
+        #! the value or values of the Lock-Token header, if any
+        auto token;
+        *string body;
+    }
+
+    private {
+        list<string> requests = ();
+        Mutex m();
+    }
+
+    hash<HttpResponseInfo> handleRequest(hash<auto> cx, hash<auto> hdr, *data body) {
+        AutoLock al(m);
+        requests += hdr.method;
+        return makeResponse(status, self.body ?? "", {"Content-Type": "application/xml"}
+            + (exists token ? {"Lock-Token": token} : {}));
+    }
+
+    reset(int status, auto token, *string body) {
+        AutoLock al(m);
+        self.status = status;
+        self.token = token;
+        self.body = body;
+        requests = ();
+    }
+
+    list<string> getRequests() {
+        AutoLock al(m);
+        return requests;
+    }
+}
+
+public class WebDavLockTokenTest inherits QUnit::Test {
+    private {
+        const Token = "urn:uuid:made-up-1";
+        #! the locks of the resource, as a server gives them in the body
+        const Body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery>"
+            "<D:activelock><D:locktoken><D:href>urn:uuid:made-up-2</D:href></D:locktoken></D:activelock>"
+            "</D:lockdiscovery></D:prop>";
+        #! a body without a lock, for status 200: HttpServer sends status 204 if an answer with 200 has no body
+        const NoLockBody = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:prop xmlns:D=\"DAV:\"/>";
+
+        LockHandler handler();
+        HttpServer server;
+        #! the synchronous and the asynchronous client by label
+        hash<string, object> clients;
+    }
+
+    constructor() : Test("webdav-lock-token", "1.0", \ARGV) {
+        addTestCase("the token of the header", \tokenTest());
+        addTestCase("an answer without a token", \noTokenTest());
+        addTestCase("a lock that is refused", \refusedTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        server = new HttpServer(<HttpServerOptionInfo>{"logger": new Logger("test", LoggerLevel::getLevelFatal())});
+        server.setDefaultHandler("locks", handler);
+        map server.addHttpMethod($1), ("LOCK", "UNLOCK");
+        string url = sprintf("http://127.0.0.1:%d", server.addListener(<HttpListenerOptionInfo>{
+            "node": "127.0.0.1", "service": 0}).port);
+        clients = cast<hash<string, object>>({
+            "sync": new WebDavClient::WebDavClient({"url": url}),
+            "async": new WebDavClientIo::WebDavClientIo({"url": url}),
+        });
+    }
+
+    globalTearDown() {
+        if (clients.async) {
+            clients.async.close();
+        }
+        remove clients;
+        if (server) {
+            server.stop();
+        }
+    }
+
+    # the header gives the token with or without angle brackets, whatever the body has
+    tokenTest() {
+        foreach hash<auto> c in (clients.pairIterator()) {
+            foreach hash<auto> answer in ((
+                {"status": 200, "label": "a body without a lock", "body": NoLockBody},
+                {"status": 200, "label": "another token in the body", "body": Body},
+                {"status": 201, "label": "no body"},
+                {"status": 201, "label": "another token in the body", "body": Body},
+                {"status": 202, "label": "no body"},
+                {"status": 202, "label": "another token in the body", "body": Body},
+                {"status": 204, "label": "no body"},
+            )) {
+                foreach string value in ("<" + Token + ">", Token) {
+                    string label = sprintf("%s, %d, %y, %s", c.key, answer.status, value, answer.label);
+                    handler.reset(answer.status, value, answer.body);
+                    assertEq(Token, c.value.lock("/item").token, label);
+                    assertEq(("LOCK",), handler.getRequests(), label);
+                }
+            }
+        }
+    }
+
+    # a token in the body can be that of another lock, so it is not taken; no request follows
+    noTokenTest() {
+        foreach hash<auto> c in (clients.pairIterator()) {
+            foreach int status in (200, 201, 202, 204) {
+                foreach hash<auto> i in ((
+                    {"label": "no header"},
+                    {"label": "a token in the body only", "body": Body},
+                    {"label": "an empty value", "token": "", "body": Body},
+                    {"label": "an empty token", "token": "<>", "body": Body},
+                    {"label": "blanks", "token": "< >"},
+                    {"label": "an open bracket", "token": "<" + Token},
+                    {"label": "a closed bracket", "token": Token + ">"},
+                    {"label": "two tokens", "token": "<" + Token + ">, <urn:uuid:made-up-3>"},
+                    {"label": "two headers", "token": ("<" + Token + ">", "<urn:uuid:made-up-3>")},
+                )) {
+                    if (status == 204 && i.body) {
+                        # an answer with status 204 has no body
+                        continue;
+                    }
+                    string label = sprintf("%s, %d, %s", c.key, status, i.label);
+                    handler.reset(status, i.token, i.body ?? (status == 200 ? NoLockBody : NOTHING));
+                    hash<ExceptionInfo> ex = getError(c.value, label);
+                    assertEq("WEBDAV-LOCK-ERROR", ex.err, label);
+                    assertRegex(sprintf("with status %d, but without a usable Lock-Token header", status), ex.desc,
+                        label);
+                    assertRegex("it can hold a lock", ex.desc, label);
+                    assertNRegex("made-up", ex.desc, label);
+                    assertEq({"status_code": status, "request_sent": True}, ex.arg, label);
+                    assertEq(("LOCK",), handler.getRequests(), label);
+                }
+            }
+        }
+    }
+
+    # the server says that there is no lock: the error does not say that there can be one
+    refusedTest() {
+        foreach hash<auto> c in (clients.pairIterator()) {
+            foreach int status in (207, 423) {
+                string label = sprintf("%s, %d", c.key, status);
+                handler.reset(status, NOTHING, NOTHING);
+                hash<ExceptionInfo> ex = getError(c.value, label);
+                assertEq(c.key == "sync" && status == 423 ? "HTTP-CLIENT-RECEIVE-ERROR" : "WEBDAV-LOCK-ERROR", ex.err,
+                    label);
+                assertRegex(status.toString(), ex.desc, label);
+                assertNRegex("can hold a lock", ex.desc, label);
+                assertEq(("LOCK",), handler.getRequests(), label);
+            }
+        }
+    }
+
+    private hash<ExceptionInfo> getError(object client, string label) {
+        try {
+            client.lock("/item");
+        } catch (hash<ExceptionInfo> ex) {
+            return ex;
+        }
+        throw "NO-ERROR", label;
+    }
+}
