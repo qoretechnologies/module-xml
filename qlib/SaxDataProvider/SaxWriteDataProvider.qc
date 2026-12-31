@@ -28,6 +28,8 @@ public namespace SaxDataProvider {
 /** Records are accumulated as child elements under a configurable root element.
     Call commit() or finishCreate() to write the XML once. Dropping the provider discards pending records.
     A supplied output stream stays open.
+    The records stay in memory until the provider ends; trusted code can limit them with
+    @ref DataProvider::AbstractDataProcessor::setKeepLimit() "setKeepLimit()".
 
     @since %SaxDataProvider 1.11
 */
@@ -173,6 +175,13 @@ public class SaxWriteDataProvider inherits DataProvider::AbstractDataProvider {
     private *hash<auto> createRecordImpl(hash<auto> rec, *hash<auto> create_options) {
         if (finished) {
             throw "SAX-WRITE-ERROR", "writer has already finished";
+        }
+        if (keep_limited) {
+            keepValue("sax-write", rec);
+            on_error cancelKeptRecord();
+            push records, rec;
+            acceptKeptRecord();
+            return rec;
         }
         push records, rec;
         return rec;
