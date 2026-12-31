@@ -32,7 +32,8 @@
 %requires Mime >= 1.9
 
 %requires(reexport) DataProvider
-%requires FileLocationHandler >= 3.12
+# a certificate and a private key of a client that are objects
+%requires FileLocationHandler >= 3.26
 # mask_diagnostic_url()
 %requires Util >= 3.13
 
@@ -44,7 +45,7 @@
 %disable-warning unreferenced-variable
 
 module WSDL {
-    version = "0.5.16";
+    version = "0.5.17";
     desc = "WSDL module providing functionality for SOAP";
     author = "David Nichols <david@qore.org>";
     url = "http://qore.org";
@@ -292,6 +293,10 @@ SoapClient client({"wsdl": ws, "url": url, "message_limits": <SoapMessageLimits>
     schema that is added to an existing object, see the \c "http_headers" option of @ref WSDL::WebService "WebService";
     if the first document is on no server, the credentials are sent only if the client has a URL.
 
+    A certificate and a private key that were given to the constructor of a client in the \c "http_client" option as
+    objects are for the servers that the client permits: that of the URL that it was made with, and its additional
+    origins. No other server gets them; here, a location with \c https is never on the same server as one with \c http.
+
     @par Example
     @code{.py}
 # the WSDL is a file; the token is sent only to partner.example, whatever other servers its schemas name
@@ -534,6 +539,14 @@ if (policy.required) {
 */
 
 /** @page wsdlreleasenotes WSDL Release Notes
+
+    @section wsdl_0_5_17 WSDL v0.5.17
+    - a schema that is added later is requested with the certificate of the HTTP client also if the certificate and
+      the private key were given to the constructor of the client as objects, for the servers that the client permits;
+      a redirection from such a server to another one is refused with \c HTTP-CLIENT-CREDENTIAL-ORIGIN-ERROR
+    - <b>compatibility</b>: a copy of the module that a program loads from a directory of its own raises
+      \c PERMISSION-DENIED if it needs a new HTTP client for a document, as for a schema that is added later; load the
+      module by its name from the module path
 
     @section wsdl_0_5_16 WSDL v0.5.16
     - <b>Security fix</b>: the login of a percent-encoded URL in the path of a location is also masked if its password
@@ -2109,25 +2122,6 @@ class WsdlLoginHelper {
         return newClient(client, config - ("username", "password"), url, event_queue);
     }
 
-    # Returns a sentence for the error of a request with the client, if a certificate could be the reason: one that was
-    # given to the constructor of the client as an object is bound to the client: the handler that makes the request
-    # does not get it, and the client does not tell if it has one
-    static string getCertificateNote(HTTPClient client, string url, hash<ExceptionInfo> ex) {
-        # the server ends the TLS handshake, or answers that it does not accept the request; for HTTP/3, the alert is
-        # only in the description
-        if (url !~ /^https:/i || !(ex.desc =~ /CRYPTO_ERROR: TLS alert/ || (ex.arg.typeCode() == NT_HASH
-                && (inlist(ex.arg.status_code, (400, 401, 403))
-                    || (ex.arg.arg.typeCode() == NT_HASH && ex.arg.arg.hasKey("ssl_alert")))))) {
-            return "";
-        }
-        hash<auto> config = client.getHttpConfig();
-        if (config.ssl_cert_data && config.ssl_key_data) {
-            return "";
-        }
-        return "; if the server needs the certificate of the HTTP client: a certificate and a private key that were "
-            "given to the constructor of the client as objects are not used for documents";
-    }
-
     private static HTTPClient newClient(HTTPClient client, hash<auto> client_config, string url,
             *Queue event_queue) {
         hash<auto!> config = client_config - ("ssl_ca_file", "ssl_ca_path", "ssl_trust_store") + {"url": url};
@@ -2146,9 +2140,41 @@ class WsdlLoginHelper {
                 config.ssl_trust_store = SSLTrustStore::getEmpty();
             }
         }
-        HTTPClient rv(config);
+        HTTPClient rv = newObjectClient(client, config, url) ?? new HTTPClient(config);
         if (event_queue) {
             rv.setEventQueue(event_queue);
+        }
+        return rv;
+    }
+
+    # Returns a new client with the certificate and the private key that were given to the constructor of a client as
+    # objects, or NOTHING if there are none or if the client does not permit them for the server of the URL
+    # The objects stay bound to the origins that the given client permits: the new one is made with these, and not with
+    # the URL, so it refuses any other server, also in a redirection
+    private static *HTTPClient newObjectClient(HTTPClient client, hash<auto> config, string url) {
+        *hash<auto> tls;
+        try {
+            tls = HTTPClient::getOriginTlsCredentials(client);
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err == "PERMISSION-DENIED") {
+                throw ex.err, sprintf("this WSDL module was not loaded from the module path, so it cannot check if the "
+                    "HTTP client has a certificate for the document; load WSDL by its name from the module path: %s",
+                    ex.desc), ex.arg;
+            }
+            rethrow;
+        }
+        if (!tls.origins) {
+            return NOTHING;
+        }
+        list<string> origins = tls.origins;
+        HTTPClient rv(config + {"url": shift origins}, tls.cert, tls.key, origins);
+        try {
+            rv.setURL(url);
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err == "HTTP-CLIENT-CREDENTIAL-ORIGIN-ERROR") {
+                return NOTHING;
+            }
+            rethrow;
         }
         return rv;
     }
@@ -3322,7 +3348,6 @@ list<string> names = WSDLLib::getOriginOptionNames({"ssl_verify_cert": False});
             *reference new_document_location, *reference<hash<string, string>> new_resource_locations) {
         new_document_location = NOTHING;
         new_resource_locations = {};
-        bool given = exists hc;
         if (hc) {
             hc.setURL(url);
         } else {
@@ -3333,8 +3358,7 @@ list<string> names = WSDLLib::getOriginOptionNames({"ssl_verify_cert": False});
             AbstractFileLocationHandler handler = FileLocationHandler::getHttpHandlerForClient(hc);
             resource = handler.getResource("http", path ? path : "/", {"headers": headers});
         } catch (hash<ExceptionInfo> ex) {
-            throw ex.err, sprintf("error loading WSDL from %y: %s%s", WSDLLib::maskUrl(url), ex.desc,
-                given ? WsdlLoginHelper::getCertificateNote(hc, url, ex) : ""), ex.arg;
+            throw ex.err, sprintf("error loading WSDL from %y: %s", WSDLLib::maskUrl(url), ex.desc), ex.arg;
         }
         new_document_location = WsdlFileLocation::documentLocation(resource.info.effective_location ?? url);
         new_resource_locations = WsdlResourceHelper::locations(resource.info, url);
@@ -46264,9 +46288,9 @@ public class XsdSchema inherits WSDL::XsdBase {
         - \c "http_client": HTTPClient object for retrieving XSD imports; a client whose certificate is bound to its
           own origins, such as one from a connection with a client certificate, refuses a document of another origin
           with \c HTTP-CLIENT-CREDENTIAL-ORIGIN-ERROR while the object is created; for a schema that is added later,
-          the document is requested without the certificate.  A certificate and a private key that were given to the
-          constructor of the client as objects are not used for documents, also of its own server; use the
-          \c ssl_cert_data and \c ssl_key_data options of the client for this
+          the document is requested without the certificate.  A document of an origin that the client permits is
+          requested with the certificate, also for a schema that is added later, and a redirection from there to
+          another origin is refused with the same error
         - \c "http_headers": hash of HTTP headers for XSD imports; neither this option nor \c "http_client" is saved
           with the object, and for a schema that is added later, headers with credentials and the credentials of the
           client are sent only to the server of the client's URL, and not if the client was moved to another server
@@ -47711,9 +47735,9 @@ public class WebService inherits WSDL::XsdSchema {
         - \c "http_client": a HTTPClient object for retrieving data from import commands; a client whose certificate
           is bound to its own origins, such as one from a connection with a client certificate, refuses a document of
           another origin with \c HTTP-CLIENT-CREDENTIAL-ORIGIN-ERROR while the object is created; for a schema that is
-          added later, the document is requested without the certificate.  A certificate and a private key that were
-          given to the constructor of the client as objects are not used for documents, also of its own server; use the
-          \c ssl_cert_data and \c ssl_key_data options of the client for this
+          added later, the document is requested without the certificate.  A document of an origin that the client
+          permits is requested with the certificate, also for a schema that is added later, and a redirection from
+          there to another origin is refused with the same error
         - \c "http_headers": a hash of optional HTTP header info to use when retrieving data from import commands;
           headers with credentials are sent only to some servers, see @ref wsdl_document_credentials; a
           header whose name does not show that it carries credentials is sent to all origins, unless the
