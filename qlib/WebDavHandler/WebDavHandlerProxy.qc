@@ -23,6 +23,45 @@
 
 public namespace WebDavHandler {
 
+#! What the authentication of a request for the child of a proxy gave
+/** An object, so that the code of a restricted %Program never gets it in a request context
+*/
+class WebDavProxyAuthentication {
+    private:internal {
+        #! the child that authenticated the request
+        AbstractWebDavHandler child;
+
+        #! the path that the child was chosen for
+        string raw_path;
+
+        #! the values of the request context that the authentication of the child set
+        hash<auto> values;
+
+        #! what is withheld from a child of a restricted %Program; see authenticateRestrictedRequest()
+        *hash<auto> changes;
+    }
+
+    constructor(AbstractWebDavHandler child, string raw_path, hash<auto> values, *hash<auto> changes) {
+        self.child = child;
+        self.raw_path = raw_path;
+        self.values = values;
+        self.changes = changes;
+    }
+
+    #! Returns @ref True if this child authenticated the request for this path
+    bool isFor(AbstractWebDavHandler child, string raw_path) {
+        return self.child === child && self.raw_path === raw_path;
+    }
+
+    hash<auto> getValues() {
+        return values;
+    }
+
+    *hash<auto> getChanges() {
+        return changes;
+    }
+}
+
 #! Routes WebDAV requests to child handlers and provides a virtual root collection
 /** Uses DummyWebDavHandler's concrete defaults for operations not handled by the proxy.
 
@@ -36,6 +75,16 @@ public namespace WebDavHandler {
     WebDavHandlerProxy proxy({"files": files}, "/dav");
     @endcode
 
+    @par Authentication
+    A request for a child is authenticated by the authenticator of the proxy, if it has one, and then by that of the
+    child, if it has one: both have to accept it.  The child gets the values that its own authenticator sets in the
+    request context, such as \c user.  A path that belongs to no child is only authenticated by the proxy.  The
+    \c checkAuth() method of a subclass of the proxy is called after both.
+
+    @par COPY and MOVE
+    A resource can be copied or moved only within the same child; a \c Destination that belongs to another child or to
+    none is refused with status 502.
+
     @par Children of Restricted Programs
     The proxy hands a request on in the same way as the server does.  A child whose class is of a restricted %Program
     gets the request without its credentials, the server's objects and the state of the proxy (see
@@ -46,6 +95,11 @@ public namespace WebDavHandler {
 public class WebDavHandlerProxy inherits DummyWebDavHandler {
     private {
         hash<string, AbstractWebDavHandler> m_ifaces;
+    }
+
+    private:internal {
+        #! the key of the request context for the WebDavProxyAuthentication object of the request
+        const AuthenticationKey = "webdav-proxy-authentication";
     }
 
     #! Creates the object with an empty logger and an in-memory property handler
@@ -81,6 +135,74 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
         m_ifaces = interfaces;
         AbstractHttpRequestHandler::setHostsCode(\WebDavHandlerProxy::checkSessionOwners(),
             \WebDavHandlerProxy::getHostedObjectsOf());
+    }
+
+    #! Authenticates the request for the proxy and then for the child on its path
+    /** @param listener the listener
+        @param hdr the request headers
+        @param cx the request context
+
+        @return the response of a failed authentication; no value if the request can be processed
+
+        @since %WebDavHandler 1.4
+    */
+    *hash<HttpResponseInfo> authenticateRequest(HttpServer::HttpListenerInterface listener, hash<auto> hdr,
+            reference<hash<auto>> cx) {
+        hash<auto> before = cx;
+        if (*hash<HttpResponseInfo> rv = DummyWebDavHandler::authenticateRequest(listener, hdr, \cx)) {
+            return rv;
+        }
+        *string name = getChildName(cx.raw_path);
+        if (!exists name) {
+            return;
+        }
+        AbstractWebDavHandler child = m_ifaces{name};
+        *hash<auto> changes;
+        hash<auto> child_cx = cx;
+        *hash<HttpResponseInfo> rv;
+        if (child.handlerClassIsRestricted()) {
+            # as in the server: without what the authenticator of the proxy set for the code of the proxy
+            child_cx = withoutOwnValues(before, cx);
+            before = child_cx;
+            rv = child.authenticateRestrictedRequest(listener, hdr, \child_cx, \changes);
+        } else {
+            before = cx;
+            rv = child.authenticateRequest(listener, hdr, \child_cx);
+        }
+        if (rv) {
+            return rv;
+        }
+        hash<auto> values = map {$1: child_cx{$1}}, keys child_cx, !before.hasKey($1) || child_cx{$1} !== before{$1};
+        # the user of the request for the server, if the proxy itself has none
+        if (values.user.val() && !cx.user.val()) {
+            cx.user = values.user;
+        }
+        cx{AuthenticationKey} = new WebDavProxyAuthentication(child, cx.raw_path, values, changes);
+    }
+
+    #! Returns the context without the values of the authenticator of the proxy that no other code gets
+    private:internal hash<auto> withoutOwnValues(hash<auto> before, hash<auto> cx) {
+        hash<string, bool> given = map {$1: True}, HttpServer::AbstractStreamRequest::ContextKeys;
+        foreach string key in (keys cx) {
+            if (given{key} || (before.hasKey(key) && cx{key} === before{key})) {
+                continue;
+            }
+            if (before.hasKey(key)) {
+                cx{key} = before{key};
+            } else {
+                remove cx{key};
+            }
+        }
+        return cx;
+    }
+
+    #! Returns @ref True if a request must be authenticated for the child before the child serves it
+    /** A proxy asks this for its own children
+    */
+    private:internal static bool needsAuthentication(AbstractWebDavHandler child) {
+        # a deleted authenticator is no value, but not "nothing"
+        return exists child.getAuthenticator()
+            || (get_class_name(child) != "WebDavHandlerProxy" && child.overridesRequestAuthentication());
     }
 
     #! Returns @ref False for a request that a child of a restricted %Program serves
@@ -165,11 +287,31 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
             return response(503, "the request was not executed; send it again on another connection");
         }
         AbstractWebDavHandler child = m_ifaces{name};
+        if (DestMethods{hdr.method}) {
+            *hash<UrlInfo> dest_url = parseURL(hdr.destination);
+            if (getChildName(dest_url.path ?? hdr.destination) !== name) {
+                return response(502, "the destination is not in the collection %y of the source", name);
+            }
+        }
+        # the child that authenticated the request serves it, and no other one
+        auto authentication = remove cx{AuthenticationKey};
+        hash<auto> values = {};
+        *hash<auto> changes;
+        if (authentication instanceof WebDavProxyAuthentication && authentication.isFor(child, cx.raw_path)) {
+            values = authentication.getValues();
+            changes = authentication.getChanges();
+        } else if (needsAuthentication(child)) {
+            return response(500, "the request is refused: it was not authenticated for the collection %y", name);
+        }
+        cx += values;
         if (filtersRequestsFor(child)) {
-            # without what the options of the child withhold, then without what those of the proxy withhold
-            hash<HttpServer::HttpFilteredRequestInfo> filtered = child.withholdCredentialsForDispatch(cx, hdr);
+            # without what the options of the child withhold, then without what those of the proxy withhold; the child
+            # gets what its own authenticator set for it
+            hash<HttpServer::HttpFilteredRequestInfo> filtered = child.withholdCredentialsForDispatch(cx, hdr,
+                changes);
+            values = filtered.cx{keys values};
             filtered = withholdRequestCredentials(filtered.cx, filtered.hdr);
-            cx = filtered.cx;
+            cx = values + filtered.cx;
             hdr = filtered.hdr;
         }
         # Child dispatch must derive its filesystem path and enforce its own
