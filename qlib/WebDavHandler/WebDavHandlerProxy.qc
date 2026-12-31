@@ -341,7 +341,8 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
             rv.cx."header-info"."headers-raw" = WebDavHandlerProxy::withFields(
                 rv.cx."header-info"."headers-raw", cx."header-info"."headers-raw", names);
         }
-        # a query that can't be decoded was left out as a whole
+        # a query that can't be decoded was left out as a whole, here or in a header field with a URI ("Referer",
+        # "Destination" or "Content-Location"); the paths then stay as the filter gives them
         if (inlist("query", filtered.withheld)) {
             return rv;
         }
