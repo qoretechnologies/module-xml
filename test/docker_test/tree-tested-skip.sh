@@ -19,11 +19,11 @@ case "${QORE_TREE_TESTED_IN:-}" in
         echo "this tree already passed in pipeline ${QORE_TREE_TESTED_IN} (commit ${QORE_TREE_TESTED_SHA:-?}):"
         echo "  ${tested_url}"
         echo "nothing to do"
-        if [ -n "${GITHUB_ACCESS_TOKEN:-}" ]; then
+        if [ -n "${GITHUB_ACCESS_TOKEN:-}" ] && [ -n "${STATUS_CONTEXT:-}" ]; then
             set +x
             curl -s --max-time 30 "https://api.github.com/repos/qoretechnologies/${REPO_NAME}/statuses/${CI_COMMIT_SHA}" \
                 -X POST --oauth2-bearer "${GITHUB_ACCESS_TOKEN}" -H "Content-Type: application/json" \
-                -d "{\"state\": \"success\", \"context\": \"${STATUS_CONTEXT:-${REPO_NAME}}\", \"description\": \"tree tested in pipeline ${QORE_TREE_TESTED_IN}\", \"target_url\": \"${tested_url}\"}" \
+                -d "{\"state\": \"success\", \"context\": \"${STATUS_CONTEXT}\", \"description\": \"tree tested in pipeline ${QORE_TREE_TESTED_IN}\", \"target_url\": \"${tested_url}\"}" \
                 > /dev/null || true
         fi
         # tells the job's after_script (.report in .gitlab/ci/module-xml.yml) that the status is posted

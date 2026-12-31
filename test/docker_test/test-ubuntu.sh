@@ -78,6 +78,12 @@ cmake .. -DCMAKE_BUILD_TYPE=Debug -DCMAKE_INSTALL_PREFIX=${INSTALL_PREFIX}
 make -j${MAKE_JOBS}
 make install
 
+if [ "${MODE}" = "qtest" ]; then
+    # build documentation (one job per pipeline)
+    echo && echo "-- building docs --"
+    make -j${MAKE_JOBS} docs
+fi
+
 # Verify that source-owned provider presentation catalogs match this checkout.
 ${MODULE_SRC_DIR}/test/docker_test/check-i18n.sh
 
