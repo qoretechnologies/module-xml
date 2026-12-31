@@ -539,6 +539,8 @@ public class WebCrawler {
     #! Internal: reports a sitemap that was not read, once
     /** @param main_url the first sitemap; if the caller has not named it, a site without one (status 404 or 410) is not
         an error
+        @param url the sitemap URL that failed to load
+        @param ex the exception raised while reading that sitemap
     */
     private reportSitemapError(string main_url, string url, hash<ExceptionInfo> ex) {
         if (!error_callback || ex.err == "WEBCRAWLER-CANCELED"
