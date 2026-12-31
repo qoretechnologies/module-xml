@@ -172,7 +172,7 @@ list<hash<auto>> blocks = (
 list<hash<auto>> chunks = TextChunker::chunkBlocks(blocks, {
     "target_tokens": 512,
     "overlap_tokens": 50,
-    "token_counter": code<int(string)> sub (string t) {
+    "token_counter": int sub (string t) {
         return real_tokenizer.countTokens(t);
     },
 });

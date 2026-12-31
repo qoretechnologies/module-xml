@@ -300,10 +300,11 @@ public class WebDavClientIo {
         @param content the file contents
         @param content_type optional content type (default: \c application/octet-stream)
 
-        @return @ref True if a new resource was created, @ref False if an existing resource was
-        updated
+        @return @ref True if the server says that a new resource was created, otherwise @ref False, as an existing
+        resource was updated or the server answered with a redirect with status 303, which does not say which it was
 
-        @throw WEBDAV-ERROR if the server returns a non-2xx status
+        @throw WEBDAV-ERROR if the server returns a non-2xx status, or if it answered the request with a redirect with
+        status 303 whose target did; see @ref webdavclientioredirects
     */
     bool put(string path, data content, *string content_type) {
         hash<auto> hdrs = default_headers + {
@@ -311,20 +312,28 @@ public class WebDavClientIo {
         };
         hash<auto> resp = mgr.request(base_url, "PUT", resolvePath(path), hdrs, content, io_timeout);
         if (resp.status_code < 200 || resp.status_code >= 300) {
+            if (isAnsweredByRedirect(resp)) {
+                throwAnswered("PUT", resp.status_code);
+            }
             throw "WEBDAV-ERROR", sprintf("PUT failed with status %d", resp.status_code);
         }
-        return resp.status_code == 201;
+        # the status of the target of a redirect with status 303 is not that of the upload
+        return !isAnsweredByRedirect(resp) && resp.status_code == 201;
     }
 
     #! Deletes a resource
     /** @param path the resource path
 
-        @throw WEBDAV-ERROR if the server returns a non-2xx status
+        @throw WEBDAV-ERROR if the server returns a non-2xx status, or if it answered the request with a redirect with
+        status 303 whose target did; see @ref webdavclientioredirects
     */
     del(string path) {
         hash<auto> resp = mgr.request(base_url, "DELETE", resolvePath(path), default_headers,
             NOTHING, io_timeout);
         if (resp.status_code < 200 || resp.status_code >= 300) {
+            if (isAnsweredByRedirect(resp)) {
+                throwAnswered("DELETE", resp.status_code);
+            }
             throw "WEBDAV-ERROR", sprintf("DELETE failed with status %d", resp.status_code);
         }
     }
@@ -332,12 +341,16 @@ public class WebDavClientIo {
     #! Creates a collection (directory)
     /** @param path the collection path
 
-        @throw WEBDAV-ERROR if the server returns a non-2xx status
+        @throw WEBDAV-ERROR if the server returns a non-2xx status, or if it answered the request with a redirect with
+        status 303 whose target did; see @ref webdavclientioredirects
     */
     mkcol(string path) {
         hash<auto> resp = mgr.request(base_url, "MKCOL", resolvePath(path), default_headers,
             NOTHING, io_timeout);
         if (resp.status_code < 200 || resp.status_code >= 300) {
+            if (isAnsweredByRedirect(resp)) {
+                throwAnswered("MKCOL", resp.status_code);
+            }
             throw "WEBDAV-ERROR", sprintf("MKCOL failed with status %d", resp.status_code);
         }
     }
@@ -347,7 +360,8 @@ public class WebDavClientIo {
         @param dest destination path
         @param overwrite whether to overwrite existing resources (default: @ref True)
 
-        @throw WEBDAV-ERROR if the server returns a non-2xx status
+        @throw WEBDAV-ERROR if the server returns a non-2xx status, or if it answered the request with a redirect with
+        status 303 whose target did; see @ref webdavclientioredirects
     */
     copyResource(string src, string dest, bool overwrite = True) {
         string abs_dest = base_url + resolvePath(dest);
@@ -357,6 +371,9 @@ public class WebDavClientIo {
         };
         hash<auto> resp = mgr.request(base_url, "COPY", resolvePath(src), hdrs, NOTHING, io_timeout);
         if (resp.status_code < 200 || resp.status_code >= 300) {
+            if (isAnsweredByRedirect(resp)) {
+                throwAnswered("COPY", resp.status_code);
+            }
             throw "WEBDAV-ERROR", sprintf("COPY failed with status %d", resp.status_code);
         }
     }
@@ -366,7 +383,8 @@ public class WebDavClientIo {
         @param dest destination path
         @param overwrite whether to overwrite existing resources (default: @ref True)
 
-        @throw WEBDAV-ERROR if the server returns a non-2xx status
+        @throw WEBDAV-ERROR if the server returns a non-2xx status, or if it answered the request with a redirect with
+        status 303 whose target did; see @ref webdavclientioredirects
     */
     moveResource(string src, string dest, bool overwrite = True) {
         string abs_dest = base_url + resolvePath(dest);
@@ -376,6 +394,9 @@ public class WebDavClientIo {
         };
         hash<auto> resp = mgr.request(base_url, "MOVE", resolvePath(src), hdrs, NOTHING, io_timeout);
         if (resp.status_code < 200 || resp.status_code >= 300) {
+            if (isAnsweredByRedirect(resp)) {
+                throwAnswered("MOVE", resp.status_code);
+            }
             throw "WEBDAV-ERROR", sprintf("MOVE failed with status %d", resp.status_code);
         }
     }
@@ -388,6 +409,10 @@ public class WebDavClientIo {
         @param depth \c "0" or \c "infinity"
 
         @return lock information including the lock token
+
+        @throw WEBDAV-LOCK-ERROR the server did not lock the resource, or it can hold a lock whose token is not known:
+        it answered with success, but without a \c Lock-Token header with one token, or with a redirect with status
+        303 (see @ref webdavclientioredirects); \c request_sent is @ref True in the argument then
     */
     hash<WebDavClient::WebDavLockInfo> lock(string path, string scope = "exclusive", *string owner,
             int timeout = 0, string depth = "infinity") {
@@ -418,19 +443,17 @@ public class WebDavClientIo {
         hash<auto> resp = mgr.request(base_url, "LOCK", resolvePath(path), hdrs, xml_body,
             io_timeout);
 
-        if (resp.status_code != 200 && resp.status_code != 201) {
+        # there is no answer with a lock token, whatever the target of the redirect answers
+        if (isAnsweredByRedirect(resp)) {
+            throwAnswered("LOCK", resp.status_code);
+        }
+
+        if (resp.status_code < 200 || resp.status_code >= 300 || resp.status_code == 207) {
             throw "WEBDAV-LOCK-ERROR", sprintf("LOCK failed with status %d", resp.status_code);
         }
 
-        # Parse lock token from response
-        *string lock_token = resp.headers."lock-token" ?? resp.headers."Lock-Token";
-        if (lock_token) {
-            lock_token =~ s/^<//;
-            lock_token =~ s/>$//;
-        }
-
         return <WebDavClient::WebDavLockInfo>{
-            "token": lock_token,
+            "token": getLockToken(resp.status_code, resp.headers."lock-token"),
             "scope": scope,
             "type": "write",
             "depth": depth,
@@ -443,7 +466,8 @@ public class WebDavClientIo {
     /** @param path the resource path
         @param token the lock token
 
-        @throw WEBDAV-ERROR if the server returns a non-2xx status
+        @throw WEBDAV-ERROR if the server returns a non-2xx status, or if it answered the request with a redirect with
+        status 303 whose target did; see @ref webdavclientioredirects
     */
     unlock(string path, string token) {
         hash<auto> hdrs = default_headers + {
@@ -452,6 +476,9 @@ public class WebDavClientIo {
         hash<auto> resp = mgr.request(base_url, "UNLOCK", resolvePath(path), hdrs, NOTHING,
             io_timeout);
         if (resp.status_code < 200 || resp.status_code >= 300) {
+            if (isAnsweredByRedirect(resp)) {
+                throwAnswered("UNLOCK", resp.status_code);
+            }
             throw "WEBDAV-ERROR", sprintf("UNLOCK failed with status %d", resp.status_code);
         }
     }
@@ -471,6 +498,63 @@ public class WebDavClientIo {
             throw "WEBDAV-ERROR", sprintf("HEAD failed with status %d", resp.status_code);
         }
         return True;
+    }
+
+    #! Returns @ref True if a redirect with status 303 was followed: its target is requested with \c GET
+    private static bool isAnsweredByRedirect(hash<auto> resp) {
+        foreach hash<auto> hop in (resp.redirects) {
+            if (hop.status_code == 303) {
+                return True;
+            }
+        }
+        return False;
+    }
+
+    #! Returns the text for an error after a request that the server answered with a redirect with status 303
+    private static string getAnsweredText(string method) {
+        return sprintf("the server answered the %s request with a redirect (HTTP 303), so it got the request and "
+            "can have performed it%s", method,
+            method == "LOCK" ? "; it can hold a lock whose token is not known" : "");
+    }
+
+    #! Raises the error for a request that the server answered with a redirect with status 303
+    /** @param method the HTTP method of the request
+        @param target_status the status of the answer of the target of the redirect
+
+        @throw WEBDAV-ERROR always, or \c WEBDAV-LOCK-ERROR for \c LOCK
+    */
+    private static throwAnswered(string method, int target_status) {
+        throw method == "LOCK" ? "WEBDAV-LOCK-ERROR" : "WEBDAV-ERROR",
+            sprintf("%s; the target of the redirect, which was requested with GET, answered with status %d",
+                getAnsweredText(method), target_status), {
+                "status_code": 303,
+                "target_status_code": target_status,
+                "request_sent": True,
+            };
+    }
+
+    #! Returns the lock token of a successful answer to \c LOCK
+    /** Only the \c Lock-Token header gives the token of the new lock (RFC 4918 section 9.10.1): the body lists the
+        locks of the resource, which can be those of others
+
+        @param status the status of the answer
+        @param header the value of the \c Lock-Token header, if any
+
+        @return the token without angle brackets
+
+        @throw WEBDAV-LOCK-ERROR the header is missing or gives no single token
+    */
+    private static string getLockToken(int status, auto header) {
+        if (header.typeCode() == NT_STRING
+            && (*list<*string> m = (header =~ x/^\s*(<?)([^<>\s]+)(>?)\s*$/)) && m[0].size() == m[2].size()) {
+            return m[1];
+        }
+        # the value is not given, as it can have the token of a lock
+        throw "WEBDAV-LOCK-ERROR", sprintf("the server answered the LOCK request with status %d, but without a usable "
+            "Lock-Token header; it can hold a lock whose token is not known", status), {
+                "status_code": status,
+                "request_sent": True,
+            };
     }
 
     #! Resolves a path relative to the base path

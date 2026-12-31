@@ -1,0 +1,255 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# valgrind: skip - it checks what the Qore code of the clients makes of a redirected change, which the C++ code does not decide
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires QUnit
+%requires HttpServer
+%requires HttpServerUtil
+%requires Logger
+%requires WebDavClient
+%requires WebDavClientIo
+
+%exec-class WebDavRedirectedChangesTest
+
+#! Answers the requests by path: a redirect, or a status
+class ChangeHandler inherits AbstractHttpRequestHandler {
+    public {
+        #! the answers by path: {"status": ..., "location": ..., "body": ...}
+        hash<string, hash<auto>> answers = {};
+    }
+
+    private {
+        list<string> requests = ();
+        Mutex m();
+    }
+
+    hash<HttpResponseInfo> handleRequest(hash<auto> cx, hash<auto> hdr, *data body) {
+        AutoLock al(m);
+        requests += hdr.method + " " + cx.raw_path;
+        hash<auto> answer = answers{cx.raw_path} ?? {"status": 404};
+        # each answer has a lock token, also that of the target of a redirect
+        return makeResponse(answer.status, answer.body ?? "", {"Lock-Token": "<urn:uuid:made-up>"}
+            + (answer.location ? {"Location": answer.location} : {}));
+    }
+
+    #! Sets the answers and forgets the requests
+    reset(hash<string, hash<auto>> answers) {
+        AutoLock al(m);
+        self.answers = answers;
+        requests = ();
+    }
+
+    list<string> getRequests() {
+        AutoLock al(m);
+        return requests;
+    }
+}
+
+public class WebDavRedirectedChangesTest inherits QUnit::Test {
+    private {
+        const Methods = ("PUT", "DELETE", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK");
+
+        ChangeHandler handler();
+        HttpServer server;
+        string url;
+        #! the synchronous and the asynchronous client by label
+        hash<string, object> clients;
+    }
+
+    constructor() : Test("webdav-redirected-changes", "1.0", \ARGV) {
+        addTestCase("a change that is answered with 303, whose target gives an error", \failedTargetTest());
+        addTestCase("a change that is answered with 303, whose target gives success", \successfulTargetTest());
+        addTestCase("a change that a redirect repeats", \repeatedTest());
+        addTestCase("a change that is refused without a redirect", \refusedTest());
+        addTestCase("a chain of redirects", \chainTest());
+        addTestCase("a change that is answered with 303, whose target does not answer", \noAnswerTest());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        server = new HttpServer(<HttpServerOptionInfo>{"logger": new Logger("test", LoggerLevel::getLevelFatal())});
+        server.setDefaultHandler("changes", handler);
+        map server.addHttpMethod($1), Methods;
+        url = sprintf("http://127.0.0.1:%d", server.addListener(<HttpListenerOptionInfo>{
+            "node": "127.0.0.1", "service": 0}).port);
+        clients = cast<hash<string, object>>({
+            "sync": new WebDavClient::WebDavClient({"url": url}),
+            "async": new WebDavClientIo::WebDavClientIo({"url": url}),
+        });
+    }
+
+    globalTearDown() {
+        if (clients.async) {
+            clients.async.close();
+        }
+        remove clients;
+        if (server) {
+            server.stop();
+        }
+    }
+
+    #! Makes the change of the given HTTP method and returns the result of the method, if any
+    private auto change(object client, string method) {
+        switch (method) {
+            case "PUT": return client.put("/item", "text");
+            case "DELETE": client.del("/item"); break;
+            case "MKCOL": client.mkcol("/item"); break;
+            case "COPY": client.copyResource("/item", "/new"); break;
+            case "MOVE": client.moveResource("/item", "/new"); break;
+            case "LOCK": return client.lock("/item");
+            case "UNLOCK": client.unlock("/item", "urn:uuid:made-up"); break;
+            default: throw "TEST-ERROR", method;
+        }
+    }
+
+    #! Makes a change that must fail and returns the exception
+    private hash<ExceptionInfo> getError(object client, string method, string label) {
+        try {
+            change(client, method);
+        } catch (hash<ExceptionInfo> ex) {
+            return ex;
+        }
+        throw "NO-ERROR", label;
+    }
+
+    #! Checks the error of a change that the server answered with 303
+    private checkAnswered(hash<ExceptionInfo> ex, string method, int target_status, string label) {
+        assertEq(method == "LOCK" ? "WEBDAV-LOCK-ERROR" : "WEBDAV-ERROR", ex.err, label);
+        assertEq({"status_code": 303, "target_status_code": target_status, "request_sent": True}, ex.arg, label);
+        assertRegex(sprintf("the server answered the %s request with a redirect \\(HTTP 303\\)", method), ex.desc,
+            label);
+        assertRegex(sprintf("answered with status %d$", target_status), ex.desc, label);
+        assertEq(method == "LOCK", ex.desc =~ /it can hold a lock/ ? True : False, label);
+    }
+
+    # the status of the target is not reported as the answer to the change
+    failedTargetTest() {
+        foreach hash<auto> c in (clients.pairIterator()) {
+            foreach string method in (Methods) {
+                foreach int status in (404, 409, 423, 500) {
+                    string label = sprintf("%s, %s, %d", c.key, method, status);
+                    handler.reset(cast<hash<string, hash<auto>>>({
+                        "/item": {"status": 303, "location": "/target"},
+                        "/target": {"status": status},
+                    }));
+                    checkAnswered(getError(c.value, method, label), method, status, label);
+                    assertEq((method + " /item", "GET /target"), handler.getRequests(), label + ": sent once");
+                }
+            }
+        }
+    }
+
+    # neither the status nor the lock token of the target is taken for the answer to the change
+    successfulTargetTest() {
+        foreach hash<auto> c in (clients.pairIterator()) {
+            foreach string method in (Methods) {
+                foreach int status in (200, 201, 204) {
+                    string label = sprintf("%s, %s, %d", c.key, method, status);
+                    # HttpServer sends an answer with status 200 and without a body with status 204
+                    handler.reset(cast<hash<string, hash<auto>>>({
+                        "/item": {"status": 303, "location": "/target"},
+                        "/target": status == 200 ? {"status": status, "body": "the target"} : {"status": status},
+                    }));
+                    if (method == "LOCK") {
+                        checkAnswered(getError(c.value, method, label), method, status, label);
+                    } else {
+                        assertEq(method == "PUT" ? False : NOTHING, change(c.value, method), label);
+                    }
+                    assertEq((method + " /item", "GET /target"), handler.getRequests(), label);
+                }
+            }
+        }
+    }
+
+    # after any other redirect, the target answers the change itself
+    repeatedTest() {
+        foreach hash<auto> c in (clients.pairIterator()) {
+            foreach string method in (Methods) {
+                foreach int redirect in (301, 302, 307, 308) {
+                    string label = sprintf("%s, %s, %d", c.key, method, redirect);
+                    hash<string, hash<auto>> answers = cast<hash<string, hash<auto>>>({
+                        "/item": {"status": redirect, "location": "/target"},
+                        "/target": {"status": 201},
+                    });
+                    handler.reset(answers);
+                    auto result = change(c.value, method);
+                    if (method == "PUT") {
+                        assertTrue(result, label);
+                    } else if (method == "LOCK") {
+                        assertEq("urn:uuid:made-up", result.token, label);
+                    }
+                    assertEq((method + " /item", method + " /target"), handler.getRequests(), label);
+
+                    answers."/target".status = 404;
+                    handler.reset(answers);
+                    checkRefused(getError(c.value, method, label), c.key, method, label);
+                    assertEq((method + " /item", method + " /target"), handler.getRequests(), label);
+                }
+            }
+        }
+    }
+
+    #! Checks the error of a change that the server refused with status 404
+    private checkRefused(hash<ExceptionInfo> ex, string client, string method, string label) {
+        assertEq(client == "sync" ? "HTTP-CLIENT-RECEIVE-ERROR"
+            : (method == "LOCK" ? "WEBDAV-LOCK-ERROR" : "WEBDAV-ERROR"), ex.err, label);
+        assertRegex("404", ex.desc, label);
+        assertNRegex("redirect \\(HTTP 303\\)", ex.desc, label);
+        assertFalse(ex.arg.typeCode() == NT_HASH && ex.arg.hasKey("request_sent"), label);
+    }
+
+    refusedTest() {
+        foreach hash<auto> c in (clients.pairIterator()) {
+            foreach string method in (Methods) {
+                string label = sprintf("%s, %s", c.key, method);
+                handler.reset(cast<hash<string, hash<auto>>>({"/item": {"status": 404}}));
+                checkRefused(getError(c.value, method, label), c.key, method, label);
+                assertEq((method + " /item",), handler.getRequests(), label);
+            }
+        }
+    }
+
+    # each redirect counts, not only the first or the last one
+    chainTest() {
+        foreach hash<auto> c in (clients.pairIterator()) {
+            foreach string method in (Methods) {
+                string label = sprintf("%s, %s", c.key, method);
+                handler.reset(cast<hash<string, hash<auto>>>({
+                    "/item": {"status": 307, "location": "/moved"},
+                    "/moved": {"status": 303, "location": "/see"},
+                    "/see": {"status": 302, "location": "/target"},
+                    "/target": {"status": 404},
+                }));
+                checkAnswered(getError(c.value, method, label), method, 404, label);
+                assertEq((method + " /item", method + " /moved", "GET /see", "GET /target"), handler.getRequests(),
+                    label);
+            }
+        }
+    }
+
+    # the error of the connection keeps its code; the synchronous client knows the redirect then
+    noAnswerTest() {
+        # the port is bound, but nothing listens there
+        Socket sock();
+        sock.bindINET("127.0.0.1", "0", False, AF_INET);
+        on_exit sock.close();
+        string target = sprintf("http://127.0.0.1:%d/target", sock.getSocketInfo().port);
+        foreach hash<auto> c in (clients.pairIterator()) {
+            foreach string method in (Methods) {
+                string label = sprintf("%s, %s", c.key, method);
+                handler.reset(cast<hash<string, hash<auto>>>({"/item": {"status": 303, "location": target}}));
+                hash<ExceptionInfo> ex = getError(c.value, method, label);
+                assertNRegex("^WEBDAV-", ex.err, label);
+                assertEq((method + " /item",), handler.getRequests(), label);
+                if (c.key == "sync") {
+                    assertTrue(ex.arg.request_sent, label);
+                    assertRegex(sprintf("the server answered the %s request", method), ex.desc, label);
+                }
+            }
+        }
+    }
+}

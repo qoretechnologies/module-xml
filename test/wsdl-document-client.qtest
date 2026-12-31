@@ -34,7 +34,8 @@ class SchemaHandler inherits HttpServer::AbstractHttpRequestHandler {
     }
 
     hash<HttpResponseInfo> handleRequest(hash<auto> cx, hash<auto> hdr, *data body) {
-        requests.push({"path": cx.raw_path} + hdr{"method", "x-vendor-token", "x-app", "authorization"} + {"host": hdr.host});
+        requests.push({"path": cx.raw_path} + hdr{"method", "x-vendor-token", "x-app", "authorization"}
+            + {"host": hdr.host, "cert": exists cx."client-cert"});
         if (cx.raw_path == "/contract.wsdl") {
             return makeResponse(200, contract, {"Content-Type": "text/xml"});
         }
@@ -62,6 +63,70 @@ class SchemaHandler inherits HttpServer::AbstractHttpRequestHandler {
         return rv;
     }
 }
+
+#! restricted code that gets a client
+const LentCode = "
+%requires WSDL
+%try-module reflection
+%define NoReflection
+%endtry
+
+list<string> sub add(HTTPClient client, string source, string ns) {
+    XsdSchema schema('<schema xmlns=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:own\"/>',
+        {'http_client': client});
+    schema.addSchemaString(source);
+    return schema.getElementNames(ns);
+}
+
+string sub get(string how, HTTPClient client) {
+    try {
+        switch (how) {
+            case 'credentials':
+                HTTPClient::getOriginTlsCredentials(client);
+                break;
+            case 'credentials by name':
+                call_static_method('HTTPClient', 'getOriginTlsCredentials', client);
+                break;
+            case 'copy':
+                call_static_method('WSDL::WsdlLoginHelper', 'copyClient', client, client.getURL());
+                break;
+            case 'other':
+                call_static_method('WSDL::WsdlLoginHelper', 'newObjectClient', client, {}, client.getURL());
+                break;
+        }
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err;
+    }
+    return 'no error';
+}
+
+%ifdef NoReflection
+bool sub hasReflection() {
+    return False;
+}
+%else
+bool sub hasReflection() {
+    return True;
+}
+
+string sub reflect(string how, HTTPClient client) {
+    try {
+        XsdSchema schema('<schema xmlns=\"http://www.w3.org/2001/XMLSchema\" targetNamespace=\"urn:own\"/>');
+        Reflection::Class helper = how == 'name'
+            ? Reflection::Class::forName('WSDL::WsdlLoginHelper')
+            : Reflection::Class::getClass(schema).getNamespace().getClass('WsdlLoginHelper');
+        helper.findStaticMethod('copyClient').method.call(client, client.getURL());
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err;
+    }
+    return 'no error';
+}
+%endif
+
+hash<auto> sub getConfig(HTTPClient client) {
+    return client.getHttpConfig();
+}
+";
 
 class WsdlDocumentClientTest inherits QUnit::Test {
     private {
@@ -95,13 +160,16 @@ class WsdlDocumentClientTest inherits QUnit::Test {
         addTestCase("the documents of a local WSDL of a SOAP client", \soapClientLocalTest());
         addTestCase("a client certificate stays with the server of the client", \certificateTest());
         addTestCase("the address of an added schema does not move a SOAP client", \soapClientTest());
-        addTestCase("the error for a document says that a certificate object is not used",
-            \certificateObjectTest());
+        addTestCase("a certificate object is used for the documents of the client's server", \certificateObjectTest());
+        addTestCase("certificate objects go only to the servers that the client permits", \certificateOriginTest());
+        addTestCase("a client that is lent to restricted code", \lentClientTest());
+        addTestCase("a copy of the module that is not in the module path", \ownCopyTest());
         addTestCase("the clients for single documents have the event queue", \eventQueueTest());
         set_return_value(main());
     }
 
-    globalSetUp() {
+    #! each test case has servers of its own, as their connections stay open until they are stopped
+    setUp() {
         server = new HttpServer(<HttpServerOptionInfo>{});
         server.setHandler("test", "/", NOTHING, handler);
         server.setDefaultHandler("test", handler);
@@ -111,8 +179,9 @@ class WsdlDocumentClientTest inherits QUnit::Test {
         }).port, xrange(2);
     }
 
-    globalTearDown() {
+    tearDown() {
         delete server;
+        handler.take();
     }
 
     #! a schema with one type, whose namespace has the given name
@@ -644,44 +713,233 @@ class WsdlDocumentClientTest inherits QUnit::Test {
         set_later.setCertificate(cert);
         set_later.setPrivateKey(key);
         add_to(set_later, newName());
-        # given to the constructor as objects: a request of the client itself is accepted, and that for a document is not
+        # given to the constructor as objects: a request of the client itself is accepted
         HTTPClient client(opts, cert, key, ());
         assertRegex("urn:direct", client.get("/direct.xsd"));
-        # where the answer can come from this: when an object is created and when a schema is added
-        string plain_host = "127.0.0.1:" + server.addListener(<HttpListenerOptionInfo>{"service": 0, "node": "127.0.0.1",
-            "cert": cert, "key": key}).port;
-        const string Note = "given to the constructor of the client as objects are not used for documents";
+        # so are the requests for the documents, also if only one of the two is an object
         hash<auto> data_opts = {"ssl_cert_data": cert.getDER(), "ssl_key_data": key.getDER()};
-        foreach hash<auto> i in (
-            {"url": "https://" + host, "name": "own", "opts": {"http_version": "1.1"}, "objects": True, "note": True},
-            # with HTTP/3, an error of the client does not always say that the server ended the handshake
-            {"url": "https://" + host, "name": "own"},
-            {"url": "https://" + host, "name": "own", "opts": {"http_version": "3.0"}, "objects": True},
-            {"url": "https://" + plain_host, "name": "status400", "note": True},
-            {"url": "https://" + plain_host, "name": "status401", "note": True},
-            {"url": "https://" + plain_host, "name": "status403", "note": True},
-            {"url": "https://" + plain_host, "name": "status404", "note": False},
-            {"url": "https://" + plain_host, "name": "status403", "opts": data_opts, "note": False},
-            {"url": "http://" + first, "name": "status403", "note": False},
-            {"url": "https://127.0.0.1:1", "name": "refused", "note": False},
-        ) {
-            string source = replace(importing("host", i.name), "http://host", i.url);
-            foreach bool added in (False, True) {
-                HTTPClient document_client = i.opts && !i.objects
-                    ? new HTTPClient(opts + {"url": i.url} + i.opts)
-                    : new HTTPClient(opts + {"url": i.url} + i.opts, cert, key, ());
-                *string desc;
-                try {
-                    XsdSchema schema(added ? imported("first") : source, {"http_client": document_client});
+        list<HTTPClient> clients = (
+            client,
+            new HTTPClient(opts + {"http_version": "1.1"}, cert, key),
+            new HTTPClient(opts + {"http_version": "3.0"}, cert, key),
+            new HTTPClient(opts + {"ssl_key_data": data_opts.ssl_key_data}, cert, NOTHING, ()),
+            new HTTPClient(opts + {"ssl_cert_data": data_opts.ssl_cert_data}, NOTHING, key, ()),
+        );
+        foreach HTTPClient own_client in (clients) {
+            int i = $#;
+            foreach bool added in (True, False) {
+                string name = newName();
+                string source = replace(importing(host, name), "http://" + host, "https://" + host);
+                handler.take();
+                XsdSchema schema(added ? imported("own") : source, {"http_client": own_client});
+                if (added) {
                     schema.addSchemaString(source);
-                } catch (hash<ExceptionInfo> ex) {
-                    desc = ex.desc;
                 }
-                string label = sprintf("%s/%s, %y, added: %y", i.url, i.name, i.opts.http_version, added);
-                assertRegex("^error loading WSDL from", desc ?? "no error", label);
-                assertEq(i.note ?? (desc =~ /alert/), (desc ?? "").find(Note) >= 0, label + ": " + desc);
+                string label = sprintf("client %d, added: %y", i, added);
+                assertEq((name,), schema.getElementNames("urn:" + name), label);
+                assertEq(("/" + name + ".xsd",), (map $1.path, handler.take()), label);
             }
         }
+    }
+
+    #! the server of a location gets the certificate objects only if the client permits it
+    private certificateOriginTest() {
+        SSLCertificate cert(ReadOnlyFile::readTextFile(CertFile));
+        SSLPrivateKey key(ReadOnlyFile::readTextFile(KeyFile));
+        # servers that ask for a certificate and also take clients without one
+        (int own_port, int permitted_port, int other_port) = map server.addListener(<HttpListenerOptionInfo>{
+            "service": 0,
+            "node": "127.0.0.1",
+            "cert": cert,
+            "key": key,
+            "get_remote_certs": True,
+        }).port, xrange(3);
+        string own = "https://127.0.0.1:" + own_port;
+        string permitted = "https://127.0.0.1:" + permitted_port;
+        # another port, and another name for the host with the same port
+        string other = "https://127.0.0.1:" + other_port;
+        string other_host = "https://localhost:" + own_port;
+        hash<auto> base = {"ssl_ca_file": CertFile, "ssl_verify_cert": True, "connect_timeout": 20000,
+            "timeout": 20000};
+        hash<auto> opts = base + {"url": own};
+        hash<auto> data = {"ssl_cert_data": cert.getDER(), "ssl_key_data": key.getDER()};
+
+        # loads a document and returns if its server got a certificate
+        code load = bool sub (HTTPClient client, string url, bool added, *string path) {
+            string name = newName();
+            string source = schema("of-" + name, {name: url + (path ?? ("/" + name + ".xsd"))});
+            if (path) {
+                handler.documents{"/target.xsd"} = imported(name);
+            }
+            handler.take();
+            *string before = client.getURL();
+            XsdSchema schema(added ? imported("own") : source, {"http_client": client});
+            if (added) {
+                schema.addSchemaString(source);
+                assertEq(before, client.getURL(), "the client is not moved");
+            }
+            assertEq((name,), schema.getElementNames("urn:" + name), url);
+            hash<auto> request = handler.take().last();
+            # with a path, the request is redirected
+            assertEq(((path ? permitted : url) =~ x/\/\/(.*)$/)[0], request.host, url);
+            return request.cert;
+        };
+
+        on_exit {
+            handler.documents = {};
+            handler.redirects = {};
+        }
+        handler.redirects = {
+            "/to-permitted.xsd": permitted + "/target.xsd",
+            "/to-other.xsd": other + "/target.xsd",
+            "/to-other-host.xsd": other_host + "/target.xsd",
+            "/to-http.xsd": "http://" + first + "/target.xsd",
+        };
+        # with each protocol, and with one of the two in the options
+        foreach hash<auto> i in (
+            {"opts": {}},
+            {"opts": {"http_version": "1.1"}},
+            {"opts": {"http_version": "2.0"}},
+            {"opts": {"http_version": "3.0"}},
+            {"opts": {"ssl_key_data": data.ssl_key_data}, "cert": True},
+            {"opts": {"ssl_cert_data": data.ssl_cert_data}, "key": True},
+        ) {
+            HTTPClient client(opts + i.opts, i.key ? NOTHING : cert, i.cert ? NOTHING : key, (permitted,));
+            bool both = !i.cert && !i.key;
+            foreach bool added in (True, False) {
+                string label = sprintf("%y, added: %y", i.opts.http_version ?? keys i.opts, added);
+                assertTrue(load(client, own, added), label);
+                # what is in the options is only for the server of the client
+                assertEq(both, load(client, permitted, added), label);
+                assertTrue(load(client, own, added, "/to-permitted.xsd"), label);
+                foreach string url in (other, other_host, "http://" + first) {
+                    if (added || !both) {
+                        # with only HTTP/2 or HTTP/3, the server without TLS cannot answer
+                        if (url =~ /^https/ || !inlist(i.opts.http_version, ("2.0", "3.0"))) {
+                            assertFalse(load(client, url, added), label);
+                        }
+                        continue;
+                    }
+                    # the client itself, which has nothing in its options to leave out, refuses it
+                    handler.take();
+                    assertThrows("HTTP-CLIENT-CREDENTIAL-ORIGIN-ERROR", load, (client, url, added), label);
+                    assertEq(0, handler.take().size(), label);
+                }
+                # a redirection to a server that the client does not permit is refused, and nothing is sent there
+                foreach string path in ("/to-other.xsd", "/to-other-host.xsd", "/to-http.xsd") {
+                    handler.take();
+                    assertThrows("HTTP-CLIENT-CREDENTIAL-ORIGIN-ERROR", load, (client, own, added, path),
+                        label + ": " + path);
+                    assertEq((path,), (map $1.path, handler.take()), label);
+                }
+                client.setURL(own);
+            }
+        }
+
+        # a client without a URL permits only its additional origins, and one without them permits nothing
+        assertTrue(load(new HTTPClient(base, cert, key, (own,)), own, True));
+        assertFalse(load(new HTTPClient(base, cert, key, (own,)), other, True));
+        assertFalse(load(new HTTPClient(base, cert, key, ()), own, True));
+        assertFalse(load(new HTTPClient(base, cert, key), own, True));
+        handler.take();
+        assertThrows("HTTP-CLIENT-CREDENTIAL-ORIGIN-ERROR", load, (new HTTPClient(base, cert, key), own, False));
+        assertEq(0, handler.take().size());
+
+        # a client for a server without TLS
+        HTTPClient plain(base + {"url": "http://" + first}, cert, key);
+        assertFalse(load(plain, "http://" + first, True));
+        assertFalse(load(plain, own, True));
+        # a client with only one of the two has no certificate for a server: neither in a request of its own nor in one
+        # for a document
+        foreach string half in ("certificate", "key") {
+            HTTPClient client(opts, half == "certificate" ? cert : NOTHING, half == "key" ? key : NOTHING);
+            handler.take();
+            assertRegex("urn:direct", client.get("/direct.xsd"), half);
+            assertEq((False,), (map $1.cert, handler.take()), half);
+            foreach bool added in (False, True) {
+                assertFalse(load(client, own, added), sprintf("only the %s, added: %y", half, added));
+            }
+        }
+    }
+
+    #! restricted code that a client is lent to: its documents are requested with the certificate, which it cannot get
+    private lentClientTest() {
+        SSLCertificate cert(ReadOnlyFile::readTextFile(CertFile));
+        SSLPrivateKey key(ReadOnlyFile::readTextFile(KeyFile));
+        (int own_port, int other_port) = map server.addListener(<HttpListenerOptionInfo>{
+            "service": 0,
+            "node": "127.0.0.1",
+            "cert": cert,
+            "key": key,
+            "get_remote_certs": True,
+        }).port, xrange(2);
+        HTTPClient client({"url": "https://127.0.0.1:" + own_port, "ssl_ca_file": CertFile,
+            "ssl_verify_cert": True, "connect_timeout": 20000, "timeout": 20000}, cert, key);
+
+        Program p(PO_NEW_STYLE | PO_NO_FILESYSTEM);
+        SandboxManager sm();
+        sm.setFilesystemDefaultPolicy(False);
+        sm.setNetworkDefaultPolicy(False);
+        sm.addNetworkAllowedIPRange("127.0.0.1/32");
+        sm.addNetworkAllowedPort(own_port);
+        sm.addNetworkAllowedPort(other_port);
+        p.setSandboxManager(sm);
+        p.parse(LentCode, "lent client");
+
+        foreach int port in (own_port, other_port) {
+            handler.take();
+            string name = newName();
+            assertEq((name,), p.callFunction("add", client, schema("of-" + name,
+                {name: sprintf("https://127.0.0.1:%d/%s.xsd", port, name)}), "urn:" + name));
+            assertEq((port == own_port,), (map $1.cert, handler.take()));
+        }
+        # neither the objects nor the client that was made for a document can be had
+        foreach string how in ("credentials", "credentials by name") {
+            assertEq("PERMISSION-DENIED", p.callFunction("get", how, client), how);
+        }
+        foreach string how in ("copy", "other") {
+            assertEq("UNKNOWN-CLASS", p.callFunction("get", how, client), how);
+        }
+        Program direct(PO_NEW_STYLE | PO_NO_FILESYSTEM);
+        assertThrows("PARSE-EXCEPTION", "WsdlLoginHelper::copyClient", \direct.parse(), ("%requires WSDL
+HTTPClient sub copy(HTTPClient client) {
+    return WSDL::WsdlLoginHelper::copyClient(client, client.getURL());
+}", "direct call"));
+        if (p.callFunction("hasReflection")) {
+            assertEq("UNKNOWN-CLASS", p.callFunction("reflect", "name", client));
+            assertEq("REFLECTION-ACCESS-ERROR", p.callFunction("reflect", "namespace", client));
+        }
+        hash<auto> config = p.callFunction("getConfig", client);
+        assertEq((), select keys config, $1 =~ /^ssl_(cert|key)/);
+    }
+
+    #! a copy that a program loads from a directory of its own cannot ask a client for its certificate, and says so
+    private ownCopyTest() {
+        TmpDir dir();
+        File f();
+        f.open2(dir.path + "/OwnWsdl.qm", O_CREAT | O_WRONLY);
+        # with a namespace of its own, as the program has that of the module that this test uses
+        string code = ReadOnlyFile::readTextFile(get_script_dir() + "/.." + "/qlib/WSDL.qm");
+        code = regex_subst(code, "^((public )?(module|namespace)) WSDL \\{", "$1 OwnWsdl {", RE_MultiLine | RE_Global);
+        f.write(replace(code, "WSDL::", "OwnWsdl::"));
+        f.close();
+        Program p(PO_NEW_STYLE);
+        p.parse("%prepend-module-path \"" + dir.path + "\"
+%requires OwnWsdl
+
+list<string> sub load(HTTPClient client, string source, *string added) {
+    OwnWsdl::XsdSchema schema(source, {'http_client': client});
+    if (added) {
+        schema.addSchemaString(added);
+    }
+    return schema.getElementNames('urn:doc');
+}
+", "own copy");
+        string source = schema("of-doc", {"doc": "http://" + first + "/doc.xsd"});
+        HTTPClient client({"url": "http://" + first, "ssl_verify_cert": False});
+        assertEq(("doc",), p.callFunction("load", client, source));
+        assertThrows("PERMISSION-DENIED", "load WSDL by its name from the module path: .*getOriginTlsCredentials",
+            \p.callFunction(), ("load", client, imported("own"), source));
     }
 
     private eventQueueTest() {
