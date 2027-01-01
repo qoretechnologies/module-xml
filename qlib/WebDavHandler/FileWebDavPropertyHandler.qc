@@ -26,7 +26,8 @@ public namespace WebDavHandler {
 
 #! A file-based property handler that persists properties to a JSON file
 /** This handler stores WebDAV properties in a JSON file, allowing properties to persist
-    across server restarts. The file is stored in the WebDAV base directory.
+    across server restarts. The file is stored in the WebDAV base directory, but it is no entry of the directory that
+    is served; see @ref isOwnPath().
 */
 public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
     private {
@@ -44,6 +45,9 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
 
         #! Dirty flag to track if cache needs to be saved
         bool dirty = False;
+
+        #! @ref True if the directory of the properties file takes names that differ only in case as the same name
+        *bool ignores_case;
     }
 
     #! Creates the handler with the given properties file path
@@ -195,6 +199,73 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
     #! Forces an immediate save of properties to disk
     sync() {
         save();
+    }
+
+    #! Returns @ref True if the path names the properties file
+    /** The real file is compared, so that a path through a symbolic link and, in a file system that ignores it, one
+        with another case name the properties file too; a file with the same name in another directory does not
+
+        @param path a normalized path in the local file system; the file does not have to exist
+
+        @since %WebDavHandler 1.5
+    */
+    bool isOwnPath(string path) {
+        if (*hash<StatInfo> own = hstat(props_file)) {
+            *hash<StatInfo> info = hstat(path);
+            return info && info.type != "DIRECTORY" && info.dev == own.dev && info.inode == own.inode;
+        }
+        # there is no properties file yet: its name must not be taken
+        string name = basename(path);
+        string own_name = basename(props_file);
+        bool same_name = name == own_name;
+        if (!same_name) {
+            try {
+                if (name.lwr() != own_name.lwr()) {
+                    return False;
+                }
+            } catch (hash<ExceptionInfo> ex) {
+                # a name that is not valid text
+                if (ex.err != "INVALID-ENCODING") {
+                    rethrow;
+                }
+                return False;
+            }
+        }
+        string own_dir = FileWebDavPropertyHandler::getRealDir(props_file);
+        return FileWebDavPropertyHandler::getRealDir(path) == own_dir
+            && (same_name || (ignores_case ?? (ignores_case = ignoresCase(own_dir))));
+    }
+
+    #! Returns @ref True if names that differ only in case are the same name in the directory
+    private bool ignoresCase(string dir) {
+        string name = ".webdav-case-" + make_hex_string(get_random_bytes(10)).lwr();
+        try {
+            File f();
+            f.open2(dir + "/" + name, O_CREAT | O_EXCL | O_WRONLY, 0600);
+            on_exit unlink(dir + "/" + name);
+            return exists hstat(dir + "/" + name.upr());
+        } catch (hash<ExceptionInfo> ex) {
+            # not known: the name is not used
+            return True;
+        }
+    }
+
+    #! Returns the directory of a path with symbolic links resolved; the directory does not have to exist
+    private static string getRealDir(string path) {
+        string dir = dirname(path);
+        string rest;
+        while (!is_dir(dir) && dirname(dir) != dir) {
+            rest = "/" + basename(dir) + rest;
+            dir = dirname(dir);
+        }
+        try {
+            dir = realpath(dir);
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err != "REALPATH-ERROR") {
+                rethrow;
+            }
+        }
+        return normalize_dir(dir + rest);
     }
 
     #! Loads properties from the file

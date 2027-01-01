@@ -116,6 +116,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         for the \c Destination header of \c COPY and \c MOVE.
 
         @throw WEBDAVHANDLER-FORBIDDEN the path resolves outside the root WebDavHandler directory
+        @throw WEBDAVHANDLER-NOT-FOUND the property handler uses the file for itself
         @throw WEBDAVHANDLER-PATH-ERROR the path cannot be used; see @ref decodePath()
     */
     private string getRealPath(string raw_path) {
@@ -128,7 +129,123 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             throw "WEBDAVHANDLER-FORBIDDEN", sprintf("request path %y resolves outside the WebDAV root directory",
                 raw_path);
         }
+        if (isHandlerPath(path)) {
+            throw "WEBDAVHANDLER-NOT-FOUND", sprintf("%y is not available", raw_path);
+        }
         return path;
+    }
+
+    #! Returns the names of the entries of a directory that are served
+    /** Left out are the files that the property handler uses for itself, and names that no response can give, as they
+        are not valid text: the number of these is logged
+
+        @param path a normalized path of a directory in the handler's directory
+
+        @since %WebDavHandler 1.5
+    */
+    private list<string> getEntries(string path) {
+        list<string> rv = ();
+        int unusable = 0;
+        Dir d();
+        d.chdir(path);
+        foreach string name in (d.list()) {
+            if (!FsWebDavHandler::isText(name)) {
+                ++unusable;
+            } else if (!isHandlerPath(path + DirSep + name)) {
+                push rv, name;
+            }
+        }
+        if (unusable) {
+            logError("%y: %d entr%s with a name that is not valid text left out of the list", path, unusable,
+                unusable == 1 ? "y" : "ies");
+        }
+        return rv;
+    }
+
+    #! Returns @ref True if the name can be given in an XML document
+    private static bool isText(string name) {
+        try {
+            return exists make_xml({"name": name});
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err == "INVALID-ENCODING" || ex.err == "MAKE-XML-ERROR") {
+                return False;
+            }
+            rethrow;
+        }
+    }
+
+    #! Returns @ref True if the property handler uses the file, or one below the directory, for itself
+    private bool holdsHandlerPath(string path) {
+        if (isHandlerPath(path)) {
+            return True;
+        }
+        if (is_link(path) || !is_dir(path)) {
+            return False;
+        }
+        Dir d();
+        d.chdir(path);
+        foreach string name in (d.list()) {
+            if (holdsHandlerPath(path + DirSep + name)) {
+                return True;
+            }
+        }
+        return False;
+    }
+
+    #! Returns @ref True if a copy of the source would take the place of a file of the property handler
+    private bool replacesHandlerPath(string src_path, string dest_path) {
+        if (isHandlerPath(src_path)) {
+            return False;
+        }
+        if (isHandlerPath(dest_path)) {
+            return True;
+        }
+        if (is_link(src_path) || !is_dir(src_path)) {
+            return holdsHandlerPath(dest_path);
+        }
+        Dir d();
+        d.chdir(src_path);
+        foreach string name in (d.list()) {
+            if (replacesHandlerPath(src_path + DirSep + name, dest_path + DirSep + name)) {
+                return True;
+            }
+        }
+        return False;
+    }
+
+    #! Removes a file or a directory; files of the property handler stay, with the directories that hold them
+    private removeResource(string path) {
+        if (!holdsHandlerPath(path)) {
+            FsUtil::remove_path(path);
+        } else if (is_dir(path)) {
+            Dir d();
+            d.chdir(path);
+            map removeResource(path + DirSep + $1), d.list();
+        }
+    }
+
+    #! Copies a file or a directory without the files of the property handler
+    /** @param src_path the source
+        @param dest_path the destination: a directory there has files of the property handler only
+    */
+    private copyResource(string src_path, string dest_path) {
+        if (isHandlerPath(src_path)) {
+            return;
+        }
+        if (!is_dir(dest_path) && !holdsHandlerPath(src_path)) {
+            FsUtil::copy_path(src_path, dest_path);
+            return;
+        }
+        bool created = !is_dir(dest_path);
+        if (created && mkdir(dest_path, 0700)) {
+            throw "500", sprintf("cannot create collection %y: %s", dest_path, strerror());
+        }
+        Dir d();
+        d.chdir(src_path);
+        map copyResource(src_path + DirSep + $1, dest_path + DirSep + $1), d.list();
+        if (created) {
+            chmod(dest_path, hstat(src_path).mode);
+        }
     }
 
     #! Returns @ref True if the normalized filesystem path is contained in the root directory
@@ -354,7 +471,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         try {
             return getRealPath(resource);
         } catch (hash<ExceptionInfo> ex) {
-            if (ex.err == "WEBDAVHANDLER-FORBIDDEN") {
+            if (ex.err == "WEBDAVHANDLER-FORBIDDEN" || ex.err == "WEBDAVHANDLER-NOT-FOUND") {
                 return;
             }
             rethrow;
@@ -420,9 +537,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         if (is_dir && depth != "0") {
             string parent = href;
             parent =~ s/\/$//;
-            Dir d();
-            d.chdir(local_path);
-            foreach string name in (d.list()) {
+            foreach string name in (getEntries(local_path)) {
                 string local_name = local_path + DirSep + name;
                 *hash<StatInfo> info = hstat(local_name);
                 if (!info) {
@@ -513,9 +628,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     }
 
     private:internal *string getDirectoryList(string path) {
-        Dir d();
-        d.chdir(path);
-        return (foldl $1 + "\n" + $2, d.list()) ?? "";
+        return (foldl $1 + "\n" + $2, getEntries(path)) ?? "";
     }
 
     #! Handles HTTP GET requests for WebDavHandler resources
@@ -831,7 +944,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             return response(404, "%s: %s", path, strerror());
         }
 
-        FsUtil::remove_path(path);
+        removeResource(path);
         deleteProperties(path);
         return response(204);
     }
@@ -917,7 +1030,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         hash<HttpResponseInfo> ret = doCopyMoveIntern(cx, hdr, body, False);
         # then remove src
         if (ret.code >= 200 && ret.code < 300) {
-            FsUtil::remove_path(src_path);
+            removeResource(src_path);
         }
         return ret;
     }
@@ -1572,20 +1685,24 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
 
         # check Overwrite header
         bool created = !hstat(dest_path);
-        if (!created) {
-            if (hdr.overwrite == "F") {
-                throw "412", "Target does exist and it cannot be overwriten";
-            } else if (hdr.overwrite != "F") {
-                FsUtil::remove_path(dest_path);
-            }
+        if (!created && hdr.overwrite == "F") {
+            throw "412", "Target does exist and it cannot be overwriten";
         }
-        if (depth == "0" && is_dir(src_path)) {
+        bool shallow = depth == "0" && is_dir(src_path);
+        # refused before anything is changed
+        if (!shallow && replacesHandlerPath(src_path, dest_path)) {
+            throw "403", "Cannot replace a file of the property handler";
+        }
+        if (!created) {
+            removeResource(dest_path);
+        }
+        if (shallow) {
             # a shallow copy creates the collection and its properties, but not its members
-            if (mkdir(dest_path)) {
+            if (!is_dir(dest_path) && mkdir(dest_path)) {
                 throw "500", sprintf("cannot create collection %y: %s", dest_path, strerror());
             }
         } else {
-            FsUtil::copy_path(src_path, dest_path);
+            copyResource(src_path, dest_path);
         }
 
         if (copy_props) {
