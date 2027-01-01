@@ -241,6 +241,7 @@ class SoapHandlerTest inherits QUnit::Test {
         addTestCase("issue 2804", \issue2804());
         addTestCase("conversions of messages", \conversionTest());
         addTestCase("conversions that reach a limit", \conversionLimitTest());
+        addTestCase("retained XML that reaches a limit", \retainedXmlLimitTest());
         addTestCase("WSDL address", \wsdlAddressTest());
         addTestCase("issue 2783", \issue2783());
         addTestCase("simpleTest", \simpleTest());
@@ -330,7 +331,7 @@ class SoapHandlerTest inherits QUnit::Test {
         foreach hash<auto> version in (wsdls.pairIterator()) {
             SoapClient sc({"wsdl": version.value, "url": version.key == "12"
                 ? url1 : sprintf("http://%s:%d/CompanyInfoService11", parse_url(url1).host, serverPort)});
-            foreach string err in ("SANDBOX-TIMEOUT", "SANDBOX-MEMORY-LIMIT") {
+            foreach string err in ("SANDBOX-TIMEOUT", "SANDBOX-MEMORY-LIMIT", "STACK-LIMIT-EXCEEDED") {
                 # 1: the request; 2: the response or the declared fault
                 foreach hash<auto> row in (
                     {"conversion": 1, "symbol": "QORE", "calls": 0},
@@ -360,7 +361,7 @@ class SoapHandlerTest inherits QUnit::Test {
                     string fault = sprintf("%y", ex.arg) + info."response-body";
                     assertRegex("SOAP-PROCESSING-ERROR: the message cannot be processed", fault, label);
                     assertRegex(version.key == "12" ? "Receiver" : "Server", fault, label);
-                    assertNRegex(Secret + "|SANDBOX|a terrible error", fault, label);
+                    assertNRegex(Secret + "|SANDBOX|STACK-LIMIT|a terrible error", fault, label);
                 }
             }
             # the next call is answered
@@ -380,6 +381,87 @@ class SoapHandlerTest inherits QUnit::Test {
         SoapClient sc({"wsdl": WsdlUrl1, "url": url1});
         assertThrows("SOAP-SERVER-FAULT-RESPONSE", "SOAP-PROCESSING-ERROR: the message cannot be processed",
             \sc.call(), ("getCompanyInfo", {"body": {"tickerSymbol": strmul("Q", 100000)}}));
+    }
+
+    # the check of a retained XML element in a request or a response reaches the memory limit
+    retainedXmlLimitTest() {
+        const string Uri = "urn:qore:retained-limit";
+        WebService ws('<definitions xmlns="http://schemas.xmlsoap.org/wsdl/" '
+            'xmlns:soap="http://schemas.xmlsoap.org/wsdl/soap12/" xmlns:t="' + Uri + '" targetNamespace="' + Uri + '">'
+            '<types><schema xmlns="http://www.w3.org/2001/XMLSchema" targetNamespace="' + Uri + '">'
+            '<element name="note" type="string"/></schema></types>'
+            '<message name="Note"><part name="body" element="t:note"/></message>'
+            '<portType name="Notes"><operation name="echo"><input message="t:Note"/><output message="t:Note"/>'
+            '</operation></portType><binding name="Soap" type="t:Notes">'
+            '<soap:binding style="document" transport="http://schemas.xmlsoap.org/soap/http"/>'
+            '<operation name="echo"><soap:operation soapAction="urn:echo"/><input><soap:body use="literal"/></input>'
+            '<output><soap:body use="literal"/></output></operation></binding>'
+            '<service name="Notes"><port name="Soap" binding="t:Soap">'
+            '<soap:address location="http://localhost/Notes"/></port></service></definitions>');
+        SimpleSoapHandler handler(new PermissiveAuthenticator());
+        handler.addMethod(ws, ws.getBindingOperation("Soap", "echo"), hash<auto> sub (hash<auto> cx, auto message) {
+            return {"body": message.body.body};
+        }, NOTHING, NOTHING, NOTHING, "Notes", NOTHING, NOTHING, "Soap", NOTHING, True);
+        HttpServer notes();
+        on_exit notes.stop();
+        notes.setDefaultHandler("soap", handler);
+        int port = notes.addListener(<HttpListenerOptionInfo>{"node": "127.0.0.1", "service": 0}).port;
+        SoapClient sc({"wsdl": ws, "url": sprintf("http://127.0.0.1:%d/Notes", port)});
+        hash<auto> h = {
+            "body": new XsdXmlValue(sprintf('<t:note xmlns:t="%s">%s</t:note>', Uri, strmul("note ", 20000))),
+        };
+        code<auto()> call = auto sub () {
+            return sc.callOperation("echo", h, {"binding": "Soap", "xml_values": True});
+        };
+        string expected = call().body.body.getXml();
+
+        # a check in the conversion that reports errors of its own: 1: in the request; 2: in the response
+        hash<string, string> checks = {"1": "initInheritedAttributes", "2": "validateXmlValue"};
+        foreach int conversion in (1, 2) {
+            # the limit grows until the conversion succeeds, so that it is reached in each step of the conversion
+            bool in_check = False;
+            bool success = False;
+            int limit = 0;
+            while (!success && limit < 20000000) {
+                limit += 50000;
+                *hash<ExceptionInfo> reached;
+                handler.conversions = ();
+                handler.run_conversion = auto sub (int i, code<auto()> convert) {
+                    if (i != conversion) {
+                        return convert();
+                    }
+                    Program pgm(PO_NEW_STYLE);
+                    SandboxManager mgr();
+                    mgr.setMemoryLimit(limit);
+                    pgm.setSandboxManager(mgr);
+                    try {
+                        return SandboxManager::callGoverned(convert, pgm);
+                    } catch (hash<ExceptionInfo> ex) {
+                        reached = ex;
+                        rethrow;
+                    }
+                };
+                try {
+                    string xml = call().body.body.getXml();
+                    success = True;
+                    assertEq(expected, xml);
+                    assertNothing(reached);
+                } catch (hash<ExceptionInfo> ex) {
+                    string label = sprintf("conversion %d, %d bytes", conversion, limit);
+                    assertEq("SANDBOX-MEMORY-LIMIT", reached.err, label);
+                    assertEq("SOAP-SERVER-FAULT-RESPONSE", ex.err, label);
+                    string fault = sprintf("%y", ex.arg) + ex.desc;
+                    assertRegex("SOAP-PROCESSING-ERROR: the message cannot be processed", fault, label);
+                    assertRegex("Receiver", fault, label);
+                    assertNRegex("SANDBOX|bytes", fault, label);
+                    if (reached.callstack && (map $1, reached.callstack, $1."function".find(checks{conversion}) >= 0)) {
+                        in_check = True;
+                    }
+                }
+            }
+            assertTrue(success, "a limit that is large enough");
+            assertTrue(in_check, "the limit is reached in " + checks{conversion});
+        }
     }
 
     # the address of the service in the WSDL that the handler returns is a URL of the listener
