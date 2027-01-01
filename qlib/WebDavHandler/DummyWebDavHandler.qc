@@ -31,7 +31,7 @@ public class DummyWebDavHandler inherits AbstractWebDavHandler {
 
     #! Creates the object with the given argument and an in-memory property handler
     /** @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is given as text, not percent-encoded
     */
     constructor(string virtual_relative_path_base) : AbstractWebDavHandler(NOTHING, virtual_relative_path_base) {
     }
@@ -39,7 +39,7 @@ public class DummyWebDavHandler inherits AbstractWebDavHandler {
     #! Creates the object with the given arguments
     /** @param property_handler to handle properties
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is given as text, not percent-encoded
     */
     constructor(AbstractWebDavPropertyHandler property_handler, string virtual_relative_path_base = "/")
              : AbstractWebDavHandler(NOTHING, property_handler, virtual_relative_path_base) {
@@ -49,7 +49,7 @@ public class DummyWebDavHandler inherits AbstractWebDavHandler {
     /** @param logger the logger
         @param property_handler to handle properties
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is given as text, not percent-encoded
     */
     constructor(Logger logger, AbstractWebDavPropertyHandler property_handler =
                 new InMemoryWebDavPropertyHandler(), string virtual_relative_path_base = "/")

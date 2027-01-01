@@ -1,0 +1,327 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+# The methods of a stream run while an XmlReader or an InputStreamSaxIterator reads: they can delete the reader, but not
+# use it, and neither can another thread.
+
+%modern
+
+%requires QUnit
+%requires xml
+
+%exec-class StreamCallsTest
+
+#! gives one part of the data for each read, and calls a closure before
+class HookInputStream inherits InputStream {
+    public {
+        #! the number of streams that exist
+        static int objects = 0;
+
+        *code hook;
+    }
+
+    private {
+        binary data;
+        int pos = 0;
+        int size;
+    }
+
+    constructor(string text, int size = 7) {
+        data = binary(text);
+        self.size = size;
+        ++objects;
+    }
+
+    destructor() {
+        --objects;
+    }
+
+    *binary read(int limit) {
+        if (hook) {
+            hook();
+        }
+        int n = min(limit, size, data.size() - pos);
+        if (n < 1) {
+            return NOTHING;
+        }
+        binary rv = data.substr(pos, n);
+        pos += n;
+        return rv;
+    }
+
+    int peek() {
+        return pos < data.size() ? data[pos] : -1;
+    }
+}
+
+class StreamCallsTest inherits QUnit::Test {
+    private {
+        const Text = "<?xml version=\"1.0\"?><r xmlns:p=\"urn:p\"><x a=\"1\" p:b=\"2\">one</x> "
+            "<y><z/></y><x>two</x></r>";
+
+        const Schema = "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"><xs:element name=\"r\"/></xs:schema>";
+        const Rng = "<element name=\"r\" xmlns=\"http://relaxng.org/ns/structure/1.0\"><text/></element>";
+
+        #! all methods of an XmlReader with arguments for them
+        const ReaderMethods = {
+            "read": (),
+            "readSkipWhitespace": (),
+            "nodeType": (),
+            "nodeTypeName": (),
+            "depth": (),
+            "name": (),
+            "value": (),
+            "hasAttributes": (),
+            "hasValue": (),
+            "isDefault": (),
+            "isEmptyElement": (),
+            "isNamespaceDecl": (),
+            "isValid": (),
+            "toQore": (),
+            "toQoreData": (),
+            "attributeCount": (),
+            "baseUri": (),
+            "encoding": (),
+            "localName": (),
+            "namespaceUri": (),
+            "prefix": (),
+            "xmlLang": (),
+            "xmlVersion": (),
+            "getAttribute": ("a",),
+            "getAttributeOffset": (0,),
+            "getAttributeNs": ("b", "urn:p"),
+            "lookupNamespace": ("p",),
+            "moveToAttribute": ("a",),
+            "moveToAttributeOffset": (0,),
+            "moveToAttributeNs": ("b", "urn:p"),
+            "moveToElement": (),
+            "moveToFirstAttribute": (),
+            "moveToNextAttribute": (),
+            "next": (),
+            "getInnerXml": (),
+            "getOuterXml": (),
+            "relaxNGValidate": (Rng,),
+            "schemaValidate": ("/nonexistent.xsd",),
+            "schemaValidateString": (Schema,),
+        };
+
+        const IteratorMethods = {
+            "next": (),
+            "getValue": (),
+            "valid": (),
+            "reset": (),
+        };
+    }
+
+    constructor() : QUnit::Test("StreamCallsTest", "1.0") {
+        addTestCase("all methods have a row", \methodsTest());
+        addTestCase("the stream is kept", \keptTest());
+        addTestCase("calls of a reader from its stream", \readerCallTest());
+        addTestCase("calls of an iterator from its stream", \iteratorCallTest());
+        addTestCase("the reader is free after an error", \errorTest());
+        addTestCase("the stream belongs to one thread", \threadTest());
+        set_return_value(main());
+    }
+
+    #! no public method of the classes is missing in the lists
+    methodsTest() {
+        list<string> expected = keys ReaderMethods;
+        XmlReader r(Text);
+        assertEq((), (select get_method_list(r), !inlist($1, expected)
+            && !inlist($1, ("constructor", "copy", "destructor"))));
+    }
+
+    #! the reader keeps the stream that no variable holds, and not longer than it lives itself
+    keptTest() {
+        {
+            XmlReader r(new HookInputStream(Text));
+            assertEq(1, HookInputStream::objects);
+            assertTrue(r.read());
+            assertEq({"z": NOTHING}, r.toQore(XPF_NONE).y);
+        }
+        assertEq(0, HookInputStream::objects);
+        {
+            InputStreamSaxIterator i(new HookInputStream(Text), "x");
+            assertEq(1, HookInputStream::objects);
+            assertEq(2, (map $1, i).size());
+        }
+        assertEq(0, HookInputStream::objects);
+
+        # the last reference to the reader is dropped in the middle of a call
+        HookInputStream is(Text);
+        *XmlReader r = new XmlReader(is);
+        is.hook = sub () { remove r; };
+        assertTrue(r.read());
+        assertNothing(r);
+        remove is;
+        assertEq(0, HookInputStream::objects);
+    }
+
+    #! calls all methods of an object and returns those that aren't refused
+    static list<string> getAccepted(object obj, hash<auto> methods) {
+        list<string> rv = ();
+        foreach hash<auto> i in (methods.pairIterator()) {
+            string err = "none";
+            try {
+                call_object_method_args(obj, i.key, i.value);
+            } catch (hash<ExceptionInfo> ex) {
+                err = ex.err;
+            }
+            if (err != "XML-IN-USE-ERROR") {
+                push rv, i.key + ": " + err;
+            }
+        }
+        try {
+            auto x = obj.copy();
+            push rv, "copy: " + x.className();
+        } catch (hash<ExceptionInfo> ex) {
+            # an iterator of a stream has no copy
+            if (ex.err != "XML-IN-USE-ERROR" && ex.err != "INPUTSTREAMSAXITERATOR-COPY-ERROR") {
+                push rv, "copy: " + ex.err;
+            }
+        }
+        return rv;
+    }
+
+    #! runs code in another thread and waits for its end
+    static inThread(code c) {
+        Counter done(1);
+        background sub () {
+            on_exit done.dec();
+            c();
+        }();
+        done.waitForZero();
+    }
+
+    readerCallTest() {
+        list<string> expected = StreamCallsTest::readAll(new XmlReader(Text));
+        foreach bool other in ((False, True)) {
+            HookInputStream is(Text);
+            XmlReader r(is);
+            int calls = 0;
+            list<string> accepted = ();
+            code<nothing()> attempt = nothing sub () { accepted += StreamCallsTest::getAccepted(r, ReaderMethods); };
+            is.hook = sub () {
+                ++calls;
+                if (other) {
+                    StreamCallsTest::inThread(attempt);
+                } else {
+                    attempt();
+                }
+            };
+            # the first call gets the whole document
+            assertEq(expected, StreamCallsTest::readAll(r));
+            assertEq((), accepted);
+            assertGt(1, calls);
+            is.hook = NOTHING;
+            assertFalse(r.read());
+        }
+        # the calls that read more than one node
+        foreach string method in ("toQore", "toQoreData", "getInnerXml", "getOuterXml", "next") {
+            XmlReader whole(Text);
+            HookInputStream is(Text);
+            XmlReader r(is);
+            assertTrue(whole.read() && r.read(), method);
+            int calls = 0;
+            list<string> accepted = ();
+            is.hook = sub () {
+                ++calls;
+                accepted += StreamCallsTest::getAccepted(r, ReaderMethods);
+            };
+            assertEq(call_object_method(whole, method), call_object_method(r, method), method);
+            assertEq((), accepted, method);
+            assertGt(1, calls, method);
+        }
+    }
+
+    #! returns all nodes
+    static list<string> readAll(XmlReader r) {
+        list<string> rv = ();
+        while (r.read()) {
+            push rv, sprintf("%d %s %y %y", r.depth(), r.nodeTypeName(), r.name(), r.value());
+        }
+        return rv;
+    }
+
+    iteratorCallTest() {
+        list<auto> expected = map $1, new SaxIterator(Text, "x");
+        assertEq(2, expected.size());
+        foreach bool other in ((False, True)) {
+            HookInputStream is(Text);
+            InputStreamSaxIterator i(is, "x");
+            int calls = 0;
+            list<string> accepted = ();
+            code<nothing()> attempt = nothing sub () { accepted += StreamCallsTest::getAccepted(i, IteratorMethods); };
+            is.hook = sub () {
+                ++calls;
+                if (other) {
+                    StreamCallsTest::inThread(attempt);
+                } else {
+                    attempt();
+                }
+            };
+            list<auto> l = ();
+            while (i.next()) {
+                assertTrue(i.valid());
+                push l, i.getValue();
+            }
+            assertEq(expected, l);
+            assertGt(1, calls);
+            # the methods that belong to the thread of the iterator say so in another one
+            assertEq(other ? ("getValue", "next", "reset") : (),
+                sort(keys (map {$1.split(":")[0]: True}, accepted)));
+            assertEq((), (select accepted, $1 !~ /ITERATOR-THREAD-ERROR$/));
+        }
+    }
+
+    #! an exception of the stream ends the call, and the reader can be used again
+    errorTest() {
+        HookInputStream is(Text);
+        XmlReader r(is);
+        assertTrue(r.read());
+        is.hook = sub () { throw "MY-ERROR", "no data"; };
+        assertThrows("MY-ERROR", \r.toQore());
+        is.hook = NOTHING;
+        assertEq("r", r.name());
+
+        is = new HookInputStream(Text);
+        InputStreamSaxIterator i(is, "x");
+        is.hook = sub () { throw "MY-ERROR", "no data"; };
+        assertThrows("MY-ERROR", \i.next());
+        assertFalse(i.valid());
+        assertThrows("INVALID-ITERATOR", \i.getValue());
+    }
+
+    threadTest() {
+        HookInputStream is(Text);
+        XmlReader r(is);
+        *hash<ExceptionInfo> ex;
+        StreamCallsTest::inThread(sub () {
+            try {
+                r.read();
+            } catch (hash<ExceptionInfo> ex0) {
+                ex = ex0;
+            }
+        });
+        assertEq("STREAM-THREAD-ERROR", ex.err);
+
+        # the stream is given to the other thread
+        is = new HookInputStream(Text);
+        r = new XmlReader(is);
+        is.unassignThread();
+        list<string> l = ();
+        StreamCallsTest::inThread(sub () {
+            is.reassignThread();
+            l = StreamCallsTest::readAll(r);
+        });
+        assertEq(StreamCallsTest::readAll(new XmlReader(Text)), l);
+
+        # a reader of a string can be used by one thread after another
+        r = new XmlReader(Text);
+        assertTrue(r.read());
+        string name;
+        StreamCallsTest::inThread(sub () { name = r.name(); });
+        assertEq("r", name);
+    }
+}

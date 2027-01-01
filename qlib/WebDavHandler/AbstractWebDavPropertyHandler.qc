@@ -58,6 +58,31 @@ public class AbstractWebDavPropertyHandler {
 
     #! Moves properties from one target URL to another
     abstract move(string src_url, string target_url);
+
+    #! Returns @ref True if the handler uses the file with the given path for itself
+    /** Such a file is no entry of the directory that a WebDAV handler serves: no request can name it, and it is not
+        listed, copied or deleted with the directory that holds it
+
+        @param path a normalized path in the local file system; the file does not have to exist.  Symbolic links in
+        the path can be resolved already, so that files must be compared, not the texts of their paths
+
+        @return this base class method returns @ref False
+
+        @since %WebDavHandler 1.5
+    */
+    bool isOwnPath(string path) {
+        return False;
+    }
+
+    #! Sets the logger for errors of the handler
+    /** A WebDAV handler calls this method with its own logger
+
+        @param logger the logger; this base class method does not use it
+
+        @since %WebDavHandler 1.5
+    */
+    setLogger(Logger logger) {
+    }
 }
 }
 

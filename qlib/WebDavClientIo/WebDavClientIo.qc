@@ -608,6 +608,8 @@ public class WebDavClientIo {
         bool is_collection = props."DAV:resourcetype".hasKey("DAV:collection");
         return <WebDavClient::WebDavResourceInfo>{
             "href": href,
+            # the methods of this client take percent-encoded paths
+            "path": WebDavClient::WebDavClient::getResourcePath(href, True),
             "displayname": props."DAV:displayname",
             "type": is_collection ? "collection" : "file",
             "contenttype": props."DAV:getcontenttype",

@@ -58,7 +58,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     /** @param path the path on the local filesystem for WebDAV file handline
         @param auth the authentication object to use to authenticate connections
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is given as text, not percent-encoded
     */
     constructor(string path, *HttpServer::AbstractAuthenticator auth, string virtual_relative_path_base)
             : AbstractWebDavHandler(auth, virtual_relative_path_base) {
@@ -70,7 +70,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         @param auth the authentication object to use to authenticate connections
         @param property_handler to handle properties
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is given as text, not percent-encoded
     */
     constructor(string path, *HttpServer::AbstractAuthenticator auth, AbstractWebDavPropertyHandler property_handler,
             string virtual_relative_path_base = "/")
@@ -84,7 +84,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         @param logger the logger
         @param property_handler to handle properties
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is given as text, not percent-encoded
     */
     constructor(string path, *HttpServer::AbstractAuthenticator auth, Logger logger,
             AbstractWebDavPropertyHandler property_handler = new InMemoryWebDavPropertyHandler(),
@@ -111,11 +111,12 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     }
 
     #! Converts a request path to a normalized real path on the filesystem in the root WebDavHandler directory
-    /** The request path is resolved against the root directory and the result is required to stay within it: a
-        path that climbs out of the root with \c ".." components or through a symbolic link is rejected.  This is
-        enforced for every method and for the \c Destination header of \c COPY and \c MOVE.
+    /** The request path is decoded, resolved against the root directory, and the result is required to stay within it:
+        a path that leads out of the root through a symbolic link is rejected.  This is enforced for every method and
+        for the \c Destination header of \c COPY and \c MOVE.
 
         @throw WEBDAVHANDLER-FORBIDDEN the path resolves outside the root WebDavHandler directory
+        @throw WEBDAVHANDLER-PATH-ERROR the path cannot be used; see @ref decodePath()
     */
     private string getRealPath(string raw_path) {
         string path = getRelativePath(raw_path);
@@ -128,6 +129,252 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
                 raw_path);
         }
         return path;
+    }
+
+    #! Returns the names of the entries of a directory that are served
+    /** Left out are the entries that no request can name: see @ref isServed(), and symbolic links that lead out of the
+        root directory.  Names that no response can give, as they are not valid text, are left out too: the number of
+        these is logged
+
+        @param path a normalized path of a directory in the handler's directory
+
+        @since %WebDavHandler 1.5
+    */
+    private list<string> getEntries(string path) {
+        list<string> rv = ();
+        int unusable = 0;
+        Dir d();
+        d.chdir(path);
+        foreach string name in (d.list()) {
+            if (!FsWebDavHandler::isText(name)) {
+                ++unusable;
+            } else {
+                string entry = path + DirSep + name;
+                if (isServed(entry) && (!is_link(entry) || pathWithinRoot(entry))) {
+                    push rv, name;
+                }
+            }
+        }
+        if (unusable) {
+            logError("%y: %d entr%s with a name that is not valid text left out of the list", path, unusable,
+                unusable == 1 ? "y" : "ies");
+        }
+        return rv;
+    }
+
+    #! Returns @ref True if a path can name a resource
+    /** This is not the case for the files that the property handler uses for itself, and for a symbolic link that leads
+        nowhere: a file made with its name would be made where the link leads to
+
+        @param path a normalized path in the handler's directory
+
+        @since %WebDavHandler 1.5
+    */
+    private bool isServed(string path) {
+        return AbstractWebDavHandler::isServed(path) && (!is_link(path) || hstat(path));
+    }
+
+    #! Returns @ref True if the name can be given in an XML document
+    private static bool isText(string name) {
+        try {
+            return exists make_xml({"name": name});
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err == "INVALID-ENCODING" || ex.err == "MAKE-XML-ERROR") {
+                return False;
+            }
+            rethrow;
+        }
+    }
+
+    #! Returns @ref True if the path is a symbolic link below the root directory
+    private bool isLink(string path) {
+        # the root directory is served as a directory, also if it is given as a link
+        return path + "/" != basePath && is_link(path);
+    }
+
+    #! Returns @ref True if the source and the destination of a copy are the same or one holds the other
+    /** The entries are compared, not the texts of their paths: a symbolic link in a parent directory, or another case in
+        a file system that ignores it, gives the same entry another path.  A link itself is an entry of its own; as the
+        destination it is replaced and what it leads to stays
+
+        @param src the source, which exists, as returned by @ref getEntryPath()
+        @param dest the destination, also as returned by @ref getEntryPath()
+        @param members if the members of the source are copied: only then a destination below the source is found
+    */
+    private bool overlaps(string src, string dest, bool members) {
+        return isWithin(src, dest)
+            # what a link leads to must not be replaced with the link
+            || isWithin(normalize_dir(realpath(src)), dest)
+            || (members && isWithin(dest, src));
+    }
+
+    #! Returns the path of an entry with the symbolic links in its parent directories resolved
+    /** This path names the entry also when one of the links that the request names is removed or replaced
+
+        @param path the path of the entry, whose parent directory exists
+    */
+    private string getEntryPath(string path) {
+        return path + "/" == basePath
+            ? realBasePath.substr(0, -1)
+            : normalize_dir(realpath(dirname(path)) + "/" + basename(path));
+    }
+
+    #! Returns @ref True if a path is the given entry or below it
+    /** @param path a path without symbolic links in its parent directories; it does not have to exist
+        @param entry the path of the entry, also without links in its parent directories
+    */
+    private bool isWithin(string path, string entry) {
+        if ((path + "/").substr(0, entry.length() + 1) == entry + "/") {
+            return True;
+        }
+        *hash<StatInfo> info = getEntryInfo(entry);
+        if (!info) {
+            return False;
+        }
+        if (!info.inode) {
+            # no file numbers: the paths are compared with the names that the directories list
+            *string listed_path = getListedPath(path);
+            *string listed_entry = getListedPath(entry);
+            # if they cannot be told apart, they must be taken as the same: the destination is removed
+            return !exists listed_path || !exists listed_entry
+                || (listed_path + "/").substr(0, listed_entry.length() + 1) == listed_entry + "/";
+        }
+        while (True) {
+            *hash<StatInfo> h = getEntryInfo(path);
+            if (h && h.dev == info.dev && h.inode == info.inode) {
+                return True;
+            }
+            string parent = dirname(path);
+            if (parent == path) {
+                return False;
+            }
+            path = parent;
+        }
+        return False;
+    }
+
+    #! Returns information on an entry, or @ref nothing if it does not exist; a link is an entry of its own
+    private *hash<StatInfo> getEntryInfo(string path) {
+        return hlstat(path);
+    }
+
+    #! Returns the path of an entry with each name below the root directory as its directory lists it
+    /** In a file system that ignores case, an entry can also be found with a name that its directory does not list
+
+        @param path a path without symbolic links in its parent directories; from the first name on that does not
+        exist, it is returned as it is
+
+        @return the path, or @ref nothing if a name exists that is not listed, also not with another case
+    */
+    private *string getListedPath(string path) {
+        if (path.substr(0, realBasePath.length()) != realBasePath) {
+            return path;
+        }
+        string rv = realBasePath.substr(0, -1);
+        list<string> names = path.substr(realBasePath.length()).split("/");
+        foreach string name in (names) {
+            if (!getEntryInfo(rv + "/" + name)) {
+                return rv + "/" + names[$#..].join("/");
+            }
+            Dir d();
+            d.chdir(rv);
+            list<string> listed = d.list();
+            if (!inlist(name, listed)) {
+                *string other = (select listed, same_ignoring_case($1, name))[0];
+                if (!exists other) {
+                    return;
+                }
+                name = other;
+            }
+            rv += "/" + name;
+        }
+        return rv;
+    }
+
+    #! Returns @ref True if the property handler uses the file, or one below the directory, for itself
+    private bool holdsHandlerPath(string path) {
+        if (isHandlerPath(path)) {
+            return True;
+        }
+        if (isLink(path) || !is_dir(path)) {
+            return False;
+        }
+        Dir d();
+        d.chdir(path);
+        foreach string name in (d.list()) {
+            if (holdsHandlerPath(path + DirSep + name)) {
+                return True;
+            }
+        }
+        return False;
+    }
+
+    #! Returns @ref True if a copy of the source would take the place of a file of the property handler
+    private bool replacesHandlerPath(string src_path, string dest_path) {
+        if (isHandlerPath(src_path)) {
+            return False;
+        }
+        if (isHandlerPath(dest_path)) {
+            return True;
+        }
+        # a link is replaced as a link: nothing in the directory that it leads to is
+        if (isLink(dest_path)) {
+            return False;
+        }
+        if (isLink(src_path) || !is_dir(src_path)) {
+            return holdsHandlerPath(dest_path);
+        }
+        Dir d();
+        d.chdir(src_path);
+        foreach string name in (d.list()) {
+            if (replacesHandlerPath(src_path + DirSep + name, dest_path + DirSep + name)) {
+                return True;
+            }
+        }
+        return False;
+    }
+
+    #! Removes a file, a link or a directory; files of the property handler stay, with the directories that hold them
+    private removeResource(string path) {
+        if (isHandlerPath(path)) {
+            return;
+        }
+        if (isLink(path)) {
+            # what it leads to stays
+            FsUtil::remove_file(path);
+        } else if (!holdsHandlerPath(path)) {
+            FsUtil::remove_path(path);
+        } else if (is_dir(path)) {
+            Dir d();
+            d.chdir(path);
+            map removeResource(path + DirSep + $1), d.list();
+        }
+    }
+
+    #! Copies a file or a directory without the files of the property handler
+    /** A symbolic link is copied as a link
+
+        @param src_path the source
+        @param dest_path the destination: a directory there has files of the property handler only
+    */
+    private copyResource(string src_path, string dest_path) {
+        if (isHandlerPath(src_path)) {
+            return;
+        }
+        if (isLink(src_path) || !is_dir(src_path)) {
+            FsUtil::copy_file(src_path, dest_path);
+            return;
+        }
+        bool created = !is_dir(dest_path);
+        if (created && mkdir(dest_path, 0700)) {
+            throw "500", sprintf("cannot create collection %y: %s", dest_path, strerror());
+        }
+        Dir d();
+        d.chdir(src_path);
+        map copyResource(src_path + DirSep + $1, dest_path + DirSep + $1), d.list();
+        if (created) {
+            chmod(dest_path, hstat(src_path).mode);
+        }
     }
 
     #! Returns @ref True if the normalized filesystem path is contained in the root directory
@@ -233,7 +480,16 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
                 if_header = new WebDavIfHeader(hdr."if");
             } catch (hash<ExceptionInfo> ex) {
                 if (ex.err == "WEBDAV-IF-HEADER-ERROR") {
-                    return response(400, ex.desc);
+                    return response(400, "%s", ex.desc);
+                }
+                rethrow;
+            }
+            # every resource of the header is checked, also if an earlier list is true
+            try {
+                map decodePath($1.resource), if_header.lists, exists $1.resource;
+            } catch (hash<ExceptionInfo> ex) {
+                if (ex.err == "WEBDAVHANDLER-PATH-ERROR") {
+                    return response(400, "%s", ex.desc);
                 }
                 rethrow;
             }
@@ -309,7 +565,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     private bool evaluateIf(hash<auto> cx, WebDavIfHeader if_header) {
         foreach hash<WebDavIfList> l in (if_header.lists) {
             *string path = exists l.resource ? getIfResourcePath(l.resource) : cx.webdav_path;
-            if (exists path && evaluateIfList(path, l)) {
+            if (evaluateIfList(path, l)) {
                 return True;
             }
         }
@@ -317,17 +573,19 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     }
 
     #! Returns True if all conditions of an If header list are true for the resource
-    private bool evaluateIfList(string path, hash<WebDavIfList> l) {
+    /** Without a path, the resource is not in this handler: it has no locks and no ETag, as one that does not exist
+    */
+    private bool evaluateIfList(*string path, hash<WebDavIfList> l) {
         *list<string> tokens;
         foreach hash<WebDavIfCondition> c in (l.conditions) {
             bool result;
             if (exists c.token) {
                 if (!exists tokens) {
-                    tokens = map $1.token, getApplicableLocks(path);
+                    tokens = exists path ? (map $1.token, getApplicableLocks(path)) : ();
                 }
                 result = inlist(c.token, tokens);
             } else {
-                result = hstat(path) && WebDavIfHeader::etagMatches(c.etag, getETag(path));
+                result = exists path && hstat(path) && WebDavIfHeader::etagMatches(c.etag, getETag(path));
             }
             if (c.negated) {
                 result = !result;
@@ -342,8 +600,8 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     #! Returns the path of a resource tagged in an If header, or @ref nothing if it is not in this handler
     private *string getIfResourcePath(string resource) {
         try {
-            *hash<UrlInfo> url = parseURL(resource);
-            return getRealPath(url.path ?? resource);
+            string path = getRealPath(resource);
+            return isServed(path) ? path : NOTHING;
         } catch (hash<ExceptionInfo> ex) {
             if (ex.err == "WEBDAVHANDLER-FORBIDDEN") {
                 return;
@@ -399,39 +657,54 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     private:internal list<hash<auto>> preparePropFindResponse(hash<auto> cx, string depth = "infinity",
             hash<StatInfo> h, bool all_props, *hash<string, hash<string, bool>> additional_props) {
         string local_path = cx.webdav_path;
-        string raw_path = cx.raw_path;
+        # the entries of a collection have an encoded path already
+        string href = cx.webdav_href ?? getHref(cx);
+        string display_name = cx.webdav_name ?? basename(regex_subst(decodePath(cx.raw_path), "/+$", ""));
         bool is_dir = (h.type == "DIRECTORY");
 
         list<hash<auto>> res = ();
-        res += preparePropFindXmlResponse(local_path, raw_path, is_dir, hstat2Resource(local_path,
-            basename(raw_path), h), all_props, additional_props);
+        res += preparePropFindXmlResponse(local_path, href, is_dir, hstat2Resource(local_path,
+            display_name, h), all_props, additional_props);
 
         if (is_dir && depth != "0") {
-            Dir d();
-            d.chdir(local_path);
-            foreach string name in (d.list()) {
+            string parent = href;
+            parent =~ s/\/$//;
+            # the directories from the one of the request to this one: a link can lead back to them
+            list<string> dirs = (cx.webdav_dirs ?? ()) + getFileId(local_path, h);
+            foreach string name in (getEntries(local_path)) {
                 string local_name = local_path + DirSep + name;
                 *hash<StatInfo> info = hstat(local_name);
                 if (!info) {
                     continue;
                 }
-                if (depth == "infinity" && info.type == "DIRECTORY") {
+                string child = parent + "/" + encodePath(name);
+                if (depth == "infinity" && info.type == "DIRECTORY"
+                    && !(is_link(local_name) && inlist(getFileId(local_name, info), dirs))) {
                     # Create updated context for subdirectory recursion
-                    string child_raw_path = raw_path =~ /\/$/ ? raw_path + name : raw_path + "/" + name;
                     hash<auto> child_cx = cx + {
                         "webdav_path": local_name,
-                        "raw_path": child_raw_path,
+                        "webdav_href": child,
+                        "webdav_name": name,
+                        "webdav_dirs": dirs,
                     };
                     res += preparePropFindResponse(child_cx, depth, info, all_props, additional_props);
                 } else {
-                    raw_path =~ s/\/$//;
-                    res += preparePropFindXmlResponse(local_name, raw_path + "/" + name, info.type == "DIRECTORY",
+                    res += preparePropFindXmlResponse(local_name, child, info.type == "DIRECTORY",
                         hstat2Resource(local_name, name, info), all_props, additional_props);
                 }
             }
         }
 
         return res;
+    }
+
+    #! Returns a text that is the same only for the same file or directory
+    /** @param path the path of the file or directory
+        @param h the information on it
+    */
+    private string getFileId(string path, hash<StatInfo> h) {
+        # no file numbers: the path without links is used
+        return h.inode ? sprintf("%d-%d", h.dev, h.inode) : realpath(path);
     }
 
     private:internal string getETag(string path) {
@@ -500,9 +773,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     }
 
     private:internal *string getDirectoryList(string path) {
-        Dir d();
-        d.chdir(path);
-        return (foldl $1 + "\n" + $2, d.list()) ?? "";
+        return (foldl $1 + "\n" + $2, getEntries(path)) ?? "";
     }
 
     #! Handles HTTP GET requests for WebDavHandler resources
@@ -818,7 +1089,8 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             return response(404, "%s: %s", path, strerror());
         }
 
-        FsUtil::remove_path(path);
+        # a link in the path of the request can be in the directory that is removed
+        removeResource(getEntryPath(path));
         deleteProperties(path);
         return response(204);
     }
@@ -898,15 +1170,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         @return the response to the WebDavHandler request
     */
     private hash<HttpResponseInfo> handleMoveImpl(hash<auto> cx, hash<auto> hdr, *data body) {
-        # additional deletion of source
-        string src_path = cx.webdav_path;
-        # copy to target first
-        hash<HttpResponseInfo> ret = doCopyMoveIntern(cx, hdr, body, False);
-        # then remove src
-        if (ret.code >= 200 && ret.code < 300) {
-            FsUtil::remove_path(src_path);
-        }
-        return ret;
+        return doCopyMoveIntern(cx, hdr, body, False);
     }
 
     #! Handles WebDavHandler LOCK requests for WebDavHandler resources
@@ -965,14 +1229,14 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         try {
             request_xml = getXml(body);
         } catch (hash<ExceptionInfo> ex) {
-            return response(400, sprintf("%s: %s", ex.err, ex.desc));
+            return response(400, "%s: %s", ex.err, ex.desc);
         }
 
         # Validate Depth header
         string depth = hdr.depth ?? "infinity";
         if (depth != "0" && depth != "infinity") {
-            return response(400, sprintf("invalid Depth header value: %y for LOCK request; "
-                "only Depth: \"0\" or \"infinity\" accepted", hdr.depth));
+            return response(400, "invalid Depth header value: %y for LOCK request; "
+                "only Depth: \"0\" or \"infinity\" accepted", hdr.depth);
         }
 
         # Parse lockinfo from XML
@@ -1020,7 +1284,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             "timeout": timeout,
             "expires": timeout == 0 ? 9999-12-31 : now() + seconds(timeout),
             "user": cx.user,
-            "href": cx.raw_path,
+            "href": getHref(cx),
         };
 
         # Try to acquire the lock
@@ -1028,10 +1292,10 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             lock_handler.lock(path, lock_info);
         } catch (hash<ExceptionInfo> ex) {
             if (ex.err == "LOCK-CONFLICT") {
-                return response(423, ex.desc);
+                return response(423, "%s", ex.desc);
             }
             if (ex.err == "WEBDAVHANDLER-ERROR") {
-                return response(ex.arg ?? 500, ex.desc);
+                return response(ex.arg ?? 500, "%s", ex.desc);
             }
             rethrow;
         }
@@ -1382,7 +1646,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             try {
                 request_xml = getXml(body);
             } catch (hash<ExceptionInfo> ex) {
-                return response(400, sprintf("%s: %s", ex.err, ex.desc));
+                return response(400, "%s: %s", ex.err, ex.desc);
             }
 
             #printf("propfind: %N\n", request_xml);
@@ -1399,7 +1663,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
 
                     *string full_ns = nsinfo.nsmap{ns};
                     if (!exists full_ns) {
-                        return response(400, sprintf("unknown namespace prefix %y", ns));
+                        return response(400, "unknown namespace prefix %y", ns);
                     }
 
                     map additional_props{full_ns}{key} = True, (i.value ?? True);
@@ -1445,7 +1709,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     private *hash<string, hash<string, hash<string, bool>>> handleProppatchImpl(reference<string> href, hash<auto> cx,
             hash<auto> hdr, *hash<auto> request_xml, *list<hash<PropPatchActionInfo>> actions) {
         string path = cx.webdav_path;
-        href = cx.raw_path;
+        href = getHref(cx);
 
         *hash<StatInfo> h = hstat(path);
         if (!h) {
@@ -1494,14 +1758,14 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         return status_map;
     }
 
-    #! Process copy and moves (without deletion) internally including properties (properties are moved, files are copied)
+    #! Processes copies and moves including properties
     private:internal hash<HttpResponseInfo> doCopyMoveIntern(hash<auto> cx, hash<auto> hdr, *data body, bool copy_props) {
         bool created;
         try {
             created = internalCopyMove(cx, hdr, body, copy_props);
         } catch (hash<ExceptionInfo> ex) {
             if (ex.err =~ /^[0-9]{3}$/) {
-                return response(ex.err.toInt(), ex.desc);
+                return response(ex.err.toInt(), "%s", ex.desc);
             } else if (ex.err == "WEBDAVHANDLER-FORBIDDEN") {
                 return response(403, "Cannot copy out of current jail");
             }
@@ -1517,7 +1781,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         return element.typeCode() == NT_HASH && element.hasKey(name);
     }
 
-    #! Copy or move the file and any properties; returns True if the destination did not exist before
+    #! Copies or moves the file and any properties; returns True if the destination did not exist before
     private:internal bool internalCopyMove(hash<auto> cx, hash<auto> hdr, *data body, bool copy_props) {
         if (!body) {
             # body is already buffered by the async HttpServer framework; no need to fetch
@@ -1541,6 +1805,11 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             throw "403", "Cannot MOVE with specified depth";
         }
 
+        # refused before anything is changed
+        if (!hstat(src_path)) {
+            throw "404", sprintf("%s: %s", src_path, strerror());
+        }
+
         # copy to self -> 403
         if (src_path == dest_path) {
             throw "403", "Cannot copy to self";
@@ -1557,28 +1826,43 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             throw "409", "Target collection does not exist";
         }
 
-        # check Overwrite header
-        bool created = !hstat(dest_path);
-        if (!created) {
-            if (hdr.overwrite == "F") {
-                throw "412", "Target does exist and it cannot be overwriten";
-            } else if (hdr.overwrite != "F") {
-                FsUtil::remove_path(dest_path);
-            }
+        # the entries are used for everything that reads or changes the file system: a link in a path of the request can
+        # be in the directory that is replaced or removed.  The property handler knows the paths of the request
+        string src = getEntryPath(src_path);
+        string dest = getEntryPath(dest_path);
+
+        # a link has no members: it is copied as a link with each depth
+        bool shallow = depth == "0" && !isLink(src) && is_dir(src);
+        # a copy without the members of the source can go below the source
+        if (overlaps(src, dest, !shallow && !isLink(src))) {
+            throw "403", "The source and the destination must not be the same or contain each other";
         }
-        if (depth == "0" && is_dir(src_path)) {
+
+        # check Overwrite header
+        bool created = !hlstat(dest);
+        if (!created && hdr.overwrite == "F") {
+            throw "412", "Target does exist and it cannot be overwriten";
+        }
+        if (!shallow && replacesHandlerPath(src, dest)) {
+            throw "403", "Cannot replace a file of the property handler";
+        }
+        if (!created) {
+            removeResource(dest);
+        }
+        if (shallow) {
             # a shallow copy creates the collection and its properties, but not its members
-            if (mkdir(dest_path)) {
+            if (!is_dir(dest) && mkdir(dest)) {
                 throw "500", sprintf("cannot create collection %y: %s", dest_path, strerror());
             }
         } else {
-            FsUtil::copy_path(src_path, dest_path);
+            copyResource(src, dest);
         }
 
         if (copy_props) {
             copyProperties(src_path, dest_path);
         } else {
             moveProperties(src_path, dest_path);
+            removeResource(src);
         }
         return created;
     }

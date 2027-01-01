@@ -35,6 +35,56 @@ class Server inherits HttpServer {
 
 } # class Server
 
+#! a handler in a file system that has no file numbers
+class NoInodeHandler inherits WebDavHandler::FsWebDavHandler {
+    constructor(string root) : WebDavHandler::FsWebDavHandler(root) {
+    }
+
+    private string getFileId(string path, hash<StatInfo> h) {
+        h.inode = 0;
+        return WebDavHandler::FsWebDavHandler::getFileId(path, h);
+    }
+
+    private *hash<StatInfo> getEntryInfo(string path) {
+        *hash<StatInfo> h = hlstat(path);
+        if (h) {
+            h.inode = 0;
+        }
+        return h;
+    }
+
+    bool checkWithin(string path, string entry) {
+        return isWithin(path, entry);
+    }
+}
+
+#! a handler in a file system that has no file numbers and ignores case
+class NoInodeNoCaseHandler inherits NoInodeHandler {
+    public {
+        #! another name of an entry that its directory does not list
+        const ShortName = "LONGNA~1";
+    }
+
+    constructor(string root) : NoInodeHandler(root) {
+    }
+
+    private *hash<StatInfo> getEntryInfo(string path) {
+        string rv;
+        foreach string name in (path.substr(1).split("/")) {
+            if (name == ShortName) {
+                name = "long name.txt";
+            }
+            if (!hlstat(rv + "/" + name)) {
+                Dir d();
+                d.chdir(rv ?: "/");
+                name = (select d.list(), $1.lwr() == name.lwr())[0] ?? name;
+            }
+            rv += "/" + name;
+        }
+        return NoInodeHandler::getEntryInfo(rv);
+    }
+}
+
 #! accepts the users alice and bob with any password and sets the request's user
 class TestUserAuthenticator inherits HttpServer::AbstractAuthenticator {
     bool requiresAuthentication() {
@@ -66,6 +116,21 @@ class Main inherits QUnit::Test {
         addTestCase("property responses declare XML media types", \xmlResponseTypes());
         addTestCase("proxy constructors and mounted routes", \proxyRoutes());
         addTestCase("path traversal is refused", \pathTraversal());
+        addTestCase("encoding of paths", \pathEncoding());
+        addTestCase("a request names the file whose name it means", \encodedNames());
+        addTestCase("a stored name with percent-encoded characters", \storedEncodedName());
+        addTestCase("paths that cannot be used are refused", \refusedPaths());
+        addTestCase("the virtual base path is text", \basePath());
+        addTestCase("the file of the property handler is not served", \propertyFile());
+        addTestCase("a directory with the file of the property handler", \propertyFileDirectory());
+        addTestCase("links and the file of the property handler", \propertyFileLinks());
+        addTestCase("the authorization comes first", \authorization());
+        addTestCase("entries whose names are not valid text", \unusableNames());
+        addTestCase("COPY and MOVE where source and destination overlap", \overlapping());
+        addTestCase("entries are compared without file numbers", \noFileNumbers());
+        addTestCase("links in COPY, MOVE and DELETE", \links());
+        addTestCase("a path of a request goes through a link that the request replaces or removes", \linksInPaths());
+        addTestCase("links in lists, and links that lead out of the root or nowhere", \listedLinks());
         addTestCase("only the lock's owner can remove or refresh it", \lockOwnership());
         addTestCase("GET and HEAD responses have only HTTP token field names", \responseFieldNames());
         addTestCase("directories are listed and dates are given in UTC", \directoriesAndDates());
@@ -92,12 +157,58 @@ class Main inherits QUnit::Test {
         }
         hash<auto> resp = s.readHTTPHeader(10s);
         *data rbody;
+        # the response to HEAD has the header of its body only
+        if (method == "HEAD") {
+            return {"status": resp.status_code};
+        }
         if (resp."content-length" && resp."content-length".toInt() > 0) {
-            rbody = s.recv(resp."content-length".toInt(), 10s);
+            rbody = s.recvBinary(resp."content-length".toInt(), 10s);
         } else if (resp."transfer-encoding" == "chunked") {
-            rbody = s.readHTTPChunkedBody(10s).body;
+            rbody = s.readHTTPChunkedBodyBinary(10s).body;
         }
         return {"status": resp.status_code, "body": rbody};
+    }
+
+    #! all href elements of an XML response, without those of lock tokens
+    private static list<string> hrefs(auto body) {
+        list<string> rv = (body.toString() =~ x/<(?:DAV|D):href>([^<]*)<\/(?:DAV|D):href>/g) ?? ();
+        return select rv, $1 !~ /^(urn|opaquelocktoken):/;
+    }
+
+    #! the token of the lock in a response to LOCK
+    private static *string lockToken(auto body) {
+        return (body.toString() =~ x/<DAV:locktoken><DAV:href>([^<]+)<\/DAV:href>/)[0];
+    }
+
+    private static writeFile(string path, string text) {
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(text);
+    }
+
+    #! the number of entries of a directory
+    private static int entries(string dir) {
+        Dir d("UTF-8");
+        d.chdir(dir);
+        return d.list().size();
+    }
+
+    #! all files, links and directories below a directory with the contents of the files and the targets of the links
+    private static hash<string, string> tree(string dir, string prefix = "") {
+        hash<string, string> rv();
+        Dir d("UTF-8");
+        d.chdir(dir);
+        foreach string name in (sort(d.list())) {
+            if (is_link(dir + "/" + name)) {
+                rv{prefix + name} = "-> " + readlink(dir + "/" + name);
+            } else if (is_dir(dir + "/" + name)) {
+                rv{prefix + name + "/"} = "";
+                rv += Main::tree(dir + "/" + name, prefix + name + "/");
+            } else {
+                rv{prefix + name} = ReadOnlyFile::readTextFile(dir + "/" + name);
+            }
+        }
+        return rv;
     }
 
     #! sends a request and returns the header of its response, as read by Socket::readHTTPHeader()
@@ -108,6 +219,592 @@ class Main inherits QUnit::Test {
         s.send(sprintf("%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             method, path, port));
         return s.readHTTPHeader(10s);
+    }
+
+    #! no request can name the file that the property handler uses for itself, also when it does not exist yet
+    private propertyFile() {
+        const string Name = ".webdav-props.json";
+        TmpDir root();
+        mkdir(root.path + "/sub");
+        Main::writeFile(root.path + "/doc.txt", "doc");
+        FileWebDavPropertyHandler props(root.path);
+        Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(root.path, NOTHING, props));
+        on_exit srv.stop();
+        int port = srv.getPort();
+
+        foreach bool present in (False, True) {
+            if (present) {
+                props.set("/doc.txt", "urn:test", "title", "kept");
+                props.sync();
+                symlink(root.path + "/" + Name, root.path + "/alias");
+            }
+            assertEq(present, is_file(root.path + "/" + Name));
+            hash<string, string> before = Main::tree(root.path);
+            list<string> paths = ("/" + Name, "/%2Ewebdav-props%2Ejson", "//" + Name, "/./" + Name);
+            if (present) {
+                paths += "/alias";
+            }
+            foreach string path in (paths) {
+                foreach string method in ("GET", "HEAD", "PROPFIND", "PROPPATCH", "PUT", "POST", "MKCOL", "DELETE",
+                    "LOCK", "UNLOCK") {
+                    assertEq(404, rawRequest(port, method, path, NOTHING, method =~ /^P(UT|OST)$/ ? "x" : NOTHING).status,
+                        sprintf("%s %s %y", method, path, present));
+                }
+                foreach string method in ("COPY", "MOVE") {
+                    string what = sprintf("%s %s %y", method, path, present);
+                    assertEq(404, rawRequest(port, method, path, {"Destination": "/taken.txt"}).status, what);
+                    assertEq(403, rawRequest(port, method, "/doc.txt", {"Destination": path}).status, what);
+                }
+                # a condition on it is one on a resource that is not there
+                assertEq(412, rawRequest(port, "PUT", "/doc.txt", {"If": sprintf("<%s> ([\"x\"])", path)}, "x").status,
+                    path);
+                # ... and the opposite is true, as for a path without a file
+                foreach string cond in ("Not [\"x\"]", "Not <urn:uuid:x>", "Not [\"x\"] Not <urn:uuid:x>") {
+                    foreach string resource in (path, "/none") {
+                        assertEq(204, rawRequest(port, "PUT", "/doc.txt", {"If": sprintf("<%s> (%s)", resource, cond)},
+                            "doc").status, resource + " " + cond);
+                    }
+                }
+                foreach string resource in (path, "/none") {
+                    assertEq(412, rawRequest(port, "PUT", "/doc.txt",
+                        {"If": sprintf("<%s> (Not [\"x\"] <urn:uuid:x>)", resource)}, "x").status, resource);
+                }
+            }
+            assertEq(before, Main::tree(root.path));
+
+            # neither a list names it
+            assertEq(("/", "/doc.txt", "/sub"),
+                sort(map normalize_dir($1), Main::hrefs(rawRequest(port, "PROPFIND", "/", {"Depth": "1"}).body)));
+            assertEq(("doc.txt", "sub"), sort(rawRequest(port, "GET", "/").body.toString().split("\n")));
+        }
+        assertEq("kept", new FileWebDavPropertyHandler(root.path).get("/doc.txt", "urn:test", "title"));
+
+        # a file with the same name in another directory is an ordinary one
+        string other = "/sub/" + Name;
+        assertEq(201, rawRequest(port, "PUT", other, NOTHING, "mine").status);
+        assertEq("mine", rawRequest(port, "GET", other).body.toString());
+        assertEq(("/sub", other),
+            sort(map normalize_dir($1), Main::hrefs(rawRequest(port, "PROPFIND", "/sub", {"Depth": "1"}).body)));
+        assertEq(201, rawRequest(port, "COPY", "/sub", {"Destination": "/sub2"}).status);
+        assertEq("mine", ReadOnlyFile::readTextFile(root.path + "/sub2/" + Name));
+        assertEq(204, rawRequest(port, "DELETE", other).status);
+        assertFalse(is_file(root.path + other));
+    }
+
+    #! the answer to a client that is not authorized does not say whether a path is served
+    private authorization() {
+        TmpDir root();
+        Main::writeFile(root.path + "/doc.txt", "doc");
+        FileWebDavPropertyHandler props(root.path);
+        props.set("/doc.txt", "urn:test", "title", "kept");
+        props.sync();
+        Server srv(<HttpServerOptionInfo>{"debug": True}, new ClosedHandler(root.path, NOTHING, props));
+        on_exit srv.stop();
+        int port = srv.getPort();
+        hash<string, string> before = Main::tree(root.path);
+        foreach string path in ("/.webdav-props.json", "/doc.txt", "/none") {
+            foreach string method in ("GET", "PROPFIND", "PUT", "DELETE") {
+                assertEq(401, rawRequest(port, method, path).status, method + " " + path);
+            }
+            foreach string method in ("COPY", "MOVE") {
+                assertEq(401, rawRequest(port, method, path, {"Destination": "/new"}).status, method + " " + path);
+                assertEq(401, rawRequest(port, method, "/doc.txt", {"Destination": path}).status, method + " to " + path);
+            }
+        }
+        assertEq(before, Main::tree(root.path));
+    }
+
+    #! requests for a directory leave the file of the property handler in it where it is
+    private propertyFileDirectory() {
+        TmpDir root();
+        string base = root.path;
+        mkdir(base + "/meta");
+        mkdir(base + "/meta/in");
+        chmod(base + "/meta/in", 0750);
+        mkdir(base + "/new");
+        FileWebDavPropertyHandler props(base, "meta/in/p.json");
+        props.set("/other", "urn:test", "title", "kept");
+        props.sync();
+        string stored = ReadOnlyFile::readTextFile(base + "/meta/in/p.json");
+        Main::writeFile(base + "/meta/a.txt", "a");
+        Main::writeFile(base + "/meta/in/b.txt", "b");
+        Main::writeFile(base + "/new/n.txt", "n");
+        Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(base, NOTHING, props));
+        on_exit srv.stop();
+        int port = srv.getPort();
+
+        # the file is not copied
+        assertEq(201, rawRequest(port, "COPY", "/meta", {"Destination": "/copy"}).status);
+        assertEq({"a.txt": "a", "in/": "", "in/b.txt": "b"}, Main::tree(base + "/copy"));
+        assertEq(0750, hstat(base + "/copy/in").mode & 0777);
+
+        # a copy of a directory with a file in its place is refused before anything is changed
+        mkdir(base + "/clash");
+        mkdir(base + "/clash/in");
+        Main::writeFile(base + "/clash/in/p.json", "other");
+        Main::writeFile(base + "/file", "file");
+        hash<string, string> before = Main::tree(base);
+        foreach string method in ("COPY", "MOVE") {
+            assertEq(403, rawRequest(port, method, "/clash", {"Destination": "/meta"}).status, method);
+            # as is a file in the place of its directory
+            assertEq(403, rawRequest(port, method, "/file", {"Destination": "/meta/in"}).status, method);
+            assertEq(412, rawRequest(port, method, "/new", {"Destination": "/meta", "Overwrite": "F"}).status, method);
+        }
+        assertEq(before, Main::tree(base));
+
+        # the other content of the destination is replaced
+        assertEq(204, rawRequest(port, "COPY", "/new", {"Destination": "/meta"}).status);
+        assertEq({"in/": "", "in/p.json": stored, "n.txt": "n"}, Main::tree(base + "/meta"));
+        # a shallow copy has no members
+        assertEq(204, rawRequest(port, "COPY", "/new", {"Destination": "/meta", "Depth": "0"}).status);
+        assertEq({"in/": "", "in/p.json": stored}, Main::tree(base + "/meta"));
+
+        # the other content is moved
+        Main::writeFile(base + "/meta/a.txt", "a");
+        assertEq(201, rawRequest(port, "MOVE", "/meta", {"Destination": "/moved"}).status);
+        assertEq({"a.txt": "a", "in/": ""}, Main::tree(base + "/moved"));
+        assertEq({"in/": "", "in/p.json": stored}, Main::tree(base + "/meta"));
+
+        # the other content is removed
+        Main::writeFile(base + "/meta/a.txt", "a");
+        Main::writeFile(base + "/meta/in/b.txt", "b");
+        assertEq(204, rawRequest(port, "DELETE", "/meta").status);
+        assertEq({"in/": "", "in/p.json": stored}, Main::tree(base + "/meta"));
+        assertEq("kept", new FileWebDavPropertyHandler(base, "meta/in/p.json").get("/other", "urn:test", "title"));
+    }
+
+    #! a link to the directory with the file of the property handler is replaced; one that names the file is not
+    private propertyFileLinks() {
+        # the path of the file is given directly and through the link that is replaced
+        foreach string dir in ("meta", "alias") {
+            foreach string method in ("COPY", "MOVE") {
+                string what = method + " " + dir;
+                TmpDir root();
+                string base = root.path;
+                map mkdir(base + $1), ("/meta", "/src", "/holder", "/names");
+                symlink("meta", base + "/alias");
+                symlink("meta", base + "/holder/in");
+                FileWebDavPropertyHandler props(base, dir + "/p.json");
+                props.set(base + "/src", "urn:test", "title", "kept");
+                props.sync();
+                string stored = ReadOnlyFile::readTextFile(base + "/meta/p.json");
+                symlink("meta/p.json", base + "/to-file");
+                symlink("../meta/p.json", base + "/holder/to-file");
+                Main::writeFile(base + "/src/p.json", "other");
+                mkdir(base + "/src2");
+                mkdir(base + "/src2/in");
+                Main::writeFile(base + "/src2/in/p.json", "other");
+                Main::writeFile(base + "/names/to-file", "other");
+                Server srv(<HttpServerOptionInfo>{"debug": True},
+                    new WebDavHandler::FsWebDavHandler(base, NOTHING, props));
+                on_exit srv.stop();
+                int port = srv.getPort();
+
+                # a link that names the file, as the destination and in it
+                hash<string, string> before = Main::tree(base);
+                assertEq(403, rawRequest(port, method, "/src", {"Destination": "/to-file"}).status, what);
+                assertEq(403, rawRequest(port, method, "/names", {"Destination": "/holder"}).status, what);
+                assertEq(before, Main::tree(base), what);
+
+                # a link to its directory, in the destination and as the destination
+                unlink(base + "/holder/to-file");
+                assertEq(204, rawRequest(port, method, "/src2", {"Destination": "/holder"}).status, what);
+                assertEq({"in/": "", "in/p.json": "other"}, Main::tree(base + "/holder"), what);
+                assertEq(stored, ReadOnlyFile::readTextFile(base + "/meta/p.json"), what);
+                assertEq(204, rawRequest(port, method, "/src", {"Destination": "/alias"}).status, what);
+                assertFalse(is_link(base + "/alias"), what);
+                assertEq({"p.json": "other"}, Main::tree(base + "/alias"), what);
+                assertEq(method == "COPY", is_dir(base + "/src"), what);
+
+                # the properties are stored in the same file as before
+                assertEq(("p.json",), keys Main::tree(base + "/meta"), what);
+                FileWebDavPropertyHandler stored_props(base, "meta/p.json");
+                assertEq("kept", stored_props.get(base + "/alias", "urn:test", "title"), what);
+                assertEq(404, rawRequest(port, "GET", "/meta/p.json").status, what);
+                assertEq("other", rawRequest(port, "GET", "/alias/p.json").body.toString(), what);
+            }
+        }
+    }
+
+    #! an entry with a name that no response can give is left out of the list, and the others are listed
+    private unusableNames() {
+        TmpDir root();
+        string dir = root.path + "/dir";
+        mkdir(dir);
+        Main::writeFile(dir + "/good.txt", "good");
+        list<string> names = (binary_to_string(<62ff64>, "UTF-8"), "a\x01b");
+        try {
+            map Main::writeFile(dir + "/" + $1, "x"), names;
+        } catch (hash<ExceptionInfo> ex) {
+            testSkip("the file system does not take such names: " + ex.err);
+        }
+        TestLog log();
+        Logger logger("test", LoggerLevel::getLevelInfo());
+        logger.addAppender(log);
+        Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(root.path, NOTHING, logger,
+            new FileWebDavPropertyHandler(root.path)));
+        on_exit srv.stop();
+        int port = srv.getPort();
+
+        hash<auto> response = rawRequest(port, "PROPFIND", "/dir", {"Depth": "1"});
+        assertEq(207, response.status);
+        assertEq(("/dir", "/dir/good.txt"), sort(map normalize_dir($1), Main::hrefs(response.body)));
+        assertEq("good.txt", rawRequest(port, "GET", "/dir").body.toString());
+        # one line for each list, without the names
+        list<string> lines = select log.get(), $1 =~ /not valid text/;
+        assertEq(2, lines.size());
+        foreach string line in (lines) {
+            assertTrue(line =~ /2 entries/, line);
+            assertFalse(line.toBinary().find(<ff>) >= 0 || line.find("\x01") >= 0);
+        }
+
+        # they go with their directory
+        assertEq(201, rawRequest(port, "MOVE", "/dir", {"Destination": "/dir2"}).status);
+        assertFalse(is_dir(dir));
+        {
+            Dir d();
+            d.chdir(root.path + "/dir2");
+            assertEq(3, d.list().size());
+        }
+        assertEq(204, rawRequest(port, "DELETE", "/dir2").status);
+        assertFalse(is_dir(root.path + "/dir2"));
+    }
+
+    #! source and destination must not be the same or contain each other, and the source must exist
+    private overlapping() {
+        TmpDir root();
+        string base = root.path;
+        map mkdir(base + $1), ("/a", "/a/b", "/ab");
+        Main::writeFile(base + "/doc.txt", "doc");
+        Main::writeFile(base + "/a/x.txt", "x");
+        Main::writeFile(base + "/a/b/y.txt", "y");
+        Main::writeFile(base + "/ab/z.txt", "z");
+        # other paths to the same entries
+        symlink(base, base + "/up");
+        symlink("a", base + "/to-a");
+        symlink("a/b", base + "/to-b");
+        symlink("doc.txt", base + "/to-doc");
+        assertEq(0, system(sprintf("ln '%s/doc.txt' '%s/same.txt'", base, base)));
+        InMemoryWebDavPropertyHandler props();
+        map props.set(base + $1, "urn:test", "title", $1), ("/a", "/a/b", "/doc.txt");
+        Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(base, NOTHING, props));
+        on_exit srv.stop();
+        int port = srv.getPort();
+        hash<string, string> before = Main::tree(base);
+
+        list<list<string>> rows = (
+            # the destination holds the source
+            ("/a/b", "/a"), ("/a/b/y.txt", "/a"), ("/a/b/", "/a/"), ("/up/a/b", "/a"), ("/a/b", "/up/a"),
+            ("/a/b", "/up/a/"), ("/up/up/a/b/y.txt", "/up/a"),
+            # they are the same
+            ("/a", "/a"), ("/a/", "/a"), ("/doc.txt", "/up/doc.txt"), ("/up/doc.txt", "/doc.txt"), ("/a", "/up/a"),
+            ("/doc.txt", "/same.txt"), ("/to-doc", "/up/to-doc"),
+            # the source is a link to the destination or into it
+            ("/to-doc", "/doc.txt"), ("/to-a", "/a"), ("/to-b", "/a"),
+        );
+        list<list<string>> below = (
+            # the source holds the destination
+            ("/a", "/a/b"), ("/a", "/a/new"), ("/a", "/a/b/new"), ("/a", "/up/a/new"), ("/up/a", "/a/new/"),
+            ("/", "/ab/new"), ("/", "/new"), ("/up/a", "/to-a/new"),
+        );
+        foreach list<string> row in (rows + below) {
+            foreach string method in ("COPY", "MOVE") {
+                string what = sprintf("%s %s to %s", method, row[0], row[1]);
+                assertEq(403, rawRequest(port, method, row[0], {"Destination": row[1]}).status, what);
+                assertEq(before, Main::tree(base), what);
+            }
+        }
+        foreach list<string> row in (rows) {
+            string what = sprintf("shallow %s to %s", row[0], row[1]);
+            assertEq(403, rawRequest(port, "COPY", row[0], {"Destination": row[1], "Depth": "0"}).status, what);
+            assertEq(before, Main::tree(base), what);
+        }
+        # there is no source
+        foreach string method in ("COPY", "MOVE") {
+            foreach string dest in ("/doc.txt", "/a", "/new", "/to-a", "/none") {
+                string what = sprintf("%s to %s", method, dest);
+                assertEq(404, rawRequest(port, method, "/none", {"Destination": dest}).status, what);
+                assertEq(before, Main::tree(base), what);
+            }
+        }
+        map assertEq($1, props.get(base + $1, "urn:test", "title")), ("/a", "/a/b", "/doc.txt");
+
+        # a copy without members goes below its source
+        foreach string dest in ("/a/shallow", "/up/a/b/shallow") {
+            assertEq(201, rawRequest(port, "COPY", "/a", {"Destination": dest, "Depth": "0"}).status, dest);
+        }
+        assertEq(before + {"a/shallow/": "", "a/b/shallow/": ""}, Main::tree(base));
+        map rmdir(base + $1), ("/a/shallow", "/a/b/shallow");
+
+        # a name that begins with the other one is another entry
+        assertEq(204, rawRequest(port, "COPY", "/a", {"Destination": "/ab"}).status);
+        assertEq({"b/": "", "b/y.txt": "y", "x.txt": "x"}, Main::tree(base + "/ab"));
+        assertEq(Main::tree(base + "/ab"), Main::tree(base + "/a"));
+        assertEq(204, rawRequest(port, "MOVE", "/ab", {"Destination": "/a"}).status);
+        assertEq({"b/": "", "b/y.txt": "y", "x.txt": "x"}, Main::tree(base + "/a"));
+        assertFalse(is_dir(base + "/ab"));
+        assertEq(201, rawRequest(port, "MOVE", "/a", {"Destination": "/ab"}).status);
+        assertEq({"b/": "", "b/y.txt": "y", "x.txt": "x"}, Main::tree(base + "/ab"));
+        assertFalse(is_dir(base + "/a"));
+    }
+
+    #! a link is copied, moved, replaced and removed as a link: what it leads to stays as it is
+    private noFileNumbers() {
+        TmpDir tmp();
+        string dir = realpath(tmp.path);
+        map mkdir(dir + "/" + $1), ("sub", "sub/in", "other");
+        foreach string name in (("doc.txt", "document.txt", "long name.txt", "sub/in/x.txt", "other/doc.txt")) {
+            File f();
+            f.open2(dir + "/" + name, O_CREAT | O_WRONLY);
+            f.write("x");
+        }
+
+        # both handlers: [path, entry, if the path is the entry or below it]
+        list<list<auto>> rows = (
+            ("doc.txt", "doc.txt", True),
+            ("sub/in/x.txt", "sub", True),
+            ("sub/in/none", "sub/in", True),
+            ("sub", "sub/in", False),
+            ("doc.txt", "other/doc.txt", False),
+            ("document.txt", "doc.txt", False),
+            ("doc.txt", "none", False),
+            ("none", "doc.txt", False),
+        );
+        NoInodeHandler plain(dir);
+        NoInodeNoCaseHandler nocase(dir);
+        foreach list<auto> row in (rows) {
+            string path = dir + "/" + row[0];
+            string entry = dir + "/" + row[1];
+            assertEq(row[2], plain.checkWithin(path, entry), row[0] + " in " + row[1]);
+            assertEq(row[2], nocase.checkWithin(path, entry), "no case: " + row[0] + " in " + row[1]);
+        }
+
+        # a name with another case is the same entry
+        foreach list<auto> row in ((
+            ("doc.txt", "DOC.TXT", True),
+            ("DOC.TXT", "doc.txt", True),
+            ("sub/in/x.txt", "SUB", True),
+            ("SUB/IN/none", "sub/in", True),
+            ("Sub/new", "sub", True),
+            ("doc.txt", "OTHER/DOC.TXT", False),
+            ("SUB", "sub/in", False),
+            ("document.txt", "DOC.TXT", False),
+        )) {
+            assertEq(row[2], nocase.checkWithin(dir + "/" + row[0], dir + "/" + row[1]),
+                "no case: " + row[0] + " in " + row[1]);
+        }
+        # a name that no list explains can be any entry
+        assertTrue(nocase.checkWithin(dir + "/long name.txt", dir + "/" + NoInodeNoCaseHandler::ShortName));
+        assertTrue(nocase.checkWithin(dir + "/" + NoInodeNoCaseHandler::ShortName, dir + "/long name.txt"));
+
+        # if the file system has both names, they are two files
+        if (!hlstat(dir + "/DOC.TXT")) {
+            File f();
+            f.open2(dir + "/DOC.TXT", O_CREAT | O_WRONLY);
+            f.close();
+            assertFalse(plain.checkWithin(dir + "/doc.txt", dir + "/DOC.TXT"));
+            assertFalse(plain.checkWithin(dir + "/DOC.TXT", dir + "/doc.txt"));
+        }
+    }
+
+    private links() {
+        TmpDir root();
+        string base = root.path;
+        map mkdir(base + $1), ("/dir", "/src");
+        Main::writeFile(base + "/doc.txt", "doc");
+        Main::writeFile(base + "/dir/x.txt", "x");
+        Main::writeFile(base + "/src/s.txt", "s");
+        symlink("..", base + "/src/loop");
+        symlink("../dir", base + "/src/to-dir");
+        map symlink("dir", base + $1), ("/l1", "/l2", "/l3", "/l4");
+        symlink("doc.txt", base + "/f1");
+        Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(base));
+        on_exit srv.stop();
+        int port = srv.getPort();
+        hash<string, string> src = {"loop": "-> ..", "s.txt": "s", "to-dir": "-> ../dir"};
+
+        # in a directory
+        assertEq(201, rawRequest(port, "COPY", "/src", {"Destination": "/copy"}).status);
+        assertEq(src, Main::tree(base + "/copy"));
+        assertEq(201, rawRequest(port, "MOVE", "/copy", {"Destination": "/moved"}).status);
+        assertEq(src, Main::tree(base + "/moved"));
+        assertFalse(is_dir(base + "/copy"));
+        assertEq(204, rawRequest(port, "DELETE", "/moved").status);
+        assertFalse(is_dir(base + "/moved"));
+
+        # as the source
+        assertEq(201, rawRequest(port, "COPY", "/l1", {"Destination": "/l1-copy"}).status);
+        assertEq("dir", readlink(base + "/l1-copy"));
+        assertEq(201, rawRequest(port, "MOVE", "/l1", {"Destination": "/l1-moved"}).status);
+        assertEq("dir", readlink(base + "/l1-moved"));
+        assertFalse(is_link(base + "/l1"));
+
+        # as the destination
+        assertEq(412, rawRequest(port, "COPY", "/src", {"Destination": "/l2", "Overwrite": "F"}).status);
+        assertEq("dir", readlink(base + "/l2"));
+        assertEq(204, rawRequest(port, "COPY", "/src", {"Destination": "/l2"}).status);
+        assertFalse(is_link(base + "/l2"));
+        assertEq(src, Main::tree(base + "/l2"));
+        # also of a copy of what it leads to
+        assertEq(204, rawRequest(port, "COPY", "/dir", {"Destination": "/l3"}).status);
+        assertFalse(is_link(base + "/l3"));
+        assertEq({"x.txt": "x"}, Main::tree(base + "/l3"));
+        assertEq(204, rawRequest(port, "COPY", "/doc.txt", {"Destination": "/f1"}).status);
+        assertFalse(is_link(base + "/f1"));
+        assertEq("doc", ReadOnlyFile::readTextFile(base + "/f1"));
+
+        assertEq(204, rawRequest(port, "DELETE", "/l4").status);
+        assertFalse(is_link(base + "/l4"));
+
+        assertEq({"x.txt": "x"}, Main::tree(base + "/dir"));
+        assertEq(src, Main::tree(base + "/src"));
+        assertEq("doc", ReadOnlyFile::readTextFile(base + "/doc.txt"));
+    }
+
+    #! a path of a request can go through a link that the request replaces or removes
+    private linksInPaths() {
+        hash<string, string> before = {
+            "a/": "", "a/x.txt": "x", "d/": "", "d/old.txt": "old", "d/up": "-> ..", "dir/": "", "dir/y.txt": "y",
+            "l": "-> dir", "self": "-> .",
+        };
+        hash<string, string> a = {"a/": "", "a/x.txt": "x"};
+        hash<string, string> d = {"d/": "", "d/old.txt": "old", "d/up": "-> .."};
+        # method, source, destination, Depth, status, the tree after the request
+        list<list<auto>> rows = (
+            # the link is in the directory that is replaced
+            ("COPY", "/d/up/a", "/d", NOTHING, 204, before - keys d + {"d/": "", "d/x.txt": "x"}),
+            ("MOVE", "/d/up/a", "/d", NOTHING, 204, before - keys d - keys a + {"d/": "", "d/x.txt": "x"}),
+            ("COPY", "/d/up/a", "/d", "0", 204, before - keys d + {"d/": ""}),
+            # the link is replaced
+            ("COPY", "/l/y.txt", "/l", NOTHING, 204, before + {"l": "y"}),
+            ("MOVE", "/l/y.txt", "/l", NOTHING, 204, before - "dir/y.txt" + {"l": "y"}),
+            ("COPY", "/self/a", "/self", NOTHING, 204, before - "self" + {"self/": "", "self/x.txt": "x"}),
+            ("MOVE", "/self/a", "/self", NOTHING, 204, before - "self" - keys a + {"self/": "", "self/x.txt": "x"}),
+            # the link is in the directory that is moved or removed
+            ("MOVE", "/d/up/d", "/e", NOTHING, 201,
+                before - keys d + {"e/": "", "e/old.txt": "old", "e/up": "-> .."}),
+            ("MOVE", "/d/up/d", "/d/up/e", NOTHING, 201,
+                before - keys d + {"e/": "", "e/old.txt": "old", "e/up": "-> .."}),
+            ("DELETE", "/d/up/d", NOTHING, NOTHING, 204, before - keys d),
+            # a link is copied as a link with each depth, a directory without its members
+            ("COPY", "/l", "/new", "0", 201, before + {"new": "-> dir"}),
+            ("COPY", "/l", "/new", "infinity", 201, before + {"new": "-> dir"}),
+            ("COPY", "/l", "/d", "0", 204, before - keys d + {"d": "-> dir"}),
+            ("COPY", "/dir", "/new", "0", 201, before + {"new/": ""}),
+            ("COPY", "/dir", "/l", "0", 204, before - "l" + {"l/": ""}),
+            # the link stays
+            ("COPY", "/l/y.txt", "/a", NOTHING, 204, before - keys a + {"a": "y"}),
+            ("MOVE", "/l/y.txt", "/d/up/new", NOTHING, 201, before - "dir/y.txt" + {"new": "y"}),
+            ("DELETE", "/l/y.txt", NOTHING, NOTHING, 204, before - "dir/y.txt"),
+        );
+        # the root is given as it is and as a link
+        foreach string name in ("root", "link") {
+            TmpDir all();
+            string base = all.path + "/" + name;
+            mkdir(all.path + "/root");
+            symlink("root", all.path + "/link");
+            InMemoryWebDavPropertyHandler props();
+            foreach list<auto> row in (rows) {
+                string dir = sprintf("%s/%d", base, $#);
+                map mkdir(dir + $1), ("", "/a", "/d", "/dir");
+                Main::writeFile(dir + "/a/x.txt", "x");
+                Main::writeFile(dir + "/d/old.txt", "old");
+                Main::writeFile(dir + "/dir/y.txt", "y");
+                symlink("..", dir + "/d/up");
+                symlink("dir", dir + "/l");
+                symlink(".", dir + "/self");
+                props.set(dir + row[1], "urn:test", "title", row[1]);
+            }
+            Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(base, NOTHING, props));
+            on_exit srv.stop();
+            int port = srv.getPort();
+            foreach list<auto> row in (rows) {
+                string dir = "/" + $#;
+                string what = sprintf("%s: %s %s to %y, depth %y", name, row[0], row[1], row[2], row[3]);
+                hash<auto> hdr;
+                if (row[2]) {
+                    hdr.Destination = dir + row[2];
+                }
+                if (exists row[3]) {
+                    hdr.Depth = row[3];
+                }
+                assertEq(before, Main::tree(base + dir), what);
+                assertEq(row[4], rawRequest(port, row[0], dir + row[1], hdr).status, what);
+                assertEq(row[5], Main::tree(base + dir), what);
+                # the properties have the paths of the request
+                if (row[2]) {
+                    assertEq(row[1], props.get(base + dir + row[2], "urn:test", "title"), what);
+                }
+                assertEq(row[0] == "COPY" ? row[1] : NOTHING, props.get(base + dir + row[1], "urn:test", "title"),
+                    what);
+            }
+            # the root without its members
+            assertEq(201, rawRequest(port, "COPY", "/", {"Destination": "/new", "Depth": "0"}).status, name);
+            assertEq({}, Main::tree(base + "/new"), name);
+            assertEq(rows.size() + 1, Main::entries(base), name);
+        }
+    }
+
+    #! no list and no request goes where a link leads out of the root, and a list ends where a link leads back
+    private listedLinks() {
+        TmpDir all();
+        string base = all.path + "/root";
+        map mkdir(all.path + $1), ("/root", "/root/dir", "/root/dir/in", "/outside");
+        Main::writeFile(all.path + "/outside/other.txt", "other");
+        Main::writeFile(base + "/dir/x.txt", "x");
+        symlink("..", base + "/dir/in/back");
+        symlink("dir", base + "/to-dir");
+        symlink("../outside", base + "/out");
+        symlink("../outside/other.txt", base + "/out.txt");
+        symlink("../outside/new.txt", base + "/new.txt");
+        symlink("none", base + "/nowhere");
+        Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(base));
+        on_exit srv.stop();
+        int port = srv.getPort();
+        hash<string, string> before = Main::tree(all.path);
+
+        assertEq(("dir", "to-dir"), sort(rawRequest(port, "GET", "/").body.toString().split("\n")));
+        assertEq(("/", "/dir", "/to-dir"),
+            sort(map normalize_dir($1), Main::hrefs(rawRequest(port, "PROPFIND", "/", {"Depth": "1"}).body)));
+        hash<auto> response = rawRequest(port, "PROPFIND", "/", {"Depth": "infinity"});
+        assertEq(207, response.status);
+        assertEq(("/", "/dir", "/dir/in", "/dir/in/back", "/dir/x.txt", "/to-dir", "/to-dir/in", "/to-dir/in/back",
+            "/to-dir/x.txt"), sort(map normalize_dir($1), Main::hrefs(response.body)));
+        # without file numbers, the directories are told apart by their paths: the list is the same
+        {
+            Server srv0(<HttpServerOptionInfo>{"debug": True}, new NoInodeHandler(base));
+            on_exit srv0.stop();
+            hash<auto> response0 = rawRequest(srv0.getPort(), "PROPFIND", "/", {"Depth": "infinity"});
+            assertEq(207, response0.status);
+            assertEq(sort(Main::hrefs(response.body)), sort(Main::hrefs(response0.body)));
+        }
+
+        # nothing is made where a link leads to
+        foreach string path in ("/new.txt", "/nowhere") {
+            foreach string method in ("PUT", "POST", "MKCOL", "LOCK", "GET", "PROPFIND", "PROPPATCH", "DELETE") {
+                assertEq(404, rawRequest(port, method, path, NOTHING, method =~ /^P(UT|OST)$/ ? "x" : NOTHING).status,
+                    method + " " + path);
+            }
+            foreach string method in ("COPY", "MOVE") {
+                assertEq(403, rawRequest(port, method, "/dir/x.txt", {"Destination": path}).status, method + " to " + path);
+                assertEq(404, rawRequest(port, method, path, {"Destination": "/dir/y.txt"}).status, method + " " + path);
+            }
+        }
+        foreach string path in ("/out", "/out.txt", "/out/other.txt", "/out/new.txt") {
+            foreach string method in ("PUT", "GET", "PROPFIND", "DELETE") {
+                assertEq(403, rawRequest(port, method, path, NOTHING, method == "PUT" ? "x" : NOTHING).status,
+                    method + " " + path);
+            }
+        }
+        assertEq(before, Main::tree(all.path));
+
+        # a copy has the links, not what they lead to
+        symlink(all.path + "/outside", base + "/dir/out");
+        assertEq(201, rawRequest(port, "COPY", "/dir", {"Destination": "/dir2"}).status);
+        assertEq({"in/": "", "in/back": "-> ..", "out": "-> " + all.path + "/outside", "x.txt": "x"},
+            Main::tree(base + "/dir2"));
+        assertEq(204, rawRequest(port, "DELETE", "/dir2").status);
+        assertEq({"other.txt": "other"}, Main::tree(all.path + "/outside"));
     }
 
     #! a GET or HEAD response reaches the client with field names that are HTTP tokens (RFC 9110 section 5.1): the
@@ -249,6 +946,233 @@ class Main inherits QUnit::Test {
         assertTrue(r.status == 200 || r.status == 201 || r.status == 204, sprintf("bob writes: %d", r.status));
     }
 
+    private pathEncoding() {
+        # the path as received, the decoded path
+        foreach list<string> row in (
+            ("/a%20b", "/a b"),
+            ("/a%2520b", "/a%20b"),
+            ("/50%25", "/50%"),
+            ("/%7Ex~", "/~x~"),
+            ("/%C3%A9", "/é"),
+            ("/%c3%a9", "/é"),
+            ("/é", "/é"),
+            ("/a+b", "/a+b"),
+            ("/a%3Fb%23c", "/a?b#c"),
+            ("/a?b/../c", "/a"),
+            ("/a#b", "/a"),
+            ("/a..b/..c/d../...", "/a..b/..c/d../..."),
+            ("/./a", "/./a"),
+            ("/a%5Cb", "/a\\b"),
+            ("http://h:1/a%20b?c", "/a b"),
+            ("HTTP://u:p@[::1]:1/a", "/a"),
+            ("http://h", ""),
+            ("//h/a", "//h/a"),
+            ("", ""),
+        ) {
+            assertEq(row[1], WebDavHandler::AbstractWebDavHandler::decodePath(row[0]), row[0]);
+        }
+        # all characters that are not reserved are given as they are, others are encoded, and the path is read back
+        foreach list<string> row in (
+            ("/a b/c", "/a%20b/c"),
+            ("/a%20b", "/a%2520b"),
+            ("/%2F", "/%252F"),
+            ("/%7E", "/%257E"),
+            ("/Az09-._~", "/Az09-._~"),
+            ("/é€", "/%C3%A9%E2%82%AC"),
+            ("/a?b#c&d;e+f", "/a%3Fb%23c%26d%3Be%2Bf"),
+            ("/<\"'>[]", "/%3C%22%27%3E%5B%5D"),
+            ("/a\x7fb\x01", "/a%7Fb%01"),
+        ) {
+            string encoded = WebDavHandler::AbstractWebDavHandler::encodePath(row[0]);
+            assertEq(row[1], encoded, row[0]);
+            assertEq(row[0], WebDavHandler::AbstractWebDavHandler::decodePath(encoded), row[0]);
+        }
+        foreach string path in ("/..", "/../a", "/a/..", "/a/../b", "..", "/%2e%2e/a", "/%2E./a", "/a/.%2e", "/a%2Fb",
+            "/a%2fb", "/..%2fa", "/a%00", "/%00", "/a%", "/a%2", "/a%zz", "/%ff", "/a%C3", "http://h/../a",
+            "http://h/a%2Fb") {
+            assertThrows("WEBDAVHANDLER-PATH-ERROR", \WebDavHandler::AbstractWebDavHandler::decodePath(), path);
+        }
+    }
+
+    private encodedNames() {
+        TmpDir root();
+        WebDavHandler::FsWebDavHandler handler(root.path, new TestUserAuthenticator());
+        Server srv(<HttpServerOptionInfo>{"debug": True}, handler);
+        on_exit srv.stop();
+        int port = srv.getPort();
+        code req = hash<auto> sub (string method, string path, *hash<auto> hdr, *data body) {
+            return rawRequest(port, method, path, userHdr("alice", hdr), body);
+        };
+        string lock_body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:lockinfo xmlns:D=\"DAV:\">"
+            "<D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>";
+        string patch_body = "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+            "<D:set><D:prop><x:p xmlns:x=\"urn:x\">v</x:p></D:prop></D:set></D:propertyupdate>";
+        hash<auto> xml = {"Content-Type": "application/xml"};
+        # the name of the file, the name in the responses, another way to write it in a request
+        foreach list<string> row in (
+            ("a b", "a%20b", "%61%20b"),
+            ("50%", "50%25", "5%30%25"),
+            ("a%20b", "a%2520b", "%61%2520b"),
+            ("~x", "~x", "%7Ex"),
+            ("é€", "%C3%A9%E2%82%AC", "%c3%a9%e2%82%ac"),
+            ("a+b&c", "a%2Bb%26c", "a+b&c"),
+            ("q?r#s", "q%3Fr%23s", "q%3fr%23s"),
+            ("%s%d", "%25s%25d", "%25s%25d"),
+        ) {
+            string file = root.path + "/" + row[0];
+            string dir = root.path + "/d" + row[0];
+            string enc = "/" + row[1];
+            string alt = "/" + row[2];
+            string label = row[0];
+            assertEq(201, req("PUT", enc, NOTHING, label).status, label);
+            assertEq(label, ReadOnlyFile::readTextFile(file), label);
+            foreach string path in (enc, alt, alt + "?q=/../x") {
+                hash<auto> r = req("GET", path);
+                assertEq(200, r.status, path);
+                assertEq(label, r.body.toString(), path);
+            }
+            # all responses give the same address
+            foreach string path in (enc, alt) {
+                hash<auto> r = req("PROPFIND", path, {"Depth": "0"});
+                assertEq(207, r.status, path);
+                assertEq((enc,), Main::hrefs(r.body), path);
+                r = req("PROPPATCH", path, xml, patch_body);
+                assertEq(207, r.status, path);
+                assertEq((enc,), Main::hrefs(r.body), path);
+            }
+            assertTrue(inlist(enc, Main::hrefs(req("PROPFIND", "/", {"Depth": "1"}).body)), label);
+
+            # a lock holds for the file, however it is named
+            hash<auto> r = req("LOCK", alt, xml + {"Timeout": "Second-60"}, lock_body);
+            assertEq(200, r.status, label);
+            assertEq((enc,), Main::hrefs(r.body), label);
+            string token = Main::lockToken(r.body);
+            foreach string path in (enc, alt) {
+                assertEq(423, req("PUT", path, NOTHING, "x").status, path);
+                assertEq(423, req("LOCK", path, xml, lock_body).status, path);
+                # the resource in the If header is the same file in every form
+                foreach string tagged in (enc, alt, sprintf("http://127.0.0.1:%d%s", port, alt)) {
+                    hash<auto> cond = {"If": sprintf("<%s> (<%s>)", tagged, token)};
+                    r = req("PUT", path, cond, label);
+                    assertTrue(r.status == 200 || r.status == 201 || r.status == 204, sprintf("%s: %s", path, tagged));
+                }
+                # another file is not
+                assertEq(412, req("PUT", path, {"If": sprintf("<%sx> (<%s>)", enc, token)}, "x").status, path);
+            }
+            assertEq(label, ReadOnlyFile::readTextFile(file), label);
+            assertEq(204, req("UNLOCK", enc, {"Lock-Token": "<" + token + ">"}).status, label);
+
+            # a collection with the name; the Destination header is a path or a URL
+            assertEq(201, req("MKCOL", "/d" + row[1]).status, label);
+            assertTrue(is_dir(dir), label);
+            assertEq(201, req("COPY", enc, {"Destination": "/d" + row[1] + enc}).status, label);
+            assertEq(label, ReadOnlyFile::readTextFile(dir + "/" + row[0]), label);
+            assertEq(201, req("MOVE", enc, {"Destination": sprintf("http://127.0.0.1:%d/d%s%s2", port, row[1], enc)})
+                .status, label);
+            assertFalse(is_file(file), label);
+            assertEq({row[0]: label, row[0] + "2": label}, Main::tree(dir), label);
+            list<string> expected = ("/d" + row[1], "/d" + row[1] + enc, "/d" + row[1] + enc + "2");
+            foreach string depth in ("1", "infinity") {
+                assertEq(expected, sort(Main::hrefs(req("PROPFIND", "/d" + row[1], {"Depth": depth}).body)), label);
+            }
+            # every address in a list can be used as it is
+            foreach string href in (Main::hrefs(req("PROPFIND", "/", {"Depth": "infinity"}).body)) {
+                assertEq(207, req("PROPFIND", href, {"Depth": "0"}).status, href);
+            }
+            assertEq(204, req("DELETE", "/d" + row[2]).status, label);
+            assertFalse(is_dir(dir), label);
+            # the texts of errors have the name
+            r = req("GET", enc);
+            assertEq(404, r.status, label);
+        }
+    }
+
+    #! A file with a stored name "a%20b" is listed as "a%2520b" and can be used with this address only
+    private storedEncodedName() {
+        TmpDir root();
+        Main::writeFile(root.path + "/a%20b", "stored");
+        Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(root.path));
+        on_exit srv.stop();
+        int port = srv.getPort();
+        assertEq(("/", "/a%2520b"), sort(Main::hrefs(rawRequest(port, "PROPFIND", "/", {"Depth": "1"}).body)));
+        assertEq("stored", rawRequest(port, "GET", "/a%2520b").body.toString());
+        # the address "a%20b" names the file "a b"
+        foreach string method in ("GET", "DELETE") {
+            assertEq(404, rawRequest(port, method, "/a%20b").status, method);
+        }
+        assertEq(404, rawRequest(port, "PROPFIND", "/a%20b", {"Depth": "0"}).status);
+        assertEq(201, rawRequest(port, "PUT", "/a%20b", NOTHING, "new").status);
+        assertEq("stored", ReadOnlyFile::readTextFile(root.path + "/a%20b"));
+        assertEq("new", ReadOnlyFile::readTextFile(root.path + "/a b"));
+        # the file is renamed, moved back, and deleted
+        assertEq(201, rawRequest(port, "MOVE", "/a%2520b", {"Destination": "/c"}).status);
+        assertEq("stored", ReadOnlyFile::readTextFile(root.path + "/c"));
+        assertFalse(is_file(root.path + "/a%20b"));
+        assertEq(201, rawRequest(port, "MOVE", "/c", {"Destination": "/a%2520b"}).status);
+        assertEq("stored", ReadOnlyFile::readTextFile(root.path + "/a%20b"));
+        assertEq(204, rawRequest(port, "DELETE", "/a%2520b").status);
+        assertFalse(is_file(root.path + "/a%20b"));
+        assertTrue(is_file(root.path + "/a b"));
+    }
+
+    #! Nothing is changed by a request with a path that cannot be used, in every place for a path
+    private refusedPaths() {
+        TmpDir root();
+        mkdir(root.path + "/d");
+        map Main::writeFile(root.path + "/" + $1, $1), ("a", "d/b", "%", "a%2Fb");
+        Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(root.path));
+        on_exit srv.stop();
+        int port = srv.getPort();
+        hash<string, string> before = Main::tree(root.path);
+        foreach string path in ("/d/../a", "/d/%2e%2e/a", "/d/%2E%2E/a", "/d/.%2e", "/d%2Fb", "/d%2fb", "/%2Fa",
+            "/a%00", "/a%00.txt", "/%", "/a%2", "/a%zz", "/%ff", "/%C3") {
+            foreach string method in ("GET", "HEAD", "OPTIONS", "PUT", "DELETE", "MKCOL", "PROPFIND", "PROPPATCH",
+                "LOCK", "UNLOCK") {
+                assertEq(400, rawRequest(port, method, path, NOTHING, method == "PUT" ? "x" : NOTHING).status,
+                    method + " " + path);
+            }
+            string url = sprintf("http://127.0.0.1:%d%s", port, path);
+            foreach string method in ("COPY", "MOVE") {
+                assertEq(400, rawRequest(port, method, path, {"Destination": "/new"}).status, method + " " + path);
+                foreach string dest in (path, url) {
+                    assertEq(400, rawRequest(port, method, "/a", {"Destination": dest}).status, method + " to " + dest);
+                }
+            }
+            # the resources of an If header, also behind a list that is true
+            foreach string cond in (sprintf("<%s> ([\"x\"])", path), sprintf("<%s> ([\"x\"])", url),
+                sprintf("</none> (Not [\"x\"]) <%s> ([\"x\"])", path)) {
+                assertEq(400, rawRequest(port, "PUT", "/a", {"If": cond}, "x").status, cond);
+            }
+            assertEq(before, Main::tree(root.path), path);
+        }
+    }
+
+    private basePath() {
+        TmpDir root();
+        Main::writeFile(root.path + "/a b", "text");
+        # the base path of the handler, the base path in a request, the base path in the responses
+        foreach list<string> row in (
+            ("/my dav", "/my%20dav", "/my%20dav"),
+            ("/my dav/", "/m%79%20dav", "/my%20dav"),
+            ("/x%20y", "/x%2520y", "/x%2520y"),
+            ("/a.c", "/a.c", "/a.c"),
+            ("/", "", ""),
+        ) {
+            Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(root.path, NOTHING,
+                row[0]));
+            on_exit srv.stop();
+            int port = srv.getPort();
+            assertEq("text", rawRequest(port, "GET", row[1] + "/a%20b").body.toString(), row[0]);
+            assertEq((row[2] + "/a%20b",), Main::hrefs(rawRequest(port, "PROPFIND", row[1] + "/a%20b", {"Depth": "0"})
+                .body), row[0]);
+            # the base path is not an expression, and a longer name is not the base path
+            if (row[0] == "/a.c") {
+                assertEq(404, rawRequest(port, "GET", "/abc/a%20b").status);
+                assertEq(404, rawRequest(port, "GET", "/a.ca%20b").status);
+            }
+        }
+    }
+
     private pathTraversal() {
         TmpDir root();
         Dir d();
@@ -279,36 +1203,36 @@ class Main inherits QUnit::Test {
         # read traversal: the secret file outside the root must never be served, and the response must be refused
         foreach string path in ("/../outside/secret.txt", "/sub/../../outside/secret.txt", "//../outside/secret.txt") {
             hash<auto> r = rawRequest(port, "GET", path);
-            assertEq(403, r.status, "GET " + path);
+            assertEq(400, r.status, "GET " + path);
             assertFalse(exists r.body && r.body =~ /TOP-SECRET/, "no leak: GET " + path);
         }
         # directory listing outside the root must be refused
-        assertEq(403, rawRequest(port, "PROPFIND", "/../outside", {"Depth": "1"}).status);
+        assertEq(400, rawRequest(port, "PROPFIND", "/../outside", {"Depth": "1"}).status);
 
         # write methods outside the root must be refused and must not change the filesystem
-        assertEq(403, rawRequest(port, "PUT", "/../outside/put.txt", NOTHING, "x").status);
+        assertEq(400, rawRequest(port, "PUT", "/../outside/put.txt", NOTHING, "x").status);
         assertFalse(is_file(outside + "/put.txt"));
-        assertEq(403, rawRequest(port, "MKCOL", "/../outside/newdir").status);
+        assertEq(400, rawRequest(port, "MKCOL", "/../outside/newdir").status);
         assertFalse(is_dir(outside + "/newdir"));
         {
             File f();
             f.open2(outside + "/delme.txt", O_CREAT | O_WRONLY | O_TRUNC);
             f.write("x");
         }
-        assertEq(403, rawRequest(port, "DELETE", "/../outside/delme.txt").status);
+        assertEq(400, rawRequest(port, "DELETE", "/../outside/delme.txt").status);
         assertTrue(is_file(outside + "/delme.txt"));
 
         # COPY/MOVE must enforce containment on both the source path and the Destination header
-        assertEq(403, rawRequest(port, "COPY", "/inside.txt", {"Destination": "/../outside/copied.txt"}).status);
+        assertEq(400, rawRequest(port, "COPY", "/inside.txt", {"Destination": "/../outside/copied.txt"}).status);
         assertFalse(is_file(outside + "/copied.txt"));
-        assertEq(403, rawRequest(port, "COPY", "/../outside/secret.txt", {"Destination": "/stolen.txt"}).status);
+        assertEq(400, rawRequest(port, "COPY", "/../outside/secret.txt", {"Destination": "/stolen.txt"}).status);
         assertFalse(is_file(base + "/stolen.txt"));
         {
             File f();
             f.open2(base + "/tomove.txt", O_CREAT | O_WRONLY | O_TRUNC);
             f.write("m");
         }
-        assertEq(403, rawRequest(port, "MOVE", "/tomove.txt", {"Destination": "/../outside/moved.txt"}).status);
+        assertEq(400, rawRequest(port, "MOVE", "/tomove.txt", {"Destination": "/../outside/moved.txt"}).status);
         assertFalse(is_file(outside + "/moved.txt"));
         assertTrue(is_file(base + "/tomove.txt"));
 
@@ -376,6 +1300,13 @@ class Main inherits QUnit::Test {
         assertEq(207, response.status_code);
         assertEq(MimeTypeXml, response."content-type".split(";")[0]);
         assertTrue(response.body =~ /café/);
+        # a request without an XML body gives the property in its namespace, with a prefix of the response
+        for (int i = 0; i < 3; ++i) {
+            response = client.send(NOTHING, "PROPFIND", "/resource", {"Depth": "0"});
+            assertEq(207, response.status_code);
+            assertEq("urn:test", (response.body =~ x/xmlns:(ns\d+)="(urn:test)"/)[1], response.body);
+            assertRegex("<ns\\d+:label>café</ns\\d+:label>", response.body);
+        }
         # An ordinary resource GET must retain its own media type and bytes.
         response = client.send(NOTHING, "GET", "/resource", NOTHING, True);
         assertEq(MimeTypeOctetStream, response."content-type".split(";")[0]);
@@ -586,6 +1517,41 @@ class Main inherits QUnit::Test {
         assertEq(content, resp.body);
     }
 } # class Main
+
+#! authorizes no request
+class ClosedHandler inherits WebDavHandler::FsWebDavHandler {
+    constructor(string path, *HttpServer::AbstractAuthenticator auth, AbstractWebDavPropertyHandler property_handler)
+            : FsWebDavHandler(path, auth, property_handler) {
+    }
+
+    private *hash<HttpResponseInfo> checkAuth(string method, hash<auto> cx, hash<auto> hdr, *data body) {
+        return response(401, "%s", "not authorized");
+    }
+}
+
+#! keeps the messages that are logged
+class TestLog inherits LoggerAppenderWithLayout {
+    private {
+        list<string> messages();
+        Mutex lock();
+    }
+
+    constructor() : LoggerAppenderWithLayout("log", new LoggerLayoutPattern("%m")) {
+        open();
+    }
+
+    processEventImpl(int type, auto params) {
+        if (type == EVENT_LOG) {
+            AutoLock al(lock);
+            push messages, params.toString();
+        }
+    }
+
+    list<string> get() {
+        AutoLock al(lock);
+        return messages;
+    }
+}
 
 class TestAppender inherits LoggerAppenderWithLayout {
     constructor() : LoggerAppenderWithLayout("test", new LoggerLayoutPattern("%d T%t [%p]: %m%n")) {
