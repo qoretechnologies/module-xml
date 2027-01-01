@@ -174,12 +174,70 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         }
     }
 
+    #! Returns @ref True if the path is a symbolic link below the root directory
+    private bool isLink(string path) {
+        # the root directory is served as a directory, also if it is given as a link
+        return path + "/" != basePath && is_link(path);
+    }
+
+    #! Returns @ref True if the source and the destination of a copy are the same or one holds the other
+    /** The entries are compared, not the texts of their paths: a symbolic link in a parent directory, or another case in
+        a file system that ignores it, gives the same entry another path.  A link itself is an entry of its own; as the
+        destination it is replaced and what it leads to stays
+
+        @param src_path the source, which exists
+        @param dest_path the destination, whose parent directory exists
+        @param members if the members of the source are copied: only then a destination below the source is found
+    */
+    private bool overlaps(string src_path, string dest_path, bool members) {
+        string src = getEntryPath(src_path);
+        string dest = getEntryPath(dest_path);
+        return FsWebDavHandler::isWithin(src, dest)
+            # what a link leads to must not be replaced with the link
+            || FsWebDavHandler::isWithin(normalize_dir(realpath(src_path)), dest)
+            || (members && FsWebDavHandler::isWithin(dest, src));
+    }
+
+    #! Returns the path of an entry with the symbolic links in its parent directories resolved
+    private string getEntryPath(string path) {
+        return path + "/" == basePath
+            ? realBasePath.substr(0, -1)
+            : normalize_dir(realpath(dirname(path)) + "/" + basename(path));
+    }
+
+    #! Returns @ref True if a path is the given entry or below it
+    /** @param path a path without symbolic links in its parent directories; it does not have to exist
+        @param entry the path of the entry, also without links in its parent directories
+    */
+    private static bool isWithin(string path, string entry) {
+        if ((path + "/").substr(0, entry.length() + 1) == entry + "/") {
+            return True;
+        }
+        *hash<StatInfo> info = hlstat(entry);
+        # no file numbers: only the paths can be compared
+        if (!info.inode) {
+            return False;
+        }
+        while (True) {
+            *hash<StatInfo> h = hlstat(path);
+            if (h && h.dev == info.dev && h.inode == info.inode) {
+                return True;
+            }
+            string parent = dirname(path);
+            if (parent == path) {
+                return False;
+            }
+            path = parent;
+        }
+        return False;
+    }
+
     #! Returns @ref True if the property handler uses the file, or one below the directory, for itself
     private bool holdsHandlerPath(string path) {
         if (isHandlerPath(path)) {
             return True;
         }
-        if (is_link(path) || !is_dir(path)) {
+        if (isLink(path) || !is_dir(path)) {
             return False;
         }
         Dir d();
@@ -200,7 +258,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         if (isHandlerPath(dest_path)) {
             return True;
         }
-        if (is_link(src_path) || !is_dir(src_path)) {
+        if (isLink(src_path) || !is_dir(src_path)) {
             return holdsHandlerPath(dest_path);
         }
         Dir d();
@@ -213,9 +271,15 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         return False;
     }
 
-    #! Removes a file or a directory; files of the property handler stay, with the directories that hold them
+    #! Removes a file, a link or a directory; files of the property handler stay, with the directories that hold them
     private removeResource(string path) {
-        if (!holdsHandlerPath(path)) {
+        if (isHandlerPath(path)) {
+            return;
+        }
+        if (isLink(path)) {
+            # what it leads to stays
+            FsUtil::remove_file(path);
+        } else if (!holdsHandlerPath(path)) {
             FsUtil::remove_path(path);
         } else if (is_dir(path)) {
             Dir d();
@@ -225,15 +289,17 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     }
 
     #! Copies a file or a directory without the files of the property handler
-    /** @param src_path the source
+    /** A symbolic link is copied as a link
+
+        @param src_path the source
         @param dest_path the destination: a directory there has files of the property handler only
     */
     private copyResource(string src_path, string dest_path) {
         if (isHandlerPath(src_path)) {
             return;
         }
-        if (!is_dir(dest_path) && !holdsHandlerPath(src_path)) {
-            FsUtil::copy_path(src_path, dest_path);
+        if (isLink(src_path) || !is_dir(src_path)) {
+            FsUtil::copy_file(src_path, dest_path);
             return;
         }
         bool created = !is_dir(dest_path);
@@ -1667,6 +1733,11 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             throw "403", "Cannot MOVE with specified depth";
         }
 
+        # refused before anything is changed
+        if (!hstat(src_path)) {
+            throw "404", sprintf("%s: %s", src_path, strerror());
+        }
+
         # copy to self -> 403
         if (src_path == dest_path) {
             throw "403", "Cannot copy to self";
@@ -1683,13 +1754,17 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             throw "409", "Target collection does not exist";
         }
 
+        bool shallow = depth == "0" && is_dir(src_path);
+        # a copy without the members of the source can go below the source
+        if (overlaps(src_path, dest_path, !shallow && !isLink(src_path))) {
+            throw "403", "The source and the destination must not be the same or contain each other";
+        }
+
         # check Overwrite header
-        bool created = !hstat(dest_path);
+        bool created = !hlstat(dest_path);
         if (!created && hdr.overwrite == "F") {
             throw "412", "Target does exist and it cannot be overwriten";
         }
-        bool shallow = depth == "0" && is_dir(src_path);
-        # refused before anything is changed
         if (!shallow && replacesHandlerPath(src_path, dest_path)) {
             throw "403", "Cannot replace a file of the property handler";
         }
