@@ -32,6 +32,11 @@ const ResponseBody = ("result": 99.9);
 class SimpleSoapHandler inherits SoapHandler {
     public {
         list msglogs;
+
+        #! operation names of the conversions made, while this is set
+        *list<string> conversions;
+        #! called for each conversion, if set, with the number of the conversion and the code that converts
+        *code<auto(int, code<auto()>)> run_conversion;
     }
     constructor(HttpServer::AbstractAuthenticator auth, *code n_getLogMessage, bool dbg = False, *int n_max_message_size)
             : SoapHandler(auth, n_getLogMessage, dbg, n_max_message_size) {
@@ -40,11 +45,21 @@ class SimpleSoapHandler inherits SoapHandler {
     nothing msglog(hash cx, hash msg) {
         push msglogs, msg;
     }
+
+    private auto convertMessage(hash<auto> cx, code<auto()> convert) {
+        if (!exists conversions) {
+            return SoapHandler::convertMessage(cx, convert);
+        }
+        push conversions, cx.operation.name;
+        return run_conversion ? run_conversion(conversions.size(), convert) : convert();
+    }
 }
 
 class TestSoapServer inherits HttpServer {
     public {
         SimpleSoapHandler soap;
+        #! the calls of getCompanyInfo()
+        int info_calls = 0;
         string opname;
         auto mdata;
         auto rdata;
@@ -81,6 +96,7 @@ class TestSoapServer inherits HttpServer {
     }
 
     hash getCompanyInfo(hash cx, hash h) {
+        ++info_calls;
         if (h.tickerSymbol == "ERR") {
             throw "getCompanyInfoFault", "a terrible error occurred", {"err": "err1", "desc": "desc1", "arg": 100};
         }
@@ -223,6 +239,8 @@ class SoapHandlerTest inherits QUnit::Test {
 
         # add test cases
         addTestCase("issue 2804", \issue2804());
+        addTestCase("conversions of messages", \conversionTest());
+        addTestCase("conversions that reach a limit", \conversionLimitTest());
         addTestCase("WSDL address", \wsdlAddressTest());
         addTestCase("issue 2783", \issue2783());
         addTestCase("simpleTest", \simpleTest());
@@ -261,6 +279,107 @@ class SoapHandlerTest inherits QUnit::Test {
         string nsprefix = (ex.arg.Detail.keys()[0] =~ x/^([^:]+):GetCompanyInfoFault$/)[0];
         assertEq("err1", ex.arg.Detail.(nsprefix + ":GetCompanyInfoFault").(nsprefix + ":err"));
         assertEq("desc1", ex.arg.Detail.(nsprefix + ":GetCompanyInfoFault").(nsprefix + ":desc"));
+    }
+
+    # each message is converted once by the method that a subclass can reimplement
+    conversionTest() {
+        on_exit {
+            server.soap.conversions = NOTHING;
+            server.soap.run_conversion = NOTHING;
+        }
+        SoapClient sc({"wsdl": WsdlUrl1, "url": url1});
+        hash<auto> h = {"body": {"tickerSymbol": "QORE"}};
+        hash<auto> expected = sc.call("getCompanyInfo", h);
+
+        # the request and the response
+        server.soap.conversions = ();
+        assertEq(expected, sc.call("getCompanyInfo", h));
+        assertEq(("getCompanyInfo", "getCompanyInfo"), server.soap.conversions);
+
+        # the request and the declared fault
+        server.soap.conversions = ();
+        assertThrows("SOAP-SERVER-FAULT-RESPONSE", "a terrible error occurred", \sc.call(),
+            ("getCompanyInfo", {"body": {"tickerSymbol": "ERR"}}));
+        assertEq(("getCompanyInfo", "getCompanyInfo"), server.soap.conversions);
+
+        # in a sandbox
+        Program pgm(PO_NEW_STYLE);
+        SandboxManager mgr();
+        mgr.setCPUTimeLimit(60000);
+        pgm.setSandboxManager(mgr);
+        server.soap.conversions = ();
+        server.soap.run_conversion = auto sub (int i, code<auto()> convert) {
+            return SandboxManager::callGoverned(convert, pgm);
+        };
+        assertEq(expected, sc.call("getCompanyInfo", h));
+        assertEq(2, server.soap.conversions.size());
+    }
+
+    # the client is told that the message cannot be processed, and nothing else
+    conversionLimitTest() {
+        on_exit {
+            server.soap.conversions = NOTHING;
+            server.soap.run_conversion = NOTHING;
+        }
+        const string Secret = "a detail of the limit";
+        hash<string, string> wsdls = {
+            # the WSDL has a SOAP 1.2 binding
+            "12": WSDLLib::getFileFromURL(WsdlUrl1),
+            "11": replace(WSDLLib::getFileFromURL(WsdlUrl1), SOAP_12_NS, SOAP_11_NS),
+        };
+        foreach hash<auto> version in (wsdls.pairIterator()) {
+            SoapClient sc({"wsdl": version.value, "url": version.key == "12"
+                ? url1 : sprintf("http://%s:%d/CompanyInfoService11", parse_url(url1).host, serverPort)});
+            foreach string err in ("SANDBOX-TIMEOUT", "SANDBOX-MEMORY-LIMIT") {
+                # 1: the request; 2: the response or the declared fault
+                foreach hash<auto> row in (
+                    {"conversion": 1, "symbol": "QORE", "calls": 0},
+                    {"conversion": 2, "symbol": "QORE", "calls": 1},
+                    {"conversion": 2, "symbol": "ERR", "calls": 1},
+                ) {
+                    string label = sprintf("SOAP %s, %s, conversion %d, %s", version.key, err, row.conversion,
+                        row.symbol);
+                    server.soap.conversions = ();
+                    server.soap.run_conversion = auto sub (int i, code<auto()> convert) {
+                        if (i == row.conversion) {
+                            throw err, Secret, {"limit": Secret};
+                        }
+                        return convert();
+                    };
+                    int calls = server.info_calls;
+                    hash<auto> info;
+                    hash<ExceptionInfo> ex;
+                    try {
+                        sc.call(\info, "getCompanyInfo", {"body": {"tickerSymbol": row.symbol}});
+                    } catch (hash<ExceptionInfo> ex1) {
+                        ex = ex1;
+                    }
+                    assertEq("SOAP-SERVER-FAULT-RESPONSE", ex.err, label);
+                    assertEq(calls + row.calls, server.info_calls, label + ": calls of the method");
+                    assertEq(row.conversion, server.soap.conversions.size(), label + ": conversions");
+                    string fault = sprintf("%y", ex.arg) + info."response-body";
+                    assertRegex("SOAP-PROCESSING-ERROR: the message cannot be processed", fault, label);
+                    assertRegex(version.key == "12" ? "Receiver" : "Server", fault, label);
+                    assertNRegex(Secret + "|SANDBOX|a terrible error", fault, label);
+                }
+            }
+            # the next call is answered
+            server.soap.conversions = NOTHING;
+            assertEq(99.9, sc.call("getCompanyInfo", {"body": {"tickerSymbol": "QORE"}}).body.result);
+        }
+
+        # the limit of a sandbox
+        Program pgm(PO_NEW_STYLE);
+        SandboxManager mgr();
+        mgr.setMemoryLimit(1);
+        pgm.setSandboxManager(mgr);
+        server.soap.conversions = ();
+        server.soap.run_conversion = auto sub (int i, code<auto()> convert) {
+            return SandboxManager::callGoverned(convert, pgm);
+        };
+        SoapClient sc({"wsdl": WsdlUrl1, "url": url1});
+        assertThrows("SOAP-SERVER-FAULT-RESPONSE", "SOAP-PROCESSING-ERROR: the message cannot be processed",
+            \sc.call(), ("getCompanyInfo", {"body": {"tickerSymbol": strmul("Q", 100000)}}));
     }
 
     # the address of the service in the WSDL that the handler returns is a URL of the listener

@@ -43,7 +43,7 @@
 %modern
 
 module SoapHandler {
-    version = "0.3.4";
+    version = "0.3.5";
     desc = "SoapHandler module";
     author = "David Nichols <david@qore.org>";
     url = "http://qore.org";
@@ -204,6 +204,11 @@ hash<auto> sub get_quote(hash<auto> cx, string symbol) {
 */
 
 /** @page soaphandlerreleasenotes SoapHandler Release Notes
+
+    @section soaphandler_0_3_5 SoapHandler 0.3.5
+    - a subclass can reimplement SoapHandler::convertMessage() to run each conversion between a message and the values
+      of an operation under limits of its own, such as those of a sandbox; a conversion that reaches a limit is answered
+      with a \c Receiver fault with the reason \c SOAP-PROCESSING-ERROR
 
     @section soaphandler_0_3_4 SoapHandler 0.3.4
     - <b>Security fix</b>: code of a restricted %Program that the handler calls with the request context, such as a
@@ -376,7 +381,7 @@ public namespace SoapHandler {
     #! SoapHandler implementation; to be registered as a request handler in the HttpServer class
     public class SoapHandler inherits public AbstractHttpRequestHandler {
         #! version of the SoapHandler implementation
-        const Version = "0.3.4";
+        const Version = "0.3.5";
 
         #! The keys of the request context that the handler adds for the code that it calls, which the code of a
         #! restricted %Program gets also when the request is filtered for it (qore#7303)
@@ -1526,10 +1531,13 @@ class LoggingSoapHandler inherits SoapHandler {
                         : WSA_SOAP_FAULT_ACTION, exists cx.addressing_delivery_timeout);
                 }
                 WsaOutputScope addressing_scope(fault_maps);
-                hash<auto> response = from_header_processor || !method.operation.hasFault(error.err)
-                    ? method.operation.serializeHeaderFault(error.arg, error.desc ?? "no description provided", method.binding)
-                    : method.operation.serializeFault(error.err, error.desc ?? "no description provided", error.arg,
-                        header, NOTHING, NOTHING, NOTHING, NOTHING, method.binding);
+                hash<auto> response = convertWithinLimits(cx, hash<auto> sub () {
+                    return from_header_processor || !method.operation.hasFault(error.err)
+                        ? method.operation.serializeHeaderFault(error.arg, error.desc ?? "no description provided",
+                            method.binding)
+                        : method.operation.serializeFault(error.err, error.desc ?? "no description provided", error.arg,
+                            header, NOTHING, NOTHING, NOTHING, NOTHING, method.binding);
+                });
                 response.code = soap12 ? 400 : 500;
                 if (fault_maps && fault_maps.to != WSA_ANONYMOUS) {
                     return deliver(cx, response, fault_maps, soap12);
@@ -1540,6 +1548,43 @@ class LoggingSoapHandler inherits SoapHandler {
                 if (ex.err == "PROGRAM-INTERRUPTED" || ex.err == "THREAD-CANCELLED") { rethrow; }
                 if (method.err_func) { call_function(method.err_func, getContextForCallback(method.err_func, cx), ex); }
                 rethrow;
+            }
+        }
+
+        #! Converts a message to the values of an operation, or values to a message, by calling the given code
+        /** This method is called for the arguments of a request, for the response and for a fault that the operation
+            declares.  It can be reimplemented to run the code under limits, such as those of a sandbox
+            (SandboxManager::callGoverned()).  The reimplemented method must call the code exactly once, on the calling
+            thread, and return its value.
+
+            An error that says that a limit of a sandbox was reached is not given to the client: the client gets a
+            \c Receiver fault with the reason \c SOAP-PROCESSING-ERROR.
+
+            @param cx the call context of the operation; \c operation is the operation and \c cmark the context marker
+            given to addMethod()
+            @param convert the code to call
+
+            @return the return value of the code
+
+            @since %SoapHandler 0.3.5
+        */
+        private auto convertMessage(hash<auto> cx, code<auto()> convert) {
+            return convert();
+        }
+
+        #! Calls convertMessage() and hides what the error of a limit says
+        final private auto convertWithinLimits(hash<auto> cx, code<auto()> convert) {
+            try {
+                return convertMessage(cx, convert);
+            } catch (hash<ExceptionInfo> ex) {
+                if (!inlist(ex.err, ("SANDBOX-TIMEOUT", "SANDBOX-MEMORY-LIMIT"))) {
+                    rethrow;
+                }
+                SoapHandler::log(cx, "the conversion of a message of operation %y reached a limit: %s: %s",
+                    cx.operation.name, ex.err, ex.desc);
+                throw "SOAP-PROCESSING-ERROR", "the message cannot be processed", <SoapFaultOptions>{
+                    "code": new XsdQNameValue(SOAP_12_ENV, SoapFaultReceiver),
+                };
             }
         }
 
@@ -1564,15 +1609,21 @@ class LoggingSoapHandler inherits SoapHandler {
                     @assert(reqsoap12);
                     args = NOTHING;
                 } else if (method.parseUrlOnly) {
-                    args = method.http_binding.deserializeRequestPath(method.operation, method.http_request_path);
+                    args = convertWithinLimits(cx, auto sub () {
+                        return method.http_binding.deserializeRequestPath(method.operation, method.http_request_path);
+                    });
                 } else if (method.xml_values) {
                     if (!exists xml_body) {
                         throw "SOAP-DESERIALIZATION-ERROR", "retained XML decoding requires a SOAP XML message";
                     }
-                    args = method.operation.deserializeXmlRequest(xml_body, method.binding, args."^mime-parts^");
+                    args = convertWithinLimits(cx, auto sub () {
+                        return method.operation.deserializeXmlRequest(xml_body, method.binding, args."^mime-parts^");
+                    });
                 } else {
-                    args = method.operation.deserializeRequest(args, method.binding, method.preserve_types ?? False,
-                        method.request_mime_format);
+                    args = convertWithinLimits(cx, auto sub () {
+                        return method.operation.deserializeRequest(args, method.binding, method.preserve_types ?? False,
+                            method.request_mime_format);
+                    });
                 }
             } catch (hash<ExceptionInfo> ex) {
                 if (ex.err == "PROGRAM-INTERRUPTED" || ex.err == "THREAD-CANCELLED") { rethrow; }
@@ -1652,8 +1703,10 @@ class LoggingSoapHandler inherits SoapHandler {
                     # An MTOM request shows that the client accepts an MTOM response.
                     *int threshold = request_mtom ? mtom_threshold : NOTHING;
                     SoapMtomScope mtom_scope(exists threshold, threshold ?? MTOM_THRESHOLD);
-                    h += method.operation.serializeResponse(rv, header, NOTHING, NOTHING, response_soap12, NOTHING,
-                        method.binding, NOTHING, method.response_mime_format);
+                    h += convertWithinLimits(cx, hash<auto> sub () {
+                        return method.operation.serializeResponse(rv, header, NOTHING, NOTHING, response_soap12, NOTHING,
+                            method.binding, NOTHING, method.response_mime_format);
+                    });
                     if (reply_maps && reply_maps.to != WSA_ANONYMOUS) {
                         return deliver(cx, h, reply_maps, reqsoap12);
                     }
