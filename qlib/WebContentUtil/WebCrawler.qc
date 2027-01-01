@@ -269,6 +269,9 @@ public class WebCrawler {
         int num_links_left = 0;
         # their size in bytes
         int size_links_left = 0;
+        # the limits of num_links_left and size_links_left; the second one is also the limit for the links of a page
+        int max_links_left = MaxLinksLeft;
+        int max_links_left_size = MaxLinksLeftSize;
         # if URLs were dropped, as links_left was full or as a page had too many
         bool links_dropped = False;
         # the errors of sitemaps that were reported: a sitemap can be read twice
@@ -624,10 +627,11 @@ public class WebCrawler {
     */
     private keepLinks(hash<auto> links, bool first) {
         int num = links.urls.size() - links.pos;
-        if (!first && (num_links_left + num > MaxLinksLeft || size_links_left + links.size > MaxLinksLeftSize)) {
+        if (!first && (num_links_left + num > max_links_left
+                || size_links_left + links.size > max_links_left_size)) {
             links_dropped = True;
-            int max_num = min(num, MaxLinksLeft - num_links_left);
-            int max_size = MaxLinksLeftSize - size_links_left;
+            int max_num = min(num, max_links_left - num_links_left);
+            int max_size = max_links_left_size - size_links_left;
             int size = 0;
             for (num = 0; num < max_num; ++num) {
                 int url_size = links.urls[links.pos + num].size();
@@ -1411,7 +1415,7 @@ return c.run();
             return HtmlExtractor::extractLinks(html, page_url, {
                 "max_url_length": MaxUrlLength,
                 "long_url_filter": bool sub (string url) { return isLongUrlWanted(url, url_scope); },
-                "max_total_size": MaxLinksLeftSize,
+                "max_total_size": max_links_left_size,
             });
         } catch (hash<ExceptionInfo> ex) {
             return <LinkInfo>{};

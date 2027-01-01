@@ -272,6 +272,10 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         if (isHandlerPath(dest_path)) {
             return True;
         }
+        # a link is replaced as a link: nothing in the directory that it leads to is
+        if (isLink(dest_path)) {
+            return False;
+        }
         if (isLink(src_path) || !is_dir(src_path)) {
             return holdsHandlerPath(dest_path);
         }
@@ -1776,7 +1780,8 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         string src = getEntryPath(src_path);
         string dest = getEntryPath(dest_path);
 
-        bool shallow = depth == "0" && is_dir(src);
+        # a link has no members: it is copied as a link with each depth
+        bool shallow = depth == "0" && !isLink(src) && is_dir(src);
         # a copy without the members of the source can go below the source
         if (overlaps(src, dest, !shallow && !isLink(src))) {
             throw "403", "The source and the destination must not be the same or contain each other";

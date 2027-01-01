@@ -168,59 +168,22 @@ string n = UrlNormalizer::normalize("https://example.com/docs/../api/?b=2&a=1#to
         @return string with %xx sequences for unreserved characters decoded
     */
     private static string decodeUnreservedPercentEncodings(string s) {
-        # Match %XX where XX is two hex digits.
-        # We use a callback-style replacement: scan and rebuild.
-        string result = "";
-        int i = 0;
-        int sz = s.size();
-        while (i < sz) {
-            if (s[i] == "%" && i + 2 < sz) {
-                string hex = s.substr(i + 1, 2);
-                if (hex =~ /^[0-9a-fA-F]{2}$/) {
-                    int byte = UrlNormalizer::hexToInt(hex);
-                    # Unreserved set: A-Z (65-90), a-z (97-122), 0-9 (48-57),
-                    # hyphen 45, period 46, underscore 95, tilde 126
-                    if ((byte >= 65 && byte <= 90)
-                            || (byte >= 97 && byte <= 122)
-                            || (byte >= 48 && byte <= 57)
-                            || byte == 45 || byte == 46 || byte == 95 || byte == 126) {
-                        result += chr(byte);
-                        i += 3;
-                        continue;
-                    }
-                    # Keep the percent-encoded form, but uppercase the hex digits
-                    # for canonical form (RFC 3986 §6.2.2.1)
-                    result += "%" + hex.upr();
-                    i += 3;
-                    continue;
-                }
-            }
-            result += s[i];
-            ++i;
+        if (s.find("%") < 0) {
+            return s;
         }
-        return result;
-    }
-
-    #! Parse a 2-character hex string to an int (0-255)
-    /** @param hex 2-character hex string (case-insensitive)
-        @return integer value 0-255
-    */
-    private static int hexToInt(string hex) {
-        int result = 0;
-        for (int i = 0; i < hex.size(); ++i) {
-            int c = hex[i].lwr().toInt();  # toInt on a single-char string returns 0
-            string ch = hex[i];
-            int v;
-            if (ch >= "0" && ch <= "9") {
-                v = ord(ch) - ord("0");
-            } else if (ch >= "a" && ch <= "f") {
-                v = ord(ch) - ord("a") + 10;
-            } else if (ch >= "A" && ch <= "F") {
-                v = ord(ch) - ord("A") + 10;
+        # split() leaves out an empty last part
+        list<string> parts = (s + "%").split("%");
+        string result = shift parts;
+        foreach string part in (parts) {
+            # the codes of A-Z, a-z, 0-9, hyphen, period, underscore and tilde
+            if (part =~ /^(2[deDE]|3[0-9]|4[1-9a-fA-F]|5[0-9aAfF]|6[1-9a-fA-F]|7[0-9aAeE])/) {
+                result += chr(part.substr(0, 2).toInt(16)) + part.substr(2);
+            } else if (part =~ /^[0-9a-fA-F]{2}/) {
+                # upper-case hex digits are the canonical form (RFC 3986 §6.2.2.1)
+                result += "%" + part.substr(0, 2).upr() + part.substr(2);
             } else {
-                v = 0;
+                result += "%" + part;
             }
-            result = (result * 16) + v;
         }
         return result;
     }

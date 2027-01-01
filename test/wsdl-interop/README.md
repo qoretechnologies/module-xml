@@ -396,13 +396,13 @@ test files without a `qlib/` reference, which exercise the C++ module and its bu
 processes that it starts: valgrind traces the child processes (`--trace-children=yes`; the qcc-compiled fixture of
 `xml-short-string.qtest` and the child qore processes of `xml-numeric-locale.qtest` among them), writes the report of
 each process to a file of its own, and fails a test if any of them has an error, whether or not the test checks the
-child's exit status. The compilers, `localedef` and `litmus` are not traced. Valgrind is about 50 times slower than a
-normal run, so the WSDL/SOAP tests, which load the `qlib` modules by path and mostly exercise their Qore code, are
-left to the other jobs. Seven of the selected tests load in-repo modules by name through the module path, which the CI
-job sets to the checkout's `qlib` first (`WSDL`, `WebDavHandler`, `SaxDataProvider`, `XmlRpcClientIo`; `xml.qtest`,
-the main native API test, among them); they stay under valgrind. The runs set `QORE_PCRE2_NO_JIT=1`: PCRE2's JIT
-matcher reads a subject in blocks past its length, which valgrind reports as uninitialised reads, so its interpreter
-is used instead. The job reports the GitHub status `module-xml-valgrind`. Locally:
+child's exit status. The compilers, `localedef`, `litmus` and `ln` are not traced. Valgrind is about 50 times slower
+than a normal run, so the WSDL/SOAP tests, which load the `qlib` modules by path and mostly exercise their Qore code,
+are left to the other jobs. Seven of the selected tests load in-repo modules by name through the module path, which
+the CI job sets to the checkout's `qlib` first (`WSDL`, `WebDavHandler`, `SaxDataProvider`, `XmlRpcClientIo`;
+`xml.qtest`, the main native API test, among them); they stay under valgrind. The runs set `QORE_PCRE2_NO_JIT=1`:
+PCRE2's JIT matcher reads a subject in blocks past its length, which valgrind reports as uninitialised reads, so its
+interpreter is used instead. The job reports the GitHub status `module-xml-valgrind`. Locally:
 
 ```sh
 test/docker_test/run-valgrind-qtests.sh 4

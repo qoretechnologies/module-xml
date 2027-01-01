@@ -70,6 +70,8 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
                 "from the FILESYSTEM functional domain", base_path);
         }
         props_file = normalize_dir(base_path) + "/" + filename;
+        # the file stays the same one if a symbolic link in its path is replaced or removed later
+        props_file = FileWebDavPropertyHandler::getRealDir(props_file) + "/" + basename(props_file);
         load();
     }
 

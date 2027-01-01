@@ -45,7 +45,8 @@
 # Valgrind does not trace the external tools in SKIP_CHILDREN (matched against the path of the executable; a "*" also
 # matches "/"), and so none of the processes that they start either: the compilers (qcc, an LLVM compiler, would take
 # minutes under valgrind; the C compiler of the shim of test/xml-numeric-locale.qtest, also the one that $CC names),
-# localedef and litmus. A shell cannot be skipped, as the commands that it starts would not be traced either; dash
+# localedef, litmus and ln (the ln of Ubuntu, a program of the Rust coreutils, loses memory of its own, which is not an
+# error of the module). A shell cannot be skipped, as the commands that it starts would not be traced either; dash
 # under valgrind reports no error and loses no memory.
 #
 # A test that exercises no C++ code can leave the selection with a line "# valgrind: skip - <why>" in its file (for
@@ -120,7 +121,7 @@ export RUNNER="$*"
 # "*-gcc-*" are the versioned and target-prefixed names (gcc-14, x86_64-linux-gnu-gcc-14), which no traced program
 # has
 SKIP_CHILDREN='*/qcc,*/cc,*/c++,*/gcc,*/g++,*/gcc-*,*-gcc,*-gcc-*,*/clang,*/clang++,*/clang-*,*/ccache'
-SKIP_CHILDREN="${SKIP_CHILDREN},*/localedef,*/litmus"
+SKIP_CHILDREN="${SKIP_CHILDREN},*/localedef,*/litmus,*/ln"
 # the compiler that CC names: the base name of its first word ("ccache gcc" names ccache), unless it has a comma, which
 # would split the list
 cc_name=${CC%%[[:space:]]*}
