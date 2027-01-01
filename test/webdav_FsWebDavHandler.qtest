@@ -77,6 +77,7 @@ class Main inherits QUnit::Test {
         addTestCase("entries whose names are not valid text", \unusableNames());
         addTestCase("COPY and MOVE where source and destination overlap", \overlapping());
         addTestCase("links in COPY, MOVE and DELETE", \links());
+        addTestCase("a path of a request goes through a link that the request replaces or removes", \linksInPaths());
         addTestCase("links in lists, and links that lead out of the root or nowhere", \listedLinks());
         addTestCase("only the lock's owner can remove or refresh it", \lockOwnership());
         addTestCase("GET and HEAD responses have only HTTP token field names", \responseFieldNames());
@@ -131,6 +132,13 @@ class Main inherits QUnit::Test {
         File f();
         f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
         f.write(text);
+    }
+
+    #! the number of entries of a directory
+    private static int entries(string dir) {
+        Dir d("UTF-8");
+        d.chdir(dir);
+        return d.list().size();
     }
 
     #! all files, links and directories below a directory with the contents of the files and the targets of the links
@@ -477,6 +485,84 @@ class Main inherits QUnit::Test {
         assertEq({"x.txt": "x"}, Main::tree(base + "/dir"));
         assertEq(src, Main::tree(base + "/src"));
         assertEq("doc", ReadOnlyFile::readTextFile(base + "/doc.txt"));
+    }
+
+    #! a path of a request can go through a link that the request replaces or removes
+    private linksInPaths() {
+        hash<string, string> before = {
+            "a/": "", "a/x.txt": "x", "d/": "", "d/old.txt": "old", "d/up": "-> ..", "dir/": "", "dir/y.txt": "y",
+            "l": "-> dir", "self": "-> .",
+        };
+        hash<string, string> a = {"a/": "", "a/x.txt": "x"};
+        hash<string, string> d = {"d/": "", "d/old.txt": "old", "d/up": "-> .."};
+        # method, source, destination, Depth, status, the tree after the request
+        list<list<auto>> rows = (
+            # the link is in the directory that is replaced
+            ("COPY", "/d/up/a", "/d", NOTHING, 204, before - keys d + {"d/": "", "d/x.txt": "x"}),
+            ("MOVE", "/d/up/a", "/d", NOTHING, 204, before - keys d - keys a + {"d/": "", "d/x.txt": "x"}),
+            ("COPY", "/d/up/a", "/d", "0", 204, before - keys d + {"d/": ""}),
+            # the link is replaced
+            ("COPY", "/l/y.txt", "/l", NOTHING, 204, before + {"l": "y"}),
+            ("MOVE", "/l/y.txt", "/l", NOTHING, 204, before - "dir/y.txt" + {"l": "y"}),
+            ("COPY", "/self/a", "/self", NOTHING, 204, before - "self" + {"self/": "", "self/x.txt": "x"}),
+            ("MOVE", "/self/a", "/self", NOTHING, 204, before - "self" - keys a + {"self/": "", "self/x.txt": "x"}),
+            # the link is in the directory that is moved or removed
+            ("MOVE", "/d/up/d", "/e", NOTHING, 201,
+                before - keys d + {"e/": "", "e/old.txt": "old", "e/up": "-> .."}),
+            ("MOVE", "/d/up/d", "/d/up/e", NOTHING, 201,
+                before - keys d + {"e/": "", "e/old.txt": "old", "e/up": "-> .."}),
+            ("DELETE", "/d/up/d", NOTHING, NOTHING, 204, before - keys d),
+            # the link stays
+            ("COPY", "/l/y.txt", "/a", NOTHING, 204, before - keys a + {"a": "y"}),
+            ("MOVE", "/l/y.txt", "/d/up/new", NOTHING, 201, before - "dir/y.txt" + {"new": "y"}),
+            ("DELETE", "/l/y.txt", NOTHING, NOTHING, 204, before - "dir/y.txt"),
+        );
+        # the root is given as it is and as a link
+        foreach string name in ("root", "link") {
+            TmpDir all();
+            string base = all.path + "/" + name;
+            mkdir(all.path + "/root");
+            symlink("root", all.path + "/link");
+            InMemoryWebDavPropertyHandler props();
+            foreach list<auto> row in (rows) {
+                string dir = sprintf("%s/%d", base, $#);
+                map mkdir(dir + $1), ("", "/a", "/d", "/dir");
+                Main::writeFile(dir + "/a/x.txt", "x");
+                Main::writeFile(dir + "/d/old.txt", "old");
+                Main::writeFile(dir + "/dir/y.txt", "y");
+                symlink("..", dir + "/d/up");
+                symlink("dir", dir + "/l");
+                symlink(".", dir + "/self");
+                props.set(dir + row[1], "urn:test", "title", row[1]);
+            }
+            Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(base, NOTHING, props));
+            on_exit srv.stop();
+            int port = srv.getPort();
+            foreach list<auto> row in (rows) {
+                string dir = "/" + $#;
+                string what = sprintf("%s: %s %s to %y, depth %y", name, row[0], row[1], row[2], row[3]);
+                hash<auto> hdr;
+                if (row[2]) {
+                    hdr.Destination = dir + row[2];
+                }
+                if (exists row[3]) {
+                    hdr.Depth = row[3];
+                }
+                assertEq(before, Main::tree(base + dir), what);
+                assertEq(row[4], rawRequest(port, row[0], dir + row[1], hdr).status, what);
+                assertEq(row[5], Main::tree(base + dir), what);
+                # the properties have the paths of the request
+                if (row[2]) {
+                    assertEq(row[1], props.get(base + dir + row[2], "urn:test", "title"), what);
+                }
+                assertEq(row[0] == "COPY" ? row[1] : NOTHING, props.get(base + dir + row[1], "urn:test", "title"),
+                    what);
+            }
+            # the root without its members
+            assertEq(201, rawRequest(port, "COPY", "/", {"Destination": "/new", "Depth": "0"}).status, name);
+            assertEq({}, Main::tree(base + "/new"), name);
+            assertEq(rows.size() + 1, Main::entries(base), name);
+        }
     }
 
     #! no list and no request goes where a link leads out of the root, and a list ends where a link leads back

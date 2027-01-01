@@ -63,7 +63,8 @@ public class AbstractWebDavPropertyHandler {
     /** Such a file is no entry of the directory that a WebDAV handler serves: no request can name it, and it is not
         listed, copied or deleted with the directory that holds it
 
-        @param path a normalized path in the local file system; the file does not have to exist
+        @param path a normalized path in the local file system; the file does not have to exist.  Symbolic links in
+        the path can be resolved already, so that files must be compared, not the texts of their paths
 
         @return this base class method returns @ref False
 

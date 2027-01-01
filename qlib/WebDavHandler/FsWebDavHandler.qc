@@ -197,20 +197,22 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         a file system that ignores it, gives the same entry another path.  A link itself is an entry of its own; as the
         destination it is replaced and what it leads to stays
 
-        @param src_path the source, which exists
-        @param dest_path the destination, whose parent directory exists
+        @param src the source, which exists, as returned by @ref getEntryPath()
+        @param dest the destination, also as returned by @ref getEntryPath()
         @param members if the members of the source are copied: only then a destination below the source is found
     */
-    private bool overlaps(string src_path, string dest_path, bool members) {
-        string src = getEntryPath(src_path);
-        string dest = getEntryPath(dest_path);
+    private bool overlaps(string src, string dest, bool members) {
         return FsWebDavHandler::isWithin(src, dest)
             # what a link leads to must not be replaced with the link
-            || FsWebDavHandler::isWithin(normalize_dir(realpath(src_path)), dest)
+            || FsWebDavHandler::isWithin(normalize_dir(realpath(src)), dest)
             || (members && FsWebDavHandler::isWithin(dest, src));
     }
 
     #! Returns the path of an entry with the symbolic links in its parent directories resolved
+    /** This path names the entry also when one of the links that the request names is removed or replaced
+
+        @param path the path of the entry, whose parent directory exists
+    */
     private string getEntryPath(string path) {
         return path + "/" == basePath
             ? realBasePath.substr(0, -1)
@@ -1032,7 +1034,8 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             return response(404, "%s: %s", path, strerror());
         }
 
-        removeResource(path);
+        # a link in the path of the request can be in the directory that is removed
+        removeResource(getEntryPath(path));
         deleteProperties(path);
         return response(204);
     }
@@ -1112,15 +1115,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         @return the response to the WebDavHandler request
     */
     private hash<HttpResponseInfo> handleMoveImpl(hash<auto> cx, hash<auto> hdr, *data body) {
-        # additional deletion of source
-        string src_path = cx.webdav_path;
-        # copy to target first
-        hash<HttpResponseInfo> ret = doCopyMoveIntern(cx, hdr, body, False);
-        # then remove src
-        if (ret.code >= 200 && ret.code < 300) {
-            removeResource(src_path);
-        }
-        return ret;
+        return doCopyMoveIntern(cx, hdr, body, False);
     }
 
     #! Handles WebDavHandler LOCK requests for WebDavHandler resources
@@ -1708,7 +1703,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         return status_map;
     }
 
-    #! Process copy and moves (without deletion) internally including properties (properties are moved, files are copied)
+    #! Processes copies and moves including properties
     private:internal hash<HttpResponseInfo> doCopyMoveIntern(hash<auto> cx, hash<auto> hdr, *data body, bool copy_props) {
         bool created;
         try {
@@ -1731,7 +1726,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         return element.typeCode() == NT_HASH && element.hasKey(name);
     }
 
-    #! Copy or move the file and any properties; returns True if the destination did not exist before
+    #! Copies or moves the file and any properties; returns True if the destination did not exist before
     private:internal bool internalCopyMove(hash<auto> cx, hash<auto> hdr, *data body, bool copy_props) {
         if (!body) {
             # body is already buffered by the async HttpServer framework; no need to fetch
@@ -1776,36 +1771,42 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             throw "409", "Target collection does not exist";
         }
 
-        bool shallow = depth == "0" && is_dir(src_path);
+        # the entries are used for everything that reads or changes the file system: a link in a path of the request can
+        # be in the directory that is replaced or removed.  The property handler knows the paths of the request
+        string src = getEntryPath(src_path);
+        string dest = getEntryPath(dest_path);
+
+        bool shallow = depth == "0" && is_dir(src);
         # a copy without the members of the source can go below the source
-        if (overlaps(src_path, dest_path, !shallow && !isLink(src_path))) {
+        if (overlaps(src, dest, !shallow && !isLink(src))) {
             throw "403", "The source and the destination must not be the same or contain each other";
         }
 
         # check Overwrite header
-        bool created = !hlstat(dest_path);
+        bool created = !hlstat(dest);
         if (!created && hdr.overwrite == "F") {
             throw "412", "Target does exist and it cannot be overwriten";
         }
-        if (!shallow && replacesHandlerPath(src_path, dest_path)) {
+        if (!shallow && replacesHandlerPath(src, dest)) {
             throw "403", "Cannot replace a file of the property handler";
         }
         if (!created) {
-            removeResource(dest_path);
+            removeResource(dest);
         }
         if (shallow) {
             # a shallow copy creates the collection and its properties, but not its members
-            if (!is_dir(dest_path) && mkdir(dest_path)) {
+            if (!is_dir(dest) && mkdir(dest)) {
                 throw "500", sprintf("cannot create collection %y: %s", dest_path, strerror());
             }
         } else {
-            copyResource(src_path, dest_path);
+            copyResource(src, dest);
         }
 
         if (copy_props) {
             copyProperties(src_path, dest_path);
         } else {
             moveProperties(src_path, dest_path);
+            removeResource(src);
         }
         return created;
     }
