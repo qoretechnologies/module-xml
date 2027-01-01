@@ -77,6 +77,7 @@ class Main inherits QUnit::Test {
         addTestCase("entries whose names are not valid text", \unusableNames());
         addTestCase("COPY and MOVE where source and destination overlap", \overlapping());
         addTestCase("links in COPY, MOVE and DELETE", \links());
+        addTestCase("links in lists, and links that lead out of the root or nowhere", \listedLinks());
         addTestCase("only the lock's owner can remove or refresh it", \lockOwnership());
         addTestCase("GET and HEAD responses have only HTTP token field names", \responseFieldNames());
         addTestCase("directories are listed and dates are given in UTC", \directoriesAndDates());
@@ -476,6 +477,60 @@ class Main inherits QUnit::Test {
         assertEq({"x.txt": "x"}, Main::tree(base + "/dir"));
         assertEq(src, Main::tree(base + "/src"));
         assertEq("doc", ReadOnlyFile::readTextFile(base + "/doc.txt"));
+    }
+
+    #! no list and no request goes where a link leads out of the root, and a list ends where a link leads back
+    private listedLinks() {
+        TmpDir all();
+        string base = all.path + "/root";
+        map mkdir(all.path + $1), ("/root", "/root/dir", "/root/dir/in", "/outside");
+        Main::writeFile(all.path + "/outside/other.txt", "other");
+        Main::writeFile(base + "/dir/x.txt", "x");
+        symlink("..", base + "/dir/in/back");
+        symlink("dir", base + "/to-dir");
+        symlink("../outside", base + "/out");
+        symlink("../outside/other.txt", base + "/out.txt");
+        symlink("../outside/new.txt", base + "/new.txt");
+        symlink("none", base + "/nowhere");
+        Server srv(<HttpServerOptionInfo>{"debug": True}, new WebDavHandler::FsWebDavHandler(base));
+        on_exit srv.stop();
+        int port = srv.getPort();
+        hash<string, string> before = Main::tree(all.path);
+
+        assertEq(("dir", "to-dir"), sort(rawRequest(port, "GET", "/").body.toString().split("\n")));
+        assertEq(("/", "/dir", "/to-dir"),
+            sort(map normalize_dir($1), Main::hrefs(rawRequest(port, "PROPFIND", "/", {"Depth": "1"}).body)));
+        hash<auto> response = rawRequest(port, "PROPFIND", "/", {"Depth": "infinity"});
+        assertEq(207, response.status);
+        assertEq(("/", "/dir", "/dir/in", "/dir/in/back", "/dir/x.txt", "/to-dir", "/to-dir/in", "/to-dir/in/back",
+            "/to-dir/x.txt"), sort(map normalize_dir($1), Main::hrefs(response.body)));
+
+        # nothing is made where a link leads to
+        foreach string path in ("/new.txt", "/nowhere") {
+            foreach string method in ("PUT", "POST", "MKCOL", "LOCK", "GET", "PROPFIND", "PROPPATCH", "DELETE") {
+                assertEq(404, rawRequest(port, method, path, NOTHING, method =~ /^P(UT|OST)$/ ? "x" : NOTHING).status,
+                    method + " " + path);
+            }
+            foreach string method in ("COPY", "MOVE") {
+                assertEq(403, rawRequest(port, method, "/dir/x.txt", {"Destination": path}).status, method + " to " + path);
+                assertEq(404, rawRequest(port, method, path, {"Destination": "/dir/y.txt"}).status, method + " " + path);
+            }
+        }
+        foreach string path in ("/out", "/out.txt", "/out/other.txt", "/out/new.txt") {
+            foreach string method in ("PUT", "GET", "PROPFIND", "DELETE") {
+                assertEq(403, rawRequest(port, method, path, NOTHING, method == "PUT" ? "x" : NOTHING).status,
+                    method + " " + path);
+            }
+        }
+        assertEq(before, Main::tree(all.path));
+
+        # a copy has the links, not what they lead to
+        symlink(all.path + "/outside", base + "/dir/out");
+        assertEq(201, rawRequest(port, "COPY", "/dir", {"Destination": "/dir2"}).status);
+        assertEq({"in/": "", "in/back": "-> ..", "out": "-> " + all.path + "/outside", "x.txt": "x"},
+            Main::tree(base + "/dir2"));
+        assertEq(204, rawRequest(port, "DELETE", "/dir2").status);
+        assertEq({"other.txt": "other"}, Main::tree(all.path + "/outside"));
     }
 
     #! a GET or HEAD response reaches the client with field names that are HTTP tokens (RFC 9110 section 5.1): the

@@ -132,8 +132,9 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     }
 
     #! Returns the names of the entries of a directory that are served
-    /** Left out are the files that the property handler uses for itself, and names that no response can give, as they
-        are not valid text: the number of these is logged
+    /** Left out are the entries that no request can name: see @ref isServed(), and symbolic links that lead out of the
+        root directory.  Names that no response can give, as they are not valid text, are left out too: the number of
+        these is logged
 
         @param path a normalized path of a directory in the handler's directory
 
@@ -147,8 +148,11 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         foreach string name in (d.list()) {
             if (!FsWebDavHandler::isText(name)) {
                 ++unusable;
-            } else if (isServed(path + DirSep + name)) {
-                push rv, name;
+            } else {
+                string entry = path + DirSep + name;
+                if (isServed(entry) && (!is_link(entry) || pathWithinRoot(entry))) {
+                    push rv, name;
+                }
             }
         }
         if (unusable) {
@@ -156,6 +160,18 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
                 unusable == 1 ? "y" : "ies");
         }
         return rv;
+    }
+
+    #! Returns @ref True if a path can name a resource
+    /** This is not the case for the files that the property handler uses for itself, and for a symbolic link that leads
+        nowhere: a file made with its name would be made where the link leads to
+
+        @param path a normalized path in the handler's directory
+
+        @since %WebDavHandler 1.5
+    */
+    private bool isServed(string path) {
+        return AbstractWebDavHandler::isServed(path) && (!is_link(path) || hstat(path));
     }
 
     #! Returns @ref True if the name can be given in an XML document
@@ -600,6 +616,8 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         if (is_dir && depth != "0") {
             string parent = href;
             parent =~ s/\/$//;
+            # the directories from the one of the request to this one: a link can lead back to them
+            list<string> dirs = (cx.webdav_dirs ?? ()) + FsWebDavHandler::getFileId(h);
             foreach string name in (getEntries(local_path)) {
                 string local_name = local_path + DirSep + name;
                 *hash<StatInfo> info = hstat(local_name);
@@ -607,12 +625,14 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
                     continue;
                 }
                 string child = parent + "/" + encodePath(name);
-                if (depth == "infinity" && info.type == "DIRECTORY") {
+                if (depth == "infinity" && info.type == "DIRECTORY"
+                    && !(is_link(local_name) && inlist(FsWebDavHandler::getFileId(info), dirs))) {
                     # Create updated context for subdirectory recursion
                     hash<auto> child_cx = cx + {
                         "webdav_path": local_name,
                         "webdav_href": child,
                         "webdav_name": name,
+                        "webdav_dirs": dirs,
                     };
                     res += preparePropFindResponse(child_cx, depth, info, all_props, additional_props);
                 } else {
@@ -623,6 +643,11 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         }
 
         return res;
+    }
+
+    #! Returns a text that is the same only for the same file or directory
+    private:internal static string getFileId(hash<StatInfo> h) {
+        return sprintf("%d-%d", h.dev, h.inode);
     }
 
     private:internal string getETag(string path) {
