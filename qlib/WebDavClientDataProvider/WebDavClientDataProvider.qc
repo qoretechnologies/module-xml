@@ -131,7 +131,7 @@ public class WebDavClientDataProvider inherits WebDavClientDataProviderBase {
 
     #! Returns the data provider description
     *string getDesc() {
-        return sprintf("WebDAV data provider for `%s`", client.getURL());
+        return sprintf("WebDAV data provider for `%s`", get_safe_url(client.getURL()));
     }
 
     #! Return data provider summary info

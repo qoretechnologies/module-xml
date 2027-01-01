@@ -47,7 +47,7 @@ void check(QoreValue value, bool wide, double expected, bool valid = true) {
     if (valid) {
         require(!std::memcmp(&result, &expected, sizeof(result)), "incorrect IEEE bits");
     } else {
-        require(xsink.getExceptionErr().get<const QoreStringNode>()->equal("XSD-FLOAT-LEXICAL-ERROR"),
+        require(QoreStringValueHelper(xsink.getExceptionErr())->equal("XSD-FLOAT-LEXICAL-ERROR"),
             "wrong lexical exception category");
         xsink.clear();
     }
@@ -135,7 +135,7 @@ void cancellation() {
         int flags = std::fetestexcept(FE_ALL_EXCEPT);
         require(!qore_cancel_thread(q_gettid(), "XSD floating-point conversion test"), "cannot request cancellation");
         qore_xml_convert_xsd_float(*input, false, &xsink);
-        bool cancelled = xsink && xsink.getExceptionErr().get<const QoreStringNode>()->equal("THREAD-CANCELLED");
+        bool cancelled = xsink && QoreStringValueHelper(xsink.getExceptionErr())->equal("THREAD-CANCELLED");
         qore_clear_thread_cancel();
         xsink.clear();
         require(cancelled, "conversion did not propagate cancellation");

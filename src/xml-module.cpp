@@ -40,6 +40,7 @@
 #include <qore/QoreFtpClient.h>
 #endif
 #include <memory>
+#include <optional>
 #include <algorithm>
 
 #include <stdarg.h>
@@ -152,8 +153,9 @@ public:
                 }
                 // The transport reports the URI that actually produced these bytes.
                 // Use it directly as the base for relative schema dependencies.
-                const QoreStringNode* effective = info->getKeyValue("effective-url").get<const QoreStringNode>();
-                assert(effective);
+                QoreValue effective_url = info->getKeyValue("effective-url");
+                assert(effective_url.getType() == NT_STRING);
+                QoreStringValueHelper effective(effective_url);
                 resolved_location = effective->c_str();
             }
 #ifdef LIBXML_FTP_ENABLED
@@ -248,14 +250,16 @@ public:
         }
         const char* data = nullptr;
         size_t size = 0;
+        // holds the text of a string body while it is copied
+        std::optional<QoreStringValueHelper> string;
         if (body->getType() == NT_BINARY) {
             const BinaryNode* binary = body->get<const BinaryNode>();
             data = static_cast<const char*>(binary->getPtr());
             size = binary->size();
         } else if (body->getType() == NT_STRING) {
-            const QoreStringNode* string = body->get<const QoreStringNode>();
-            data = string->c_str();
-            size = string->size();
+            string.emplace(*body);
+            data = (*string)->c_str();
+            size = (*string)->size();
         }
         size_t count = std::min(static_cast<size_t>(length), size - offset);
         if (count) {
