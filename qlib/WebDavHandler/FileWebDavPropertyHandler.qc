@@ -24,6 +24,21 @@
 #! Main public WebDavHandler namespace
 public namespace WebDavHandler {
 
+#! Returns @ref True if the texts are equal or differ only in case; one that is not valid text has no case
+bool sub same_ignoring_case(string a, string b) {
+    if (a == b) {
+        return True;
+    }
+    try {
+        return a.lwr() == b.lwr();
+    } catch (hash<ExceptionInfo> ex) {
+        if (ex.err != "INVALID-ENCODING") {
+            rethrow;
+        }
+        return False;
+    }
+}
+
 #! A file-based property handler that persists properties to a JSON file
 /** This handler stores WebDAV properties in a JSON file, allowing properties to persist
     across server restarts. The file is stored in the WebDAV base directory, but it is no entry of the directory that
@@ -235,13 +250,13 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
             path = realpath(path);
         }
         # without file numbers, or if there is no properties file yet: its name must not be taken
-        if (!FileWebDavPropertyHandler::sameIgnoringCase(basename(path), basename(own_path))) {
+        if (!same_ignoring_case(basename(path), basename(own_path))) {
             return False;
         }
         string own_dir = FileWebDavPropertyHandler::getRealDir(own_path);
         string dir = FileWebDavPropertyHandler::getRealDir(path);
         return (dir == own_dir && basename(path) == basename(own_path))
-            || (FileWebDavPropertyHandler::sameIgnoringCase(dir, own_dir) && sameNames(own_dir));
+            || (same_ignoring_case(dir, own_dir) && sameNames(own_dir));
     }
 
     #! Sets the logger for errors with the properties file
@@ -262,21 +277,6 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
     #! Returns information on a file, or @ref nothing if it does not exist
     private *hash<StatInfo> getFileInfo(string path) {
         return hstat(path);
-    }
-
-    #! Returns @ref True if the texts are equal or differ only in case; one that is not valid text has no case
-    private static bool sameIgnoringCase(string a, string b) {
-        if (a == b) {
-            return True;
-        }
-        try {
-            return a.lwr() == b.lwr();
-        } catch (hash<ExceptionInfo> ex) {
-            if (ex.err != "INVALID-ENCODING") {
-                rethrow;
-            }
-            return False;
-        }
     }
 
     #! Returns @ref True if names that differ only in case must be taken as the same name in the directory

@@ -202,10 +202,10 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         @param members if the members of the source are copied: only then a destination below the source is found
     */
     private bool overlaps(string src, string dest, bool members) {
-        return FsWebDavHandler::isWithin(src, dest)
+        return isWithin(src, dest)
             # what a link leads to must not be replaced with the link
-            || FsWebDavHandler::isWithin(normalize_dir(realpath(src)), dest)
-            || (members && FsWebDavHandler::isWithin(dest, src));
+            || isWithin(normalize_dir(realpath(src)), dest)
+            || (members && isWithin(dest, src));
     }
 
     #! Returns the path of an entry with the symbolic links in its parent directories resolved
@@ -223,17 +223,24 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     /** @param path a path without symbolic links in its parent directories; it does not have to exist
         @param entry the path of the entry, also without links in its parent directories
     */
-    private static bool isWithin(string path, string entry) {
+    private bool isWithin(string path, string entry) {
         if ((path + "/").substr(0, entry.length() + 1) == entry + "/") {
             return True;
         }
-        *hash<StatInfo> info = hlstat(entry);
-        # no file numbers: only the paths can be compared
-        if (!info.inode) {
+        *hash<StatInfo> info = getEntryInfo(entry);
+        if (!info) {
             return False;
         }
+        if (!info.inode) {
+            # no file numbers: the paths are compared with the names that the directories list
+            *string listed_path = getListedPath(path);
+            *string listed_entry = getListedPath(entry);
+            # if they cannot be told apart, they must be taken as the same: the destination is removed
+            return !exists listed_path || !exists listed_entry
+                || (listed_path + "/").substr(0, listed_entry.length() + 1) == listed_entry + "/";
+        }
         while (True) {
-            *hash<StatInfo> h = hlstat(path);
+            *hash<StatInfo> h = getEntryInfo(path);
             if (h && h.dev == info.dev && h.inode == info.inode) {
                 return True;
             }
@@ -244,6 +251,44 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             path = parent;
         }
         return False;
+    }
+
+    #! Returns information on an entry, or @ref nothing if it does not exist; a link is an entry of its own
+    private *hash<StatInfo> getEntryInfo(string path) {
+        return hlstat(path);
+    }
+
+    #! Returns the path of an entry with each name below the root directory as its directory lists it
+    /** In a file system that ignores case, an entry can also be found with a name that its directory does not list
+
+        @param path a path without symbolic links in its parent directories; from the first name on that does not
+        exist, it is returned as it is
+
+        @return the path, or @ref nothing if a name exists that is not listed, also not with another case
+    */
+    private *string getListedPath(string path) {
+        if (path.substr(0, realBasePath.length()) != realBasePath) {
+            return path;
+        }
+        string rv = realBasePath.substr(0, -1);
+        list<string> names = path.substr(realBasePath.length()).split("/");
+        foreach string name in (names) {
+            if (!getEntryInfo(rv + "/" + name)) {
+                return rv + "/" + names[$#..].join("/");
+            }
+            Dir d();
+            d.chdir(rv);
+            list<string> listed = d.list();
+            if (!inlist(name, listed)) {
+                *string other = (select listed, same_ignoring_case($1, name))[0];
+                if (!exists other) {
+                    return;
+                }
+                name = other;
+            }
+            rv += "/" + name;
+        }
+        return rv;
     }
 
     #! Returns @ref True if the property handler uses the file, or one below the directory, for itself
