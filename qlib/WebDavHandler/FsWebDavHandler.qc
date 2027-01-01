@@ -520,7 +520,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     private bool evaluateIf(hash<auto> cx, WebDavIfHeader if_header) {
         foreach hash<WebDavIfList> l in (if_header.lists) {
             *string path = exists l.resource ? getIfResourcePath(l.resource) : cx.webdav_path;
-            if (exists path && evaluateIfList(path, l)) {
+            if (evaluateIfList(path, l)) {
                 return True;
             }
         }
@@ -528,17 +528,19 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     }
 
     #! Returns True if all conditions of an If header list are true for the resource
-    private bool evaluateIfList(string path, hash<WebDavIfList> l) {
+    /** Without a path, the resource is not in this handler: it has no locks and no ETag, as one that does not exist
+    */
+    private bool evaluateIfList(*string path, hash<WebDavIfList> l) {
         *list<string> tokens;
         foreach hash<WebDavIfCondition> c in (l.conditions) {
             bool result;
             if (exists c.token) {
                 if (!exists tokens) {
-                    tokens = map $1.token, getApplicableLocks(path);
+                    tokens = exists path ? (map $1.token, getApplicableLocks(path)) : ();
                 }
                 result = inlist(c.token, tokens);
             } else {
-                result = hstat(path) && WebDavIfHeader::etagMatches(c.etag, getETag(path));
+                result = exists path && hstat(path) && WebDavIfHeader::etagMatches(c.etag, getETag(path));
             }
             if (c.negated) {
                 result = !result;
