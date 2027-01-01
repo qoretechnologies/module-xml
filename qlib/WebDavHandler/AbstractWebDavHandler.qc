@@ -369,6 +369,7 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
     #! Replace the logger
     setLogger(Logger logger) {
         self.logger = logger;
+        property_handler.setLogger(logger);
     }
 
     #! Handles HTTP/WebDavHandler requests and returns the response
@@ -383,7 +384,6 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
             # each request has its own namespace prefixes, also when it has no XML body
             nsinfo = hash<NsInfo>{};
             # the paths are decoded and checked before anything else is done
-            bool dest_path = False;
             try {
                 # parse destination path if needed
                 if (DestMethods{hdr.method}) {
@@ -394,9 +394,7 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
                     if (hdr.destination.typeCode() == NT_STRING && hdr.destination =~ /[\x00-\x1f\x7f]/) {
                         return response(400, "invalid WebDAV 'Destination' header %y", hdr.destination);
                     }
-                    dest_path = True;
                     cx.webdav_dest_path = getRealPath(hdr.destination);
-                    dest_path = False;
                 }
                 # parse source path
                 cx.webdav_path = getRealPath(cx.raw_path);
@@ -409,13 +407,16 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
                 if (ex.err == "WEBDAVHANDLER-PATH-ERROR") {
                     return response(400, "%s", ex.desc);
                 }
-                # there is no such resource, and it cannot be made
-                if (ex.err == "WEBDAVHANDLER-NOT-FOUND") {
-                    return response(dest_path ? 403 : 404, "%s", ex.desc);
-                }
                 rethrow;
             }
             *hash<HttpResponseInfo> rv = checkAuth(hdr.method, cx, hdr, body);
+            # only an authorized client is told that a path is not served
+            if (!rv && exists cx.webdav_dest_path && !isServed(cx.webdav_dest_path)) {
+                rv = response(403, "%s", sprintf("%y is not available", hdr.destination));
+            }
+            if (!rv && !isServed(cx.webdav_path)) {
+                rv = response(404, "%s", sprintf("%y is not available", cx.raw_path));
+            }
             if (!rv) {
                 rv = checkPreconditions(cx, hdr);
             }
@@ -571,6 +572,7 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
             string virtual_relative_path_base = "/") {
         self.logger = logger;
         self.property_handler = property_handler;
+        property_handler.setLogger(logger);
         virtual_base_path = normalize_dir(virtual_relative_path_base, "/")[1..] ?? "";
     }
 
@@ -578,7 +580,6 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
     /** @param raw_path the path or URL as received; it is read with @ref getRelativePath()
 
         @throw WEBDAVHANDLER-FORBIDDEN the path cannot be served
-        @throw WEBDAVHANDLER-NOT-FOUND the path names no resource and cannot be used for a new one
         @throw WEBDAVHANDLER-PATH-ERROR the path cannot be used; see @ref decodePath()
     */
     private string getRealPath(string raw_path) {
@@ -604,6 +605,18 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
     */
     private bool isHandlerPath(string path) {
         return property_handler.isOwnPath(path);
+    }
+
+    #! Returns @ref True if a path can name a resource
+    /** There is no resource with another path, and none can be made: a request for it is answered with
+        <tt>404 Not Found</tt>, and one with it as the \c Destination with <tt>403 Forbidden</tt>
+
+        @param path a normalized path in the local file system
+
+        @since %WebDavHandler 1.5
+    */
+    private bool isServed(string path) {
+        return !isHandlerPath(path);
     }
 
     #! Copies all properties from the given source URL to the target URL

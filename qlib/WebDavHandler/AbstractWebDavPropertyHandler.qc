@@ -72,6 +72,16 @@ public class AbstractWebDavPropertyHandler {
     bool isOwnPath(string path) {
         return False;
     }
+
+    #! Sets the logger for errors of the handler
+    /** A WebDAV handler calls this method with its own logger
+
+        @param logger the logger; this base class method does not use it
+
+        @since %WebDavHandler 1.5
+    */
+    setLogger(Logger logger) {
+    }
 }
 }
 

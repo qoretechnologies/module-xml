@@ -4,6 +4,7 @@
 %prepend-module-path "${SCRIPT_DIR}/../qlib"
 %requires QUnit
 %requires FsUtil
+%requires Logger
 %requires ../qlib/WebDavHandler
 %exec-class WebDavPropertyHandlerTest
 
@@ -17,6 +18,8 @@ class WebDavPropertyHandlerTest inherits QUnit::Test {
         addTestCase("File-backed copy and move persist empty and populated state", \persistent());
         addTestCase("Concurrent property operations and sync preserve completed updates", \concurrent());
         addTestCase("A handler knows the file that it uses for itself", \ownPath());
+        addTestCase("A file that cannot be read is not written", \unreadable());
+        addTestCase("An unknown case rule is asked for again", \caseUnknown());
         set_return_value(main());
     }
     private list<AbstractWebDavPropertyHandler> handlers(TmpDir directory) {
@@ -181,6 +184,72 @@ class WebDavPropertyHandlerTest inherits QUnit::Test {
         d.chdir(dir);
         assertEq((), select d.list(), $1 =~ /webdav-case/);
     }
+    private unreadable() {
+        TmpDir directory();
+        string file = directory.path + "/.webdav-props.json";
+        foreach string text in ("{\"resource\": {", "[1, 2]", "{\"resource\": 1}", "no JSON") {
+            writeFile(file, text);
+            TestLog log();
+            Logger logger("test", LoggerLevel::getLevelInfo());
+            logger.addAppender(log);
+            {
+                FileWebDavPropertyHandler handler(directory.path);
+                handler.setLogger(logger);
+                assertEq(1, log.get().size(), text);
+                assertTrue(log.get()[0] =~ /cannot be read and is not written/, text);
+                # kept in memory
+                handler.set("resource", "urn:test", "title", "new");
+                assertEq("new", handler.get("resource", "urn:test", "title"), text);
+                handler.sync();
+                assertTrue(log.get().last() =~ /not saved/, log.get().last());
+            }
+            assertEq(text, ReadOnlyFile::readTextFile(file));
+        }
+        # the WebDAV handler gives its logger
+        {
+            TestLog log();
+            Logger logger("test", LoggerLevel::getLevelInfo());
+            logger.addAppender(log);
+            FsWebDavHandler handler(directory.path, NOTHING, logger, new FileWebDavPropertyHandler(directory.path));
+            assertEq(1, log.get().size());
+            TestLog other();
+            Logger logger2("test", LoggerLevel::getLevelInfo());
+            logger2.addAppender(other);
+            handler.setLogger(logger2);
+            assertEq(1, other.get().size());
+        }
+        # an empty file has no properties
+        writeFile(file, "");
+        {
+            FileWebDavPropertyHandler handler(directory.path);
+            handler.set("resource", "urn:test", "title", "new");
+        }
+        assertEq("new", new FileWebDavPropertyHandler(directory.path).get("resource", "urn:test", "title"));
+        # the file cannot be written
+        TestLog log();
+        Logger logger("test", LoggerLevel::getLevelInfo());
+        logger.addAppender(log);
+        FileWebDavPropertyHandler handler(directory.path, "none/p.json");
+        handler.setLogger(logger);
+        assertEq(0, log.get().size());
+        handler.set("resource", "urn:test", "title", "new");
+        assertTrue(log.get()[0] =~ /not saved/, log.get()[0]);
+    }
+    private static writeFile(string path, string text) {
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(text);
+    }
+    #! an answer about the file system is only kept if it was given
+    private caseUnknown() {
+        TmpDir directory();
+        FileWebDavPropertyHandler handler(directory.path, "later/p.json");
+        string upper = directory.path + "/later/P.JSON";
+        assertTrue(handler.isOwnPath(upper));
+        mkdir(directory.path + "/later");
+        writeFile(directory.path + "/later/probe", "x");
+        assertEq(exists hstat(directory.path + "/later/PROBE"), handler.isOwnPath(upper));
+    }
     private persistent() {
         TmpDir directory();
         {
@@ -200,5 +269,29 @@ class WebDavPropertyHandlerTest inherits QUnit::Test {
         foreach string resource in ("source", "missing", "stale-copy", "stale-move") {
             assertEq(NOTHING, restored.getAll(resource));
         }
+    }
+}
+
+#! keeps the messages that are logged
+class TestLog inherits LoggerAppenderWithLayout {
+    private {
+        list<string> messages();
+        Mutex lock();
+    }
+
+    constructor() : LoggerAppenderWithLayout("log", new LoggerLayoutPattern("%m")) {
+        open();
+    }
+
+    processEventImpl(int type, auto params) {
+        if (type == EVENT_LOG) {
+            AutoLock al(lock);
+            push messages, params.toString();
+        }
+    }
+
+    list<string> get() {
+        AutoLock al(lock);
+        return messages;
     }
 }

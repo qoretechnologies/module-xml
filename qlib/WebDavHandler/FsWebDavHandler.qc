@@ -116,7 +116,6 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         for the \c Destination header of \c COPY and \c MOVE.
 
         @throw WEBDAVHANDLER-FORBIDDEN the path resolves outside the root WebDavHandler directory
-        @throw WEBDAVHANDLER-NOT-FOUND the property handler uses the file for itself
         @throw WEBDAVHANDLER-PATH-ERROR the path cannot be used; see @ref decodePath()
     */
     private string getRealPath(string raw_path) {
@@ -128,9 +127,6 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         if (!pathWithinRoot(path)) {
             throw "WEBDAVHANDLER-FORBIDDEN", sprintf("request path %y resolves outside the WebDAV root directory",
                 raw_path);
-        }
-        if (isHandlerPath(path)) {
-            throw "WEBDAVHANDLER-NOT-FOUND", sprintf("%y is not available", raw_path);
         }
         return path;
     }
@@ -151,7 +147,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         foreach string name in (d.list()) {
             if (!FsWebDavHandler::isText(name)) {
                 ++unusable;
-            } else if (!isHandlerPath(path + DirSep + name)) {
+            } else if (isServed(path + DirSep + name)) {
                 push rv, name;
             }
         }
@@ -535,9 +531,10 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     #! Returns the path of a resource tagged in an If header, or @ref nothing if it is not in this handler
     private *string getIfResourcePath(string resource) {
         try {
-            return getRealPath(resource);
+            string path = getRealPath(resource);
+            return isServed(path) ? path : NOTHING;
         } catch (hash<ExceptionInfo> ex) {
-            if (ex.err == "WEBDAVHANDLER-FORBIDDEN" || ex.err == "WEBDAVHANDLER-NOT-FOUND") {
+            if (ex.err == "WEBDAVHANDLER-FORBIDDEN") {
                 return;
             }
             rethrow;

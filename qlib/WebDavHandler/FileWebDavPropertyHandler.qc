@@ -28,6 +28,9 @@ public namespace WebDavHandler {
 /** This handler stores WebDAV properties in a JSON file, allowing properties to persist
     across server restarts. The file is stored in the WebDAV base directory, but it is no entry of the directory that
     is served; see @ref isOwnPath().
+
+    A file that cannot be read, or that has no properties in JSON format, is never written: the error is logged, and
+    the properties are kept in memory only until the handler is created again with a file that can be read.
 */
 public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
     private {
@@ -48,6 +51,12 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
 
         #! @ref True if the directory of the properties file takes names that differ only in case as the same name
         *bool ignores_case;
+
+        #! The error if the properties file is there but could not be read: it is not written then
+        *string load_error;
+
+        #! The logger for errors
+        *Logger logger;
     }
 
     #! Creates the handler with the given properties file path
@@ -233,11 +242,42 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
         }
         string own_dir = FileWebDavPropertyHandler::getRealDir(props_file);
         return FileWebDavPropertyHandler::getRealDir(path) == own_dir
-            && (same_name || (ignores_case ?? (ignores_case = ignoresCase(own_dir))));
+            && (same_name || sameNames(own_dir));
+    }
+
+    #! Sets the logger for errors with the properties file
+    /** An error that happened when the file was read is logged
+
+        @param logger the logger
+
+        @since %WebDavHandler 1.5
+    */
+    setLogger(Logger logger) {
+        AutoWriteLock al(m_lock);
+        self.logger = logger;
+        if (load_error) {
+            logError("WebDAV properties file %y cannot be read and is not written: %s", props_file, load_error);
+        }
+    }
+
+    #! Returns @ref True if names that differ only in case must be taken as the same name in the directory
+    private bool sameNames(string dir) {
+        if (!exists ignores_case) {
+            # only an answer of the file system is kept
+            *bool rv = ignoresCase(dir);
+            if (!exists rv) {
+                # not known: the name is not used
+                return True;
+            }
+            ignores_case = rv;
+        }
+        return ignores_case;
     }
 
     #! Returns @ref True if names that differ only in case are the same name in the directory
-    private bool ignoresCase(string dir) {
+    /** @return @ref nothing if the file system could not be asked
+    */
+    private *bool ignoresCase(string dir) {
         string name = ".webdav-case-" + make_hex_string(get_random_bytes(10)).lwr();
         try {
             File f();
@@ -245,8 +285,7 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
             on_exit unlink(dir + "/" + name);
             return exists hstat(dir + "/" + name.upr());
         } catch (hash<ExceptionInfo> ex) {
-            # not known: the name is not used
-            return True;
+            return;
         }
     }
 
@@ -278,12 +317,18 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
 
         try {
             string json_str = ReadOnlyFile::readTextFile(props_file);
-            m_cache = parse_json(json_str);
+            # an empty file has no properties
+            hash<string, hash<string, hash<auto>>> cache();
+            if (json_str != "") {
+                cache = parse_json(json_str);
+            }
+            m_cache = cache;
             if (debug) {
                 printf("FileWebDavPropertyHandler::load() loaded %d resources\n", m_cache.size());
             }
         } catch (hash<ExceptionInfo> ex) {
-            # If we can't read the file, start with empty cache
+            # the file is not written, so that what it has is not lost
+            load_error = ex.err + ": " + ex.desc;
             m_cache = {};
             if (debug) {
                 printf("FileWebDavPropertyHandler::load() error: %s: %s\n", ex.err, ex.desc);
@@ -299,6 +344,10 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
         if (!dirty) {
             return;
         }
+        if (load_error) {
+            logError("WebDAV properties not saved: %y could not be read: %s", props_file, load_error);
+            return;
+        }
 
         try {
             string json_str = make_json(m_cache, JGF_ADD_FORMATTING);
@@ -312,9 +361,17 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
                 printf("FileWebDavPropertyHandler::save() saved %d resources\n", m_cache.size());
             }
         } catch (hash<ExceptionInfo> ex) {
+            logError("WebDAV properties not saved in %y: %s: %s", props_file, ex.err, ex.desc);
             if (debug) {
                 printf("FileWebDavPropertyHandler::save() error: %s: %s\n", ex.err, ex.desc);
             }
+        }
+    }
+
+    #! Logs an error if there is a logger
+    private logError(string fmt) {
+        if (logger) {
+            logger.logArgs(LoggerLevel::ERROR, fmt, argv);
         }
     }
 
