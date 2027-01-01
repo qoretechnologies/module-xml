@@ -221,30 +221,27 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
         @since %WebDavHandler 1.5
     */
     bool isOwnPath(string path) {
-        if (*hash<StatInfo> own = hstat(props_file)) {
-            *hash<StatInfo> info = hstat(path);
-            return info && info.type != "DIRECTORY" && info.dev == own.dev && info.inode == own.inode;
-        }
-        # there is no properties file yet: its name must not be taken
-        string name = basename(path);
-        string own_name = basename(props_file);
-        bool same_name = name == own_name;
-        if (!same_name) {
-            try {
-                if (name.lwr() != own_name.lwr()) {
-                    return False;
-                }
-            } catch (hash<ExceptionInfo> ex) {
-                # a name that is not valid text
-                if (ex.err != "INVALID-ENCODING") {
-                    rethrow;
-                }
+        string own_path = props_file;
+        if (*hash<StatInfo> own = getFileInfo(props_file)) {
+            *hash<StatInfo> info = getFileInfo(path);
+            if (!info || info.type == "DIRECTORY" || info.dev != own.dev) {
                 return False;
             }
+            if (own.inode) {
+                return info.inode == own.inode;
+            }
+            # no file numbers: only the paths can be compared, without links
+            own_path = realpath(props_file);
+            path = realpath(path);
         }
-        string own_dir = FileWebDavPropertyHandler::getRealDir(props_file);
-        return FileWebDavPropertyHandler::getRealDir(path) == own_dir
-            && (same_name || sameNames(own_dir));
+        # without file numbers, or if there is no properties file yet: its name must not be taken
+        if (!FileWebDavPropertyHandler::sameIgnoringCase(basename(path), basename(own_path))) {
+            return False;
+        }
+        string own_dir = FileWebDavPropertyHandler::getRealDir(own_path);
+        string dir = FileWebDavPropertyHandler::getRealDir(path);
+        return (dir == own_dir && basename(path) == basename(own_path))
+            || (FileWebDavPropertyHandler::sameIgnoringCase(dir, own_dir) && sameNames(own_dir));
     }
 
     #! Sets the logger for errors with the properties file
@@ -259,6 +256,26 @@ public class FileWebDavPropertyHandler inherits AbstractWebDavPropertyHandler {
         self.logger = logger;
         if (load_error) {
             logError("WebDAV properties file %y cannot be read and is not written: %s", props_file, load_error);
+        }
+    }
+
+    #! Returns information on a file, or @ref nothing if it does not exist
+    private *hash<StatInfo> getFileInfo(string path) {
+        return hstat(path);
+    }
+
+    #! Returns @ref True if the texts are equal or differ only in case; one that is not valid text has no case
+    private static bool sameIgnoringCase(string a, string b) {
+        if (a == b) {
+            return True;
+        }
+        try {
+            return a.lwr() == b.lwr();
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err != "INVALID-ENCODING") {
+                rethrow;
+            }
+            return False;
         }
     }
 

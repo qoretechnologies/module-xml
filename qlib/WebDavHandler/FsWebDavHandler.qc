@@ -625,7 +625,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             string parent = href;
             parent =~ s/\/$//;
             # the directories from the one of the request to this one: a link can lead back to them
-            list<string> dirs = (cx.webdav_dirs ?? ()) + FsWebDavHandler::getFileId(h);
+            list<string> dirs = (cx.webdav_dirs ?? ()) + getFileId(local_path, h);
             foreach string name in (getEntries(local_path)) {
                 string local_name = local_path + DirSep + name;
                 *hash<StatInfo> info = hstat(local_name);
@@ -634,7 +634,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
                 }
                 string child = parent + "/" + encodePath(name);
                 if (depth == "infinity" && info.type == "DIRECTORY"
-                    && !(is_link(local_name) && inlist(FsWebDavHandler::getFileId(info), dirs))) {
+                    && !(is_link(local_name) && inlist(getFileId(local_name, info), dirs))) {
                     # Create updated context for subdirectory recursion
                     hash<auto> child_cx = cx + {
                         "webdav_path": local_name,
@@ -654,8 +654,12 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     }
 
     #! Returns a text that is the same only for the same file or directory
-    private:internal static string getFileId(hash<StatInfo> h) {
-        return sprintf("%d-%d", h.dev, h.inode);
+    /** @param path the path of the file or directory
+        @param h the information on it
+    */
+    private string getFileId(string path, hash<StatInfo> h) {
+        # no file numbers: the path without links is used
+        return h.inode ? sprintf("%d-%d", h.dev, h.inode) : realpath(path);
     }
 
     private:internal string getETag(string path) {
