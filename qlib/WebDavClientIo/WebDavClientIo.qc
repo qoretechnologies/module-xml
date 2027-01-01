@@ -92,7 +92,9 @@ public class WebDavClientIo {
     #! Creates the WebDavClientIo from a hash of options
     /** @param opts a hash of options:
         - \c url: (required) the WebDAV server URL; supports \c http://, \c https://,
-          \c webdav://, \c webdavs://, \c webdavio://, and \c webdavios:// schemes
+          \c webdav://, \c webdavs://, \c webdavio://, and \c webdavios:// schemes; its path is the base path of the
+          client, and a query in it is not used.  A user name and password in the URL are sent as HTTP basic
+          authentication with each request, unless \c headers has an \c Authorization header
         - \c timeout: (optional) transfer timeout in milliseconds (default: 30000)
         - \c connect_timeout: (optional) connection timeout in milliseconds (default: 30000)
         - \c http_protocol: (optional) HTTP protocol to use (\c "auto", \c "h1", \c "h2",
@@ -119,18 +121,14 @@ public class WebDavClientIo {
         }
 
         string mapped = WebDavClientIo::mapUrl(input_url);
-        hash<UrlInfo> uinfo = parse_url(mapped);
-        # Reconstruct host base URL without the path so the connection manager pools by host:port
-        base_url = sprintf("%s://%s", uinfo.protocol, uinfo.host);
-        if (uinfo.port) {
-            base_url += sprintf(":%d", uinfo.port);
+        *hash<HttpUrlReading> reading = get_http_url_reading(mapped);
+        if (!reading) {
+            throw "WEBDAVCLIENTIO-ERROR", "the 'url' option has no host";
         }
-        if (uinfo.path) {
-            base_path = uinfo.path;
-            if (base_path !~ /\/$/) {
-                base_path += "/";
-            }
-        }
+        # the requests are made with the origin of the URL, so that the connection manager pools by host and port; it
+        # is never built from the parts of the URL, as an IPv6 address needs its brackets
+        base_url = reading.origin;
+        base_path = WebDavClient::WebDavClient::getBasePath(reading);
 
         connect_timeout = opts.connect_timeout ?? DefaultConnectTimeout;
         io_timeout = opts.timeout ?? DefaultTimeout;
@@ -151,6 +149,8 @@ public class WebDavClientIo {
         if (opts.headers.typeCode() == NT_HASH) {
             default_headers += opts.headers;
         }
+        # the login of the URL, as base_url does not have it
+        default_headers = HttpClientIo::HttpClientConnectionManager::addUrlLogin(mapped, default_headers);
 
         mgr = createConnectionManager();
     }
@@ -176,7 +176,7 @@ public class WebDavClientIo {
         debug = val;
     }
 
-    #! Returns the server's base URL (no path)
+    #! Returns the server's base URL (no path, and no user name or password)
     string getURL() {
         return base_url;
     }
@@ -557,12 +557,9 @@ public class WebDavClientIo {
             };
     }
 
-    #! Resolves a path relative to the base path
+    #! Resolves a path relative to the base path and percent-encodes it; percent-encoded octets in it are kept
     private string resolvePath(string path) {
-        if (path =~ /^\//) {
-            return path;
-        }
-        return base_path + path;
+        return WebDavClient::WebDavClient::encodePath(path =~ /^\// ? path : base_path + path, True);
     }
 
     #! Parses a PROPFIND response into a list of resource records

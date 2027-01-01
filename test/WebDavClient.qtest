@@ -2,8 +2,10 @@
 
 %modern
 
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
 %requires HttpServer
-%requires ../qlib/WebDavHandler
+%requires WebDavHandler
 %requires WebDavClient
 %requires WebDavClientDataProvider
 %requires QUnit
@@ -34,6 +36,67 @@ class Server inherits HttpServer {
     }
 }
 
+# one request as the server got it
+hashdecl RecordedRequest {
+    string method;
+    string path;
+    hash<auto> hdr;
+}
+
+# a listener on a loopback address or a UNIX domain socket that records requests; every one is answered with
+# "201 Created"
+class Recorder {
+    public {
+        # the port of the listener; 0 for a UNIX domain socket
+        int port = 0;
+    }
+
+    private {
+        Socket sock();
+        Counter done();
+        list<hash<RecordedRequest>> requests;
+    }
+
+    # throws SOCKET-BIND-ERROR if the address is not available on the host
+    constructor(string addr) {
+        if (addr =~ /^\//) {
+            sock.bindUNIX(addr);
+        } else {
+            sock.bindINET(addr, "0", True, addr =~ /:/ ? AF_INET6 : AF_INET);
+            port = sock.getSocketInfo().port;
+        }
+        sock.listen(4);
+    }
+
+    # makes the call and returns the single request that it sent
+    hash<RecordedRequest> record(code call) {
+        requests = ();
+        done.inc();
+        background serve();
+        {
+            on_exit done.waitForZero();
+            call();
+        }
+        return requests[0];
+    }
+
+    private serve() {
+        on_exit done.dec();
+        *Socket conn = sock.accept(20s);
+        if (!conn) {
+            return;
+        }
+        hash<auto> hdr = conn.readHTTPHeader(20s);
+        requests += <RecordedRequest>{
+            "method": hdr.method,
+            "path": hdr.path,
+            "hdr": hdr,
+        };
+        conn.sendHTTPResponse(201, "Created", "1.1", {"Connection": "close", "Content-Length": 0});
+        conn.close();
+    }
+}
+
 class Main inherits QUnit::Test {
     private {
         TmpDir tmp;
@@ -42,6 +105,7 @@ class Main inherits QUnit::Test {
     }
 
     constructor() : QUnit::Test("WebDavClient", "1.0") {
+        addTestCase("URL of the client", \testUrl());
         addTestCase("basic operations", \testBasicOperations());
         addTestCase("directory operations", \testDirectoryOperations());
         addTestCase("copy and move", \testCopyMove());
@@ -210,6 +274,18 @@ class Main inherits QUnit::Test {
         # Cleanup
         client.del(src);
         client.del(moved);
+
+        # the server finds the resources that the request and its Destination header name
+        foreach string name in ("a b", "é", "a#b", "a+b", "a[b]", "a%20b") {
+            client.put(name, content);
+            client.copyResource(name, name + "2");
+            client.moveResource(name + "2", name + "3");
+            assertEq(content, client.get(name + "3").toString(), name);
+            assertTrue(client.exists(name), name);
+            assertFalse(client.exists(name + "2"), name);
+            client.del(name);
+            client.del(name + "3");
+        }
     }
 
     # Test PROPFIND operations
@@ -536,6 +612,76 @@ class Main inherits QUnit::Test {
                 throw "TEST-ERROR", "poll operation timed out";
             }
         }
+    }
+
+    # the URL of the client is read once: the server, the base path and the login (invented values, own listeners)
+    testUrl() {
+        list<string> addrs = ("127.0.0.1",);
+        try {
+            Recorder probe("::1");
+            addrs += "::1";
+        } catch (hash<ExceptionInfo> ex) {
+            # a host without IPv6: only the rows for it are left out
+            assertEq("SOCKET-BIND-ERROR", ex.err);
+        }
+        string basic = "Basic " + make_base64_string("user:p@ss");
+        foreach string addr in (addrs) {
+            Recorder rec(addr);
+            string host = addr =~ /:/ ? sprintf("[%s]", addr) : addr;
+            string origin = sprintf("http://%s:%d", host, rec.port);
+            # user information, the rest of the URL, the expected base path
+            foreach list<string> row in (
+                ("", "", "/"),
+                ("", "/", "/"),
+                ("", "/dav", "/dav/"),
+                ("", "/dav/", "/dav/"),
+                ("", "/a%20b/dav?x=1/2#f", "/a%20b/dav/"),
+                ("", "?x=1", "/"),
+                ("user:p%40ss@", "/dav/", "/dav/"),
+            ) {
+                string url = sprintf("http://%s%s:%d%s", row[0], host, rec.port, row[1]);
+                WebDavClient::WebDavClient cl({"url": url});
+                hash<string, code> calls = {
+                    "COPY": sub () { cl.copyResource("s.txt", "d.txt"); },
+                    "MOVE": sub () { cl.moveResource("s.txt", "d.txt"); },
+                };
+                foreach hash<auto> i in (calls.pairIterator()) {
+                    string label = sprintf("%s %s", i.key, url);
+                    hash<RecordedRequest> req = rec.record(i.value);
+                    assertEq(i.key, req.method, label);
+                    assertEq(row[2] + "s.txt", req.path, label);
+                    assertEq(sprintf("%s:%d", host, rec.port), req.hdr.host, label);
+                    assertEq(origin + row[2] + "d.txt", req.hdr.destination, label);
+                    assertEq(row[0] ? basic : NOTHING, req.hdr.authorization, label);
+                }
+                # an absolute path does not get the base path
+                assertEq(origin + "/o/d.txt", rec.record(sub () { cl.copyResource("/s.txt", "/o/d.txt"); })
+                    .hdr.destination, url);
+            }
+            WebDavClient::WebDavClient ncl({"url": origin + "/d%20v"});
+            # the name of a resource, the name as it is sent
+            foreach list<string> row in (
+                ("a b", "a%20b"),
+                ("é", "%C3%A9"),
+                ("a#b", "a%23b"),
+                ("a+b&c;d", "a+b&c;d"),
+                ("a[b]", "a%5Bb%5D"),
+                # a name is not percent-encoded
+                ("a%20b", "a%2520b"),
+            ) {
+                hash<RecordedRequest> req = rec.record(sub () { ncl.copyResource(row[0], row[0]); });
+                assertEq("/d%20v/" + row[1], req.path, row[0]);
+                assertEq(origin + "/d%20v/" + row[1], req.hdr.destination, row[0]);
+            }
+            # the option for percent-encoded paths: the path of the URL and the names are kept
+            foreach auto opt in (True, "yes") {
+                WebDavClient::WebDavClient ecl({"url": origin + "/d%20v", "pre_encoded_urls": opt});
+                hash<RecordedRequest> req = rec.record(sub () { ecl.moveResource("a%2Fb", "c%20d"); });
+                assertEq("/d%20v/a%2Fb", req.path);
+                assertEq(origin + "/d%20v/c%20d", req.hdr.destination);
+            }
+        }
+
     }
 }
 

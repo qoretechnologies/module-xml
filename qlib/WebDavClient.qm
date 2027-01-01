@@ -27,11 +27,12 @@
 
 %requires(reexport) xml
 %requires(reexport) ConnectionProvider >= 3.1
+%requires Util >= 3.10
 
 %modern
 
 module WebDavClient {
-    version = "1.4";
+    version = "1.4.1";
     desc = "WebDAV client module";
     author = "David Nichols <david@qore.org>";
     url = "http://qore.org";
@@ -105,6 +106,13 @@ client.del("/test.txt");
 */
 
 /** @page webdavclientreleasenotes WebDavClient Release Notes
+
+    @section webdavclient_v1_4_1 WebDavClient Module Version 1.4.1
+    - @ref WebDavClient::WebDavClient::copyResource() "copyResource()" and
+      @ref WebDavClient::WebDavClient::moveResource() "moveResource()" make the \c Destination header from the
+      origin of the URL of the client and the percent-encoded path of the resource
+    - a query in the URL of the client is not a part of the base path, and a percent-encoded path in the URL is
+      not encoded again
 
     @section webdavclient_v1_4 WebDavClient Module Version 1.4
     - a redirect with status 303 is taken as the server's answer to a request that changes a resource, and the answer of
@@ -185,13 +193,17 @@ public namespace WebDavClient {
             #! Base path for all operations
             string base_path = "/";
 
+            #! @ref True if the paths are given percent-encoded (the \c pre_encoded_urls option of HTTPClient)
+            bool pre_encoded = False;
+
             #! Debug flag
             bool debug = False;
         }
 
         #! Creates a WebDavClient object
         /** @param opts a hash of options:
-            - \c url: (required) the WebDAV server URL
+            - \c url: (required) the WebDAV server URL; its path is the base path of the client, and a query in it is
+              not used
             - \c timeout: (optional) connection/I/O timeout in milliseconds (default: 30000)
             - \c connect_timeout: (optional) connection timeout in milliseconds
             - \c proxy: (optional) proxy URL
@@ -202,12 +214,28 @@ public namespace WebDavClient {
         */
         constructor(hash<auto> opts) : HTTPClient(WebDavClient::getClientOpts(opts)) {
             if (opts.url) {
-                *string path = parse_url(opts.url).path;
-                if (path) {
-                    base_path = path;
-                    if (base_path !~ /\/$/) {
-                        base_path += "/";
+                *hash<HttpUrlReading> reading = get_http_url_reading(opts.url);
+                if (reading) {
+                    base_path = WebDavClient::getBasePath(reading);
+                }
+            }
+            if (exists opts.pre_encoded_urls) {
+                # the value was already checked by HTTPClient
+                pre_encoded = opts.pre_encoded_urls.typeCode() == NT_STRING
+                    ? parse_boolean_strict(opts.pre_encoded_urls) ?? False
+                    : opts.pre_encoded_urls.toBool();
+            }
+            # HTTPClient percent-encodes the path of each request, so the path of the URL is decoded first; a path in
+            # which an encoded "/" or "?" would then become a delimiter, or with an encoded control character, stays as
+            # it is written
+            if (!pre_encoded && base_path !~ /%(2f|3f|[01][0-9a-f]|7f)/i) {
+                try {
+                    base_path = decode_url(base_path);
+                } catch (hash<ExceptionInfo> ex) {
+                    if (ex.err != "URL-ENCODING-ERROR") {
+                        rethrow;
                     }
+                    # not a percent-encoded path: it is sent as HTTPClient encodes it
                 }
             }
         }
@@ -403,7 +431,7 @@ public namespace WebDavClient {
             error; see @ref webdavclientredirects
         */
         copyResource(string src, string dest, bool overwrite = True) {
-            string abs_dest = getURL() + resolvePath(dest);
+            string abs_dest = getDestination(dest);
             hash<auto> hdrs = {
                 "Destination": abs_dest,
                 "Overwrite": overwrite ? "T" : "F",
@@ -422,7 +450,7 @@ public namespace WebDavClient {
             error; see @ref webdavclientredirects
         */
         moveResource(string src, string dest, bool overwrite = True) {
-            string abs_dest = getURL() + resolvePath(dest);
+            string abs_dest = getDestination(dest);
             hash<auto> hdrs = {
                 "Destination": abs_dest,
                 "Overwrite": overwrite ? "T" : "F",
@@ -615,6 +643,52 @@ public namespace WebDavClient {
                     "status_code": status,
                     "request_sent": True,
                 };
+        }
+
+        #! Returns the base path of a client for its URL, which always ends with a \c "/"
+        /** @param reading the reading of the URL
+
+            @return the path of the URL without a query, as it is written there
+
+            @since %WebDavClient 1.4.1
+        */
+        static string getBasePath(hash<HttpUrlReading> reading) {
+            string rv = reading.target;
+            rv =~ s/\?.*$//s;
+            return rv =~ /\/$/ ? rv : rv + "/";
+        }
+
+        #! Percent-encodes the path of a resource as it is sent to the server
+        /** Every octet that cannot be in the path of a URI is encoded (RFC 3986 section 3.3); a \c "?" is kept.
+
+            @param path the path
+            @param encoded @ref True if \a path is already percent-encoded: a \c "%" is kept then
+
+            @return the percent-encoded path
+
+            @since %WebDavClient 1.4.1
+        */
+        static string encodePath(string path, bool encoded = False) {
+            if (encoded && path !~ /[^A-Za-z0-9\-._~!$&'()*+,;=:@\/?%]/) {
+                return path;
+            }
+            binary octets = (path.encoding() == "UTF-8" ? path : convert_encoding(path, "UTF-8")).toBinary();
+            string rv;
+            for (int i = 0; i < octets.size(); ++i) {
+                string c = chr(octets[i]);
+                rv += octets[i] < 0x80 && (c =~ /[A-Za-z0-9\-._~!$&'()*+,;=:@\/?]/ || (encoded && c == "%"))
+                    ? c
+                    : sprintf("%%%02X", octets[i]);
+            }
+            return rv;
+        }
+
+        #! Returns the absolute URL of a resource for the \c Destination header
+        /** It is made from the origin of the URL of the client: the path of that URL is already in the resolved path,
+            and its user name and password are not for the header.  The path is encoded as in a request.
+        */
+        private string getDestination(string path) {
+            return get_http_url_reading(getURL()).origin + WebDavClient::encodePath(resolvePath(path), pre_encoded);
         }
 
         #! Resolves a path relative to the base path
