@@ -179,7 +179,7 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
     #! Creates the object with the given argument and an in-memory property handler
     /** @param interfaces the WebDAV handlers to proxy
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is given as text, not percent-encoded
     */
     constructor(hash<string, AbstractWebDavHandler> interfaces, string virtual_relative_path_base)
             : DummyWebDavHandler(virtual_relative_path_base) {
@@ -192,7 +192,7 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
     /** @param interfaces the WebDAV handlers to proxy
         @param logger the logger
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is given as text, not percent-encoded
     */
     constructor(hash<string, AbstractWebDavHandler> interfaces, Logger logger,
             string virtual_relative_path_base = "/")
@@ -460,7 +460,16 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
 
     #! Returns the name of the child that serves a path, if any
     private:internal *string getChildName(string raw_path) {
-        string path = getRelativePath(raw_path);
+        string path;
+        try {
+            path = getRelativePath(raw_path);
+        } catch (hash<ExceptionInfo> ex) {
+            # no child serves such a path; handleRequest() refuses it
+            if (ex.err == "WEBDAVHANDLER-PATH-ERROR") {
+                return;
+            }
+            rethrow;
+        }
         path =~ s/^\/+//;
         *string name = path.split("/")[0];
         return exists name && m_ifaces.hasKey(name) ? name : NOTHING;
@@ -533,8 +542,7 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
             hdr = request.getHeaders(hdr);
         }
         if (DestMethods{hdr.method}) {
-            *hash<UrlInfo> dest_url = parseURL(hdr.destination);
-            if (getChildName(dest_url.path ?? hdr.destination) !== name) {
+            if (getChildName(hdr.destination) !== name) {
                 return response(502, "the destination is not in the collection %y of the source", name);
             }
         }
@@ -679,9 +687,9 @@ public class WebDavHandlerProxy inherits DummyWebDavHandler {
                 "displayname": it.getKey(),
                 "size": 0,
             };
-            string path = cx.raw_path;
+            string path = getHref(cx);
             path =~ s/\/+$//;
-            path += "/" + it.getKey();
+            path += "/" + encodePath(it.getKey());
             resp."DAV:multistatus"."DAV:response" += preparePropFindXmlResponse(path, path, True, props);
         }
 

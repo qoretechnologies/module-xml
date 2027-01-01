@@ -58,7 +58,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     /** @param path the path on the local filesystem for WebDAV file handline
         @param auth the authentication object to use to authenticate connections
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is given as text, not percent-encoded
     */
     constructor(string path, *HttpServer::AbstractAuthenticator auth, string virtual_relative_path_base)
             : AbstractWebDavHandler(auth, virtual_relative_path_base) {
@@ -70,7 +70,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         @param auth the authentication object to use to authenticate connections
         @param property_handler to handle properties
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is given as text, not percent-encoded
     */
     constructor(string path, *HttpServer::AbstractAuthenticator auth, AbstractWebDavPropertyHandler property_handler,
             string virtual_relative_path_base = "/")
@@ -84,7 +84,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         @param logger the logger
         @param property_handler to handle properties
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is given as text, not percent-encoded
     */
     constructor(string path, *HttpServer::AbstractAuthenticator auth, Logger logger,
             AbstractWebDavPropertyHandler property_handler = new InMemoryWebDavPropertyHandler(),
@@ -111,11 +111,12 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     }
 
     #! Converts a request path to a normalized real path on the filesystem in the root WebDavHandler directory
-    /** The request path is resolved against the root directory and the result is required to stay within it: a
-        path that climbs out of the root with \c ".." components or through a symbolic link is rejected.  This is
-        enforced for every method and for the \c Destination header of \c COPY and \c MOVE.
+    /** The request path is decoded, resolved against the root directory, and the result is required to stay within it:
+        a path that leads out of the root through a symbolic link is rejected.  This is enforced for every method and
+        for the \c Destination header of \c COPY and \c MOVE.
 
         @throw WEBDAVHANDLER-FORBIDDEN the path resolves outside the root WebDavHandler directory
+        @throw WEBDAVHANDLER-PATH-ERROR the path cannot be used; see @ref decodePath()
     */
     private string getRealPath(string raw_path) {
         string path = getRelativePath(raw_path);
@@ -233,7 +234,16 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
                 if_header = new WebDavIfHeader(hdr."if");
             } catch (hash<ExceptionInfo> ex) {
                 if (ex.err == "WEBDAV-IF-HEADER-ERROR") {
-                    return response(400, ex.desc);
+                    return response(400, "%s", ex.desc);
+                }
+                rethrow;
+            }
+            # every resource of the header is checked, also if an earlier list is true
+            try {
+                map decodePath($1.resource), if_header.lists, exists $1.resource;
+            } catch (hash<ExceptionInfo> ex) {
+                if (ex.err == "WEBDAVHANDLER-PATH-ERROR") {
+                    return response(400, "%s", ex.desc);
                 }
                 rethrow;
             }
@@ -342,8 +352,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     #! Returns the path of a resource tagged in an If header, or @ref nothing if it is not in this handler
     private *string getIfResourcePath(string resource) {
         try {
-            *hash<UrlInfo> url = parseURL(resource);
-            return getRealPath(url.path ?? resource);
+            return getRealPath(resource);
         } catch (hash<ExceptionInfo> ex) {
             if (ex.err == "WEBDAVHANDLER-FORBIDDEN") {
                 return;
@@ -399,14 +408,18 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     private:internal list<hash<auto>> preparePropFindResponse(hash<auto> cx, string depth = "infinity",
             hash<StatInfo> h, bool all_props, *hash<string, hash<string, bool>> additional_props) {
         string local_path = cx.webdav_path;
-        string raw_path = cx.raw_path;
+        # the entries of a collection have an encoded path already
+        string href = cx.webdav_href ?? getHref(cx);
+        string display_name = cx.webdav_name ?? basename(regex_subst(decodePath(cx.raw_path), "/+$", ""));
         bool is_dir = (h.type == "DIRECTORY");
 
         list<hash<auto>> res = ();
-        res += preparePropFindXmlResponse(local_path, raw_path, is_dir, hstat2Resource(local_path,
-            basename(raw_path), h), all_props, additional_props);
+        res += preparePropFindXmlResponse(local_path, href, is_dir, hstat2Resource(local_path,
+            display_name, h), all_props, additional_props);
 
         if (is_dir && depth != "0") {
+            string parent = href;
+            parent =~ s/\/$//;
             Dir d();
             d.chdir(local_path);
             foreach string name in (d.list()) {
@@ -415,17 +428,17 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
                 if (!info) {
                     continue;
                 }
+                string child = parent + "/" + encodePath(name);
                 if (depth == "infinity" && info.type == "DIRECTORY") {
                     # Create updated context for subdirectory recursion
-                    string child_raw_path = raw_path =~ /\/$/ ? raw_path + name : raw_path + "/" + name;
                     hash<auto> child_cx = cx + {
                         "webdav_path": local_name,
-                        "raw_path": child_raw_path,
+                        "webdav_href": child,
+                        "webdav_name": name,
                     };
                     res += preparePropFindResponse(child_cx, depth, info, all_props, additional_props);
                 } else {
-                    raw_path =~ s/\/$//;
-                    res += preparePropFindXmlResponse(local_name, raw_path + "/" + name, info.type == "DIRECTORY",
+                    res += preparePropFindXmlResponse(local_name, child, info.type == "DIRECTORY",
                         hstat2Resource(local_name, name, info), all_props, additional_props);
                 }
             }
@@ -965,14 +978,14 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
         try {
             request_xml = getXml(body);
         } catch (hash<ExceptionInfo> ex) {
-            return response(400, sprintf("%s: %s", ex.err, ex.desc));
+            return response(400, "%s: %s", ex.err, ex.desc);
         }
 
         # Validate Depth header
         string depth = hdr.depth ?? "infinity";
         if (depth != "0" && depth != "infinity") {
-            return response(400, sprintf("invalid Depth header value: %y for LOCK request; "
-                "only Depth: \"0\" or \"infinity\" accepted", hdr.depth));
+            return response(400, "invalid Depth header value: %y for LOCK request; "
+                "only Depth: \"0\" or \"infinity\" accepted", hdr.depth);
         }
 
         # Parse lockinfo from XML
@@ -1020,7 +1033,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             "timeout": timeout,
             "expires": timeout == 0 ? 9999-12-31 : now() + seconds(timeout),
             "user": cx.user,
-            "href": cx.raw_path,
+            "href": getHref(cx),
         };
 
         # Try to acquire the lock
@@ -1028,10 +1041,10 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             lock_handler.lock(path, lock_info);
         } catch (hash<ExceptionInfo> ex) {
             if (ex.err == "LOCK-CONFLICT") {
-                return response(423, ex.desc);
+                return response(423, "%s", ex.desc);
             }
             if (ex.err == "WEBDAVHANDLER-ERROR") {
-                return response(ex.arg ?? 500, ex.desc);
+                return response(ex.arg ?? 500, "%s", ex.desc);
             }
             rethrow;
         }
@@ -1382,7 +1395,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             try {
                 request_xml = getXml(body);
             } catch (hash<ExceptionInfo> ex) {
-                return response(400, sprintf("%s: %s", ex.err, ex.desc));
+                return response(400, "%s: %s", ex.err, ex.desc);
             }
 
             #printf("propfind: %N\n", request_xml);
@@ -1399,7 +1412,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
 
                     *string full_ns = nsinfo.nsmap{ns};
                     if (!exists full_ns) {
-                        return response(400, sprintf("unknown namespace prefix %y", ns));
+                        return response(400, "unknown namespace prefix %y", ns);
                     }
 
                     map additional_props{full_ns}{key} = True, (i.value ?? True);
@@ -1445,7 +1458,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
     private *hash<string, hash<string, hash<string, bool>>> handleProppatchImpl(reference<string> href, hash<auto> cx,
             hash<auto> hdr, *hash<auto> request_xml, *list<hash<PropPatchActionInfo>> actions) {
         string path = cx.webdav_path;
-        href = cx.raw_path;
+        href = getHref(cx);
 
         *hash<StatInfo> h = hstat(path);
         if (!h) {
@@ -1501,7 +1514,7 @@ public class FsWebDavHandler inherits AbstractWebDavHandler {
             created = internalCopyMove(cx, hdr, body, copy_props);
         } catch (hash<ExceptionInfo> ex) {
             if (ex.err =~ /^[0-9]{3}$/) {
-                return response(ex.err.toInt(), ex.desc);
+                return response(ex.err.toInt(), "%s", ex.desc);
             } else if (ex.err == "WEBDAVHANDLER-FORBIDDEN") {
                 return response(403, "Cannot copy out of current jail");
             }

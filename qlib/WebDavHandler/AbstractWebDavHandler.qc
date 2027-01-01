@@ -329,7 +329,7 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
     #! Creates the object with the given argument and an in-memory property handler
     /** @param auth the authentication object to use to authenticate connections
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is text, not percent-encoded
     */
     constructor(*AbstractAuthenticator auth, string virtual_relative_path_base) 
           : AbstractHttpRequestHandler(auth, False) {
@@ -341,7 +341,7 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
     /** @param auth the authentication object to use to authenticate connections
         @param property_handler to handle properties
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is text, not percent-encoded
     */
     constructor(*AbstractAuthenticator auth, AbstractWebDavPropertyHandler property_handler,
             string virtual_relative_path_base = "/") : AbstractHttpRequestHandler(auth, False) {
@@ -353,7 +353,7 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
         @param logger the logger
         @param property_handler to handle properties
         @param virtual_relative_path_base the virtual base path for WebDavHandler requests; this path will be
-        stripped from requests internally when serving WebDavHandler resources
+        stripped from requests internally when serving WebDavHandler resources; it is text, not percent-encoded
     */
     constructor(*AbstractAuthenticator auth, Logger logger, AbstractWebDavPropertyHandler property_handler
                 = new InMemoryWebDavPropertyHandler(),
@@ -380,18 +380,20 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
     */
     hash<HttpResponseInfo> handleRequest(hash<auto> cx, hash<auto> hdr, *data body) {
         if (*string method = RequestMethods{hdr.method}) {
+            # each request has its own namespace prefixes, also when it has no XML body
+            nsinfo = hash<NsInfo>{};
+            # the paths are decoded and checked before anything else is done
             try {
                 # parse destination path if needed
                 if (DestMethods{hdr.method}) {
                     if (!exists hdr.destination) {
                         return response(400, "WebDAV request missing 'Destination' header for method %y", hdr.method);
                     }
-                    # a Destination is a URI reference, which contains no control character (RFC 4918 section 10.3)
+                    # a Destination is a URI reference, which has no control character (RFC 4918 section 10.3)
                     if (hdr.destination.typeCode() == NT_STRING && hdr.destination =~ /[\x00-\x1f\x7f]/) {
                         return response(400, "invalid WebDAV 'Destination' header %y", hdr.destination);
                     }
-                    *hash<UrlInfo> dest_url = parseURL(hdr.destination);
-                    cx.webdav_dest_path = getRealPath(dest_url.path ?? hdr.destination);
+                    cx.webdav_dest_path = getRealPath(hdr.destination);
                 }
                 # parse source path
                 cx.webdav_path = getRealPath(cx.raw_path);
@@ -399,7 +401,10 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
                 # a request (source or Destination) path that resolves outside the handler's root is refused for
                 # every method, so a client cannot read, write, or delete files outside the served directory
                 if (ex.err == "WEBDAVHANDLER-FORBIDDEN") {
-                    return response(403, ex.desc);
+                    return response(403, "%s", ex.desc);
+                }
+                if (ex.err == "WEBDAVHANDLER-PATH-ERROR") {
+                    return response(400, "%s", ex.desc);
                 }
                 rethrow;
             }
@@ -435,14 +440,87 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
     private *hash<HttpResponseInfo> checkPreconditions(hash<auto> cx, hash<auto> hdr) {
     }
 
-    #! Returns a relative path from an absolute path
-    /** @param raw_path the rar path to process
+    #! Returns the path that a request target or a URL names, relative to the virtual base path
+    /** Every path of a request is read with this method: the request path, the \c Destination header and the resources
+        of an \c If header
 
-        @return a relative path generated by stripping any virtual base path (set in the constructor) from the
-        argument
+        @param raw_path the path or URL as received
+
+        @return the decoded path (see @ref decodePath()) without any virtual base path (set in the constructor)
+
+        @throw WEBDAVHANDLER-PATH-ERROR the path cannot be used; see @ref decodePath()
     */
     string getRelativePath(string raw_path) {
-        return regex_subst(raw_path, "^/?" + virtual_base_path, "");
+        string path = decodePath(raw_path);
+        path =~ s/^\/+//;
+        if (virtual_base_path == "") {
+            return path;
+        }
+        if (path == virtual_base_path) {
+            return "";
+        }
+        int len = virtual_base_path.length() + 1;
+        return path.substr(0, len) == virtual_base_path + "/" ? path.substr(len - 1) : path;
+    }
+
+    #! Returns the decoded path of a request target or a URL
+    /** Percent-encoded characters are decoded once; any scheme, authority, query and fragment are removed
+
+        @param uri an absolute path or a URL as received
+
+        @return the decoded path
+
+        @throw WEBDAVHANDLER-PATH-ERROR the path has an invalid percent-encoding or characters that are not valid in
+        the character encoding, an encoded \c "/", a NUL character, or a \c ".." segment
+
+        @since %WebDavHandler 1.5
+    */
+    static string decodePath(string uri) {
+        string path;
+        try {
+            path = (uri =~ x/^(?:[a-zA-Z][a-zA-Z0-9+.\-]*:\/\/[^\/?#]*)?([^?#]*)/)[0] ?? "";
+            if (path =~ /%(?![0-9a-fA-F]{2})/) {
+                throw "WEBDAVHANDLER-PATH-ERROR", "it has an invalid percent-encoding";
+            }
+            # it would be a separator after the decoding
+            if (path =~ /%2f/i) {
+                throw "WEBDAVHANDLER-PATH-ERROR", "it has an encoded \"/\"";
+            }
+            path = decode_url(path);
+            if (path.find(chr(0)) >= 0) {
+                throw "WEBDAVHANDLER-PATH-ERROR", "it has a NUL character";
+            }
+            if (path =~ /(^|\/)\.\.(\/|$)/) {
+                throw "WEBDAVHANDLER-PATH-ERROR", "it has a \"..\" segment";
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            throw "WEBDAVHANDLER-PATH-ERROR", sprintf("the path %y cannot be used: %s", uri,
+                ex.err == "WEBDAVHANDLER-PATH-ERROR" ? ex.desc : "it cannot be decoded");
+        }
+        return path;
+    }
+
+    #! Returns a path percent-encoded, as responses give it
+    /** All characters except ASCII letters and digits and \c "/", \c "-", \c ".", \c "_" and \c "~" are encoded, so
+        that @ref decodePath() returns the same path again
+
+        @param path a decoded path
+
+        @return the encoded path
+
+        @since %WebDavHandler 1.5
+    */
+    static string encodePath(string path) {
+        return replace(replace(encode_url(path, True), "%2F", "/"), "%7E", "~");
+    }
+
+    #! Returns the path of the request for the responses, always with the same percent-encoding
+    /** @param cx the call context
+
+        @since %WebDavHandler 1.5
+    */
+    private string getHref(hash<auto> cx) {
+        return encodePath(decodePath(cx.raw_path));
     }
 
     #! Returns a hash that can be used as an HTTP response with the given HTTP response code and response message
@@ -486,11 +564,14 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
             string virtual_relative_path_base = "/") {
         self.logger = logger;
         self.property_handler = property_handler;
-        virtual_base_path = normalize_dir(virtual_relative_path_base, "/")[1..];
+        virtual_base_path = normalize_dir(virtual_relative_path_base, "/")[1..] ?? "";
     }
 
     #! Converts a request path to a normalized real path on the filesystem in the root WebDavHandler directory
-    /** @throw WEBDAVHANDLER-FORBIDDEN if the path is not valid
+    /** @param raw_path the path or URL as received; it is read with @ref getRelativePath()
+
+        @throw WEBDAVHANDLER-FORBIDDEN the path cannot be served
+        @throw WEBDAVHANDLER-PATH-ERROR the path cannot be used; see @ref decodePath()
     */
     private string getRealPath(string raw_path) {
         string path = getRelativePath(raw_path);
@@ -1173,7 +1254,7 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
             try {
                 request_xml = getXml(body);
             } catch (hash<ExceptionInfo> ex) {
-                return response(400, sprintf("%s: %s", ex.err, ex.desc));
+                return response(400, "%s: %s", ex.err, ex.desc);
             }
 
             if (!request_xml.hasKey("DAV:propertyupdate")) {
@@ -1257,7 +1338,7 @@ public class AbstractWebDavHandler inherits public HttpServer::AbstractHttpReque
             status_map = handleProppatchImpl(\href, cx, hdr, request_xml, actions);
         } catch (hash<ExceptionInfo> ex) {
             if (ex.err == "WEBDAVHANDLER-ERROR") {
-                return response(ex.arg ?? 500, ex.desc);
+                return response(ex.arg ?? 500, "%s", ex.desc);
             }
             rethrow;
         }
